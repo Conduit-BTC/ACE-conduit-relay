@@ -15,6 +15,7 @@ USER conduit
 WORKDIR /app
 
 COPY --from=builder /out/conduit-relay /app/conduit-relay
+COPY --from=builder /src/config /app/config
 
 EXPOSE 3334
 ENTRYPOINT ["/app/conduit-relay"]

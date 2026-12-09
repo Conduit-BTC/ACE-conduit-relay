@@ -17,6 +17,7 @@ import (
 	"github.com/conduit-market/newrelay/internal/httpapi"
 	"github.com/conduit-market/newrelay/internal/payments"
 	"github.com/conduit-market/newrelay/internal/relay"
+	"github.com/conduit-market/newrelay/internal/rules"
 )
 
 func main() {
@@ -40,6 +41,8 @@ func main() {
 	reconciler := brainstorm.NewReconciler(cfg, pool)
 	bsService := brainstorm.NewService(cfg, pool, reconciler)
 	store := relay.NewPostgresStore(pool, reconciler)
+	rulesEngine := rules.NewEngine(cfg)
+	_ = rulesEngine.SyncFromSupabase(ctx, pool)
 
 	var l402Svc *payments.L402Service
 	lnBackend, err := payments.NewLightningBackend(cfg)
@@ -52,6 +55,7 @@ func main() {
 	}
 
 	ctxVMServer := contextvm.NewServer(cfg, pool, bsService, l402Svc)
+	ctxVMServer.SetRulesEngine(rulesEngine)
 	khatruRelay := relay.NewKhatruRelay(cfg, pool, store, bsService, ctxVMServer)
 
 	// Mount REST API (`/api/v1/*`) onto Khatru's underlying HTTP ServeMux.
@@ -63,14 +67,27 @@ func main() {
 		BS:    bsService,
 		L402:  l402Svc,
 		CtxVM: ctxVMServer,
+		Rules: rulesEngine,
 	})
 	mux := khatruRelay.Router()
 	mux.Handle("/api/", apiRouter)
 
-	// Start Brainstorm WoT/NIP-99 sync, predefined category preloader, and ContextVM CEP-6 announcements
+	// Start Brainstorm WoT/NIP-99 sync, predefined category preloader, DB ruleset sync, and ContextVM CEP-6 announcements
 	go bsService.StartBackgroundSync(ctx)
 	go bsService.StartCategoryPreloader(ctx)
 	go ctxVMServer.PublishAnnouncements(ctx, store.SaveEvent)
+	go func() {
+		ticker := time.NewTicker(60 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_ = rulesEngine.SyncFromSupabase(ctx, pool)
+			}
+		}
+	}()
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,

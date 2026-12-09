@@ -16,10 +16,18 @@ import (
 	"github.com/conduit-market/newrelay/internal/domain"
 	"github.com/conduit-market/newrelay/internal/payments"
 	"github.com/conduit-market/newrelay/internal/relay"
+	"github.com/conduit-market/newrelay/internal/rules"
 	"github.com/conduit-market/newrelay/internal/security"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type accessCtxKey string
+
+const (
+	paidOrEntitledCtxKey accessCtxKey = "ace_paid_or_entitled"
+	accessGrantCtxKey    accessCtxKey = "ace_access_grant"
 )
 
 type Dependencies struct {
@@ -29,11 +37,15 @@ type Dependencies struct {
 	BS    *brainstorm.Service
 	L402  *payments.L402Service
 	CtxVM *contextvm.Server
+	Rules *rules.Engine
 }
 
 // NewRouter constructs the hardened ACE Relay REST API (`/api/v1/*`).
 // Custom Domain & Subdomain Resolution Middleware is intentionally excluded per specification.
 func NewRouter(d Dependencies) http.Handler {
+	if d.Rules == nil {
+		d.Rules = rules.NewEngine(d.Cfg)
+	}
 	ipExt := security.NewIPExtractor(d.Cfg.TrustedProxyCIDRs)
 	httpLimiter := security.NewRateLimiter(d.Cfg.HTTPRateLimitPerMin, max(20, d.Cfg.HTTPRateLimitPerMin/3))
 	searchLimiter := security.NewRateLimiter(d.Cfg.SearchRateLimitPerMin, max(8, d.Cfg.SearchRateLimitPerMin/3))
@@ -51,15 +63,16 @@ func NewRouter(d Dependencies) http.Handler {
 	r.Route("/api/v1", func(v1 chi.Router) {
 		v1.Get("/health", d.handleHealth)
 
-		// 1. Public / Buyer Marketplace Feeds
-		v1.Get("/feeds/favorites", d.handleFavoritesFeed)
-		v1.Get("/feeds/featured", d.handleFavoritesFeed)
-		v1.With(searchLimiter.Middleware(ipExt)).Get("/feeds/search", d.handleSearchFeed)
+		// 1. Marketplace Feeds (governed dynamically by JSON Monetization & Placement Ruleset)
+		v1.With(d.gateCapability("feed:favorites", "feed_favorites", 0)).Get("/feeds/favorites", d.handleFavoritesFeed)
+		v1.With(d.gateCapability("feed:favorites", "feed_favorites", 0)).Get("/feeds/featured", d.handleFavoritesFeed)
+		v1.With(searchLimiter.Middleware(ipExt), d.gateCapability("feed:search", "feed_search", 0)).Get("/feeds/search", d.handleSearchFeed)
 		v1.Get("/feeds/categories", d.handleListCategories)
 		v1.With(searchLimiter.Middleware(ipExt)).Get("/feeds/categories/{slug}", d.handleCategoryFeed)
 		v1.Get("/feeds/events", d.handleEventsDiscoveryFeed)
 		v1.Get("/feeds/events/{marketRef}/catalog", d.handleEventCatalogFeed)
 		v1.Get("/feeds/following", d.handleFollowingFeed)
+		v1.With(searchLimiter.Middleware(ipExt)).Get("/feeds/custom/{feedKey}", d.handleCustomRulesetFeed)
 
 		// 2. Enriched Merchant Profiles & In-App NIP-32 Tagging
 		v1.Get("/merchants/{pubkey}", d.handleMerchantProfile)
@@ -68,24 +81,137 @@ func NewRouter(d Dependencies) http.Handler {
 		// 3. Authenticated Merchant Telemetry & Readiness Dashboard (NIP-98 configurable via NIP98_AUTH_ENABLED)
 		v1.With(nip98.RequireMiddleware).Get("/merchant/me/telemetry", d.handleMerchantTelemetry)
 
-		// 4. Unified Payment, Subscription & ContextVM Discovery Rail
+		// 4. Unified Payment, Ruleset Discovery, Subscriber & ContextVM Rail
 		v1.Get("/payments/discovery", d.handlePaymentDiscovery)
+		v1.Get("/payments/ruleset", d.handleGetMonetizationRuleset)
 		v1.With(payLimiter.Middleware(ipExt)).Get("/payments/status/{paymentHash}", d.handlePaymentStatus)
 		v1.With(payLimiter.Middleware(ipExt)).Post("/webhooks/lnbits", d.handleLNBitsWebhook)
 
-		if d.L402 != nil {
-			v1.With(payLimiter.Middleware(ipExt), d.L402.RequirePayment(d.Cfg.ProTierPriceSats, "subscription_pro")).
-				Post("/subscriptions/upgrade", d.handleSubscriptionUpgrade)
+		v1.With(payLimiter.Middleware(ipExt), d.gateCapability("subscription:pro", "subscription_pro", d.Cfg.ProTierPriceSats)).
+			Post("/subscriptions/upgrade", d.handleSubscriptionUpgrade)
 
-			v1.With(payLimiter.Middleware(ipExt), d.L402.RequirePayment(d.Cfg.WoTExportPriceSats, "wot_export")).
-				Get("/pro/wot/export", d.handleProWoTExport)
+		v1.With(payLimiter.Middleware(ipExt), d.gateCapability("wot:export", "wot_export", d.Cfg.WoTExportPriceSats)).
+			Get("/pro/wot/export", d.handleProWoTExport)
 
-			v1.With(payLimiter.Middleware(ipExt), d.L402.RequirePayment(d.Cfg.FirehoseQueryPriceSats, "feed_firehose")).
-				Get("/pro/feeds/firehose", d.handleProFirehose)
-		}
+		v1.With(payLimiter.Middleware(ipExt), d.gateCapability("feed:firehose", "feed_firehose", d.Cfg.FirehoseQueryPriceSats)).
+			Get("/pro/feeds/firehose", d.handleProFirehose)
+
+		v1.With(payLimiter.Middleware(ipExt), d.gateCapability("placement:boost", "placement_boost", 1000)).
+			Post("/placements/boost", d.handlePurchasePlacementBoost)
 	})
 
 	return r
+}
+
+// gateCapability enforces the JSON-configured `access_mode` (`public`, `nip98_free`,
+// `subscriber_only`, `subscriber_or_l402`, `l402_per_call`) and sets entitlement context.
+func (d *Dependencies) gateCapability(capKey string, l402CapName string, fallbackPrice int64) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			pol, hasPol := d.Rules.Capability(capKey)
+			if !hasPol {
+				mode := rules.AccessPublic
+				if fallbackPrice > 0 {
+					mode = rules.AccessL402PerCall
+				}
+				pol = rules.CapabilityPolicy{Enabled: true, AccessMode: mode, PriceSats: fallbackPrice}
+			}
+			if !pol.Enabled {
+				writeJSON(w, http.StatusForbidden, map[string]string{
+					"error": "capability '" + capKey + "' is currently disabled in the active monetization ruleset",
+				})
+				return
+			}
+
+			priceSats := pol.PriceSats
+			if priceSats <= 0 {
+				priceSats = fallbackPrice
+			}
+			nip98PK, hasNIP98 := auth.GetNIP98Pubkey(r.Context())
+
+			switch pol.AccessMode {
+			case rules.AccessPublic:
+				entitled := false
+				grant := "public"
+				if hasNIP98 {
+					if ok, tier := d.Rules.IsSubscriberEntitled(r.Context(), d.DB, nip98PK, capKey); ok {
+						entitled = true
+						grant = "subscriber_entitlement:" + tier
+					}
+				}
+				ctx := context.WithValue(r.Context(), paidOrEntitledCtxKey, entitled)
+				ctx = context.WithValue(ctx, accessGrantCtxKey, grant)
+				next.ServeHTTP(w, r.WithContext(ctx))
+
+			case rules.AccessNIP98Free:
+				if !hasNIP98 {
+					writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "NIP-98 authentication required for " + capKey})
+					return
+				}
+				ctx := context.WithValue(r.Context(), paidOrEntitledCtxKey, true)
+				ctx = context.WithValue(ctx, accessGrantCtxKey, "nip98_authenticated")
+				next.ServeHTTP(w, r.WithContext(ctx))
+
+			case rules.AccessSubscriberOnly:
+				if !hasNIP98 {
+					writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "NIP-98 subscriber authentication required for " + capKey})
+					return
+				}
+				ok, tier := d.Rules.IsSubscriberEntitled(r.Context(), d.DB, nip98PK, capKey)
+				if !ok {
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": "active paid subscription required for " + capKey})
+					return
+				}
+				ctx := context.WithValue(r.Context(), paidOrEntitledCtxKey, true)
+				ctx = context.WithValue(ctx, accessGrantCtxKey, "subscriber_entitlement:"+tier)
+				next.ServeHTTP(w, r.WithContext(ctx))
+
+			case rules.AccessSubscriberOrL402:
+				// 1. Active paid subscribers bypass per-call L402 invoices automatically
+				if hasNIP98 {
+					if ok, tier := d.Rules.IsSubscriberEntitled(r.Context(), d.DB, nip98PK, capKey); ok {
+						ctx := context.WithValue(r.Context(), paidOrEntitledCtxKey, true)
+						ctx = context.WithValue(ctx, accessGrantCtxKey, "subscriber_entitlement:"+tier)
+						next.ServeHTTP(w, r.WithContext(ctx))
+						return
+					}
+				}
+				// 2. Freemium preview mode when `free_max_limit > 0` and caller did not attach an L402 header
+				authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+				hasL402Hdr := strings.HasPrefix(authHdr, "L402 ") || strings.HasPrefix(authHdr, "LSAT ")
+				if !hasL402Hdr && pol.Delivery.FreeMaxLimit > 0 {
+					ctx := context.WithValue(r.Context(), paidOrEntitledCtxKey, false)
+					ctx = context.WithValue(ctx, accessGrantCtxKey, "freemium_preview")
+					next.ServeHTTP(w, r.WithContext(ctx))
+					return
+				}
+				// 3. Otherwise challenge/consume L402 Lightning payment
+				if d.L402 == nil {
+					writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Lightning L402 payment rail disabled"})
+					return
+				}
+				d.L402.RequirePayment(priceSats, l402CapName)(http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
+					ctx := context.WithValue(r2.Context(), paidOrEntitledCtxKey, true)
+					ctx = context.WithValue(ctx, accessGrantCtxKey, "l402_paid")
+					next.ServeHTTP(w2, r2.WithContext(ctx))
+				})).ServeHTTP(w, r)
+
+			case rules.AccessL402PerCall:
+				if d.L402 == nil {
+					writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Lightning L402 payment rail disabled"})
+					return
+				}
+				d.L402.RequirePayment(priceSats, l402CapName)(http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
+					ctx := context.WithValue(r2.Context(), paidOrEntitledCtxKey, true)
+					ctx = context.WithValue(ctx, accessGrantCtxKey, "l402_paid")
+					next.ServeHTTP(w2, r2.WithContext(ctx))
+				})).ServeHTTP(w, r)
+
+			default:
+				next.ServeHTTP(w, r)
+			}
+		})
+	}
 }
 
 func (d *Dependencies) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -119,12 +245,20 @@ func (d *Dependencies) handleFavoritesFeed(w http.ResponseWriter, r *http.Reques
 	loc := ResolveShopperLocation(r)
 	limit := clampLimit(r.URL.Query().Get("limit"), 12, 48)
 	minWoT := parseFloatOr(r.URL.Query().Get("min_wot"), d.Cfg.MinDiscoverWoT)
+	isPaid, _ := r.Context().Value(paidOrEntitledCtxKey).(bool)
+	grant, _ := r.Context().Value(accessGrantCtxKey).(string)
 
 	products := d.queryWeightedProducts(r.Context(), loc.Country, minWoT, limit)
+	products = d.Rules.ApplyProductPlacement(r.Context(), d.DB, "favorites", products, loc.Country)
+	if pol, ok := d.Rules.Capability("feed:favorites"); ok {
+		pol.Delivery.MinWoTScore = minWoT
+		products = d.Rules.ApplyDeliveryRules(products, isPaid, pol)
+	}
 	merchants := d.queryWeightedMerchants(r.Context(), loc.Country, minWoT, limit)
 	events := d.queryDiscoveryEvents(r.Context(), false, "", limit)
 
 	writeJSON(w, http.StatusOK, map[string]any{
+		"access_grant":                grant,
 		"shopper_location":            loc,
 		"observer_pubkey":             d.Cfg.ConduitRootObserverPubkey,
 		"non_reservable_display_only": true,
@@ -215,10 +349,23 @@ func (d *Dependencies) handleSearchFeed(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if scope == "all" || scope == "products" {
-		resp["products"] = d.hydrateProductsWithFoundationRules(r.Context(), res.Coordinates, category, merchantPK, loc.Country, minWoT, limit)
+		prods := d.hydrateProductsWithFoundationRules(r.Context(), res.Coordinates, category, merchantPK, loc.Country, minWoT, limit)
+		prods = d.Rules.ApplyProductPlacement(r.Context(), d.DB, "search", prods, loc.Country)
+		if pol, ok := d.Rules.Capability("feed:search"); ok {
+			pol.Delivery.MinWoTScore = minWoT
+			isPaid, _ := r.Context().Value(paidOrEntitledCtxKey).(bool)
+			prods = d.Rules.ApplyDeliveryRules(prods, isPaid, pol)
+		}
+		resp["products"] = prods
 	}
 	if scope == "all" || scope == "merchants" {
-		resp["merchants"] = d.hydrateMerchantsWithFoundationRules(r.Context(), res.MatchedPubkeys, loc.Country, minWoT, limit)
+		merch := d.hydrateMerchantsWithFoundationRules(r.Context(), res.MatchedPubkeys, loc.Country, minWoT, limit)
+		if pol, ok := d.Rules.Capability("feed:search"); ok {
+			pol.Delivery.MinWoTScore = minWoT
+			isPaid, _ := r.Context().Value(paidOrEntitledCtxKey).(bool)
+			merch = d.Rules.ApplyDeliveryRules(merch, isPaid, pol)
+		}
+		resp["merchants"] = merch
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -671,8 +818,12 @@ func (d *Dependencies) handlePaymentDiscovery(w http.ResponseWriter, r *http.Req
 	if d.CtxVM != nil {
 		tools = d.CtxVM.Tools()
 	}
+	ruleset, rulesSource := d.Rules.Snapshot()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"lightning_provider": d.Cfg.LightningProvider,
+		"ruleset_id":         ruleset.RulesetID,
+		"ruleset_version":    ruleset.Version,
+		"ruleset_source":     rulesSource,
 		"l402": map[string]any{
 			"subscription_pro_sats": d.Cfg.ProTierPriceSats,
 			"wot_export_sats":       d.Cfg.WoTExportPriceSats,
@@ -681,8 +832,13 @@ func (d *Dependencies) handlePaymentDiscovery(w http.ResponseWriter, r *http.Req
 				"subscription_upgrade": "POST /api/v1/subscriptions/upgrade",
 				"wot_export":           "GET /api/v1/pro/wot/export",
 				"firehose":             "GET /api/v1/pro/feeds/firehose",
+				"custom_feeds":         "GET /api/v1/feeds/custom/{feedKey}",
+				"placement_boost":      "POST /api/v1/placements/boost",
+				"ruleset":              "GET /api/v1/payments/ruleset",
 			},
 		},
+		"tiers":     ruleset.Tiers,
+		"placement": ruleset.Placement,
 		"contextvm": map[string]any{
 			"enabled":               d.Cfg.ContextVMEnabled,
 			"server_pubkey":         d.Cfg.RelayPubkey,
@@ -696,6 +852,87 @@ func (d *Dependencies) handlePaymentDiscovery(w http.ResponseWriter, r *http.Req
 			"capabilities":          tools,
 		},
 	})
+}
+
+func (d *Dependencies) handleGetMonetizationRuleset(w http.ResponseWriter, _ *http.Request) {
+	ruleset, source := d.Rules.Snapshot()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"source":  source,
+		"ruleset": ruleset,
+	})
+}
+
+// handleCustomRulesetFeed dynamically serves any feed configured under `"feed:custom:<feedKey>"`
+// in `config/monetization_rules.json` or Supabase `public.monetization_rulesets`.
+func (d *Dependencies) handleCustomRulesetFeed(w http.ResponseWriter, r *http.Request) {
+	feedKey := strings.ToLower(strings.TrimSpace(chi.URLParam(r, "feedKey")))
+	capKey := "feed:custom:" + feedKey
+	pol, exists := d.Rules.Capability(capKey)
+	if !exists || !pol.Enabled {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "custom feed '" + feedKey + "' not found or disabled in ruleset"})
+		return
+	}
+
+	d.gateCapability(capKey, "feed_custom_"+feedKey, pol.PriceSats)(http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
+		loc := ResolveShopperLocation(r2)
+		isPaid, _ := r2.Context().Value(paidOrEntitledCtxKey).(bool)
+		grant, _ := r2.Context().Value(accessGrantCtxKey).(string)
+
+		q := security.SanitizeSearchQuery(r2.URL.Query().Get("q"), 256)
+		cat := security.SanitizeSearchQuery(strings.ToLower(r2.URL.Query().Get("category")), 64)
+		if pol.QueryFilter != nil {
+			if q == "" {
+				q = pol.QueryFilter.Query
+			}
+			if cat == "" {
+				cat = strings.ToLower(pol.QueryFilter.Category)
+			}
+		}
+
+		maxLim := pol.Delivery.PaidMaxLimit
+		if !isPaid && pol.Delivery.FreeMaxLimit > 0 {
+			maxLim = pol.Delivery.FreeMaxLimit
+		}
+		if maxLim <= 0 {
+			maxLim = 50
+		}
+		limit := clampLimit(r2.URL.Query().Get("limit"), maxLim, maxLim)
+		minWoT := pol.Delivery.MinWoTScore
+		if minWoT <= 0 {
+			minWoT = d.Cfg.MinDiscoverWoT
+		}
+
+		var coords []string
+		source := "supabase_ruleset_feed"
+		if q != "" && d.BS != nil {
+			if sr, err := d.BS.Search(r2.Context(), brainstorm.SearchRequest{
+				Scope:   "products",
+				Query:   q,
+				Country: loc.Country,
+				MinWoT:  minWoT,
+				Limit:   limit,
+			}); err == nil {
+				coords = sr.Coordinates
+				source = sr.Source
+			}
+		}
+
+		products := d.hydrateProductsWithFoundationRules(r2.Context(), coords, cat, "", loc.Country, minWoT, limit*2)
+		products = d.Rules.ApplyProductPlacement(r2.Context(), d.DB, capKey, products, loc.Country)
+		products = d.Rules.ApplyDeliveryRules(products, isPaid, pol)
+
+		writeJSON(w2, http.StatusOK, map[string]any{
+			"feed_key":                    feedKey,
+			"capability":                  capKey,
+			"access_grant":                grant,
+			"paid_or_subscriber_entitled": isPaid,
+			"source":                      source,
+			"shopper_location":            loc,
+			"non_reservable_display_only": true,
+			"count":                       len(products),
+			"products":                    products,
+		})
+	})).ServeHTTP(w, r)
 }
 
 func (d *Dependencies) handlePaymentStatus(w http.ResponseWriter, r *http.Request) {
@@ -763,11 +1000,16 @@ func (d *Dependencies) handleSubscriptionUpgrade(w http.ResponseWriter, r *http.
 	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
 	var body struct {
 		Pubkey string `json:"pubkey"`
+		Tier   string `json:"tier"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	pk := strings.ToLower(strings.TrimSpace(body.Pubkey))
 	if pk == "" {
 		pk = strings.ToLower(strings.TrimSpace(r.URL.Query().Get("pubkey")))
+	}
+	tierName := strings.ToLower(strings.TrimSpace(body.Tier))
+	if tierName == "" {
+		tierName = "pro"
 	}
 	boundPK, hasBound := payments.GetBoundPayerPubkey(r.Context())
 	if pk == "" && hasBound {
@@ -790,7 +1032,6 @@ func (d *Dependencies) handleSubscriptionUpgrade(w http.ResponseWriter, r *http.
 		return
 	}
 
-	// Note: RequirePayment middleware already atomically verified and consumed the L402 challenge row.
 	paymentHash, _ := payments.GetSettledPaymentHash(r.Context())
 	if paymentHash != "" && d.DB != nil {
 		_, _ = d.DB.Exec(r.Context(), `
@@ -799,26 +1040,95 @@ func (d *Dependencies) handleSubscriptionUpgrade(w http.ResponseWriter, r *http.
 			WHERE payment_hash = $1`, paymentHash, pk)
 	}
 
-	_, err := d.DB.Exec(r.Context(), `
-		INSERT INTO public.profiles (pubkey, role, subscription_tier, active_listing_cap, subscription_expires_at)
-		VALUES ($1, 'merchant', 'pro', $2, NOW() + INTERVAL '30 days')
-		ON CONFLICT (pubkey) DO UPDATE SET
-			role = 'merchant',
-			subscription_tier = 'pro',
-			active_listing_cap = $2,
-			subscription_expires_at = GREATEST(COALESCE(public.profiles.subscription_expires_at, NOW()), NOW()) + INTERVAL '30 days'`,
-		pk, d.Cfg.ProTierListingCap)
+	tierSpec, err := d.Rules.GrantSubscriptionEntitlement(r.Context(), d.DB, pk, tierName, "l402", paymentHash)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":             "upgraded",
-		"pubkey":             pk,
-		"subscription_tier":  "pro",
-		"active_listing_cap": d.Cfg.ProTierListingCap,
-		"payment_hash":       paymentHash,
+		"status":                "upgraded",
+		"pubkey":                pk,
+		"subscription_tier":     tierName,
+		"active_listing_cap":    tierSpec.ActiveListingCap,
+		"entitled_capabilities": tierSpec.EntitledCapabilities,
+		"payment_hash":          paymentHash,
+	})
+}
+
+func (d *Dependencies) handlePurchasePlacementBoost(w http.ResponseWriter, r *http.Request) {
+	plPolicy := d.Rules.Placement()
+	if !plPolicy.PromotedSlots.Enabled {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "promoted product placements are currently disabled in monetization_rules.json"})
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+	var body struct {
+		Coordinate string `json:"coordinate"`
+		FeedScope  string `json:"feed_scope"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !strings.HasPrefix(body.Coordinate, "30402:") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expected 30402:<pubkey>:<d> product coordinate"})
+		return
+	}
+	parts := strings.SplitN(body.Coordinate, ":", 3)
+	if len(parts) != 3 || !nostr.IsValid32ByteHex(parts[1]) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid 30402 product coordinate"})
+		return
+	}
+	merchPK := strings.ToLower(parts[1])
+	scope := strings.ToLower(strings.TrimSpace(body.FeedScope))
+	if scope == "" {
+		scope = "all"
+	}
+
+	// Enforce WoT safety floor so low-trust/spam merchants can never purchase promoted slots
+	if d.DB != nil {
+		var wot float64
+		var pStatus string
+		if err := d.DB.QueryRow(r.Context(), `SELECT wot_score, policy_status FROM public.profiles WHERE pubkey = $1`, merchPK).Scan(&wot, &pStatus); err != nil || pStatus != "allowed" || wot < plPolicy.MinWoTForPlacement {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "merchant does not meet minimum Web of Trust requirement for placement boost"})
+			return
+		}
+	}
+
+	hours := plPolicy.PromotedSlots.BoostDurationHours
+	if hours <= 0 {
+		hours = 24
+	}
+	label := plPolicy.PromotedSlots.DisclosureLabel
+	if label == "" {
+		label = "promoted"
+	}
+	paymentHash, _ := payments.GetSettledPaymentHash(r.Context())
+	var hashPtr *string
+	if paymentHash != "" {
+		hashPtr = &paymentHash
+	}
+
+	if d.DB != nil {
+		_, err := d.DB.Exec(r.Context(), `
+			INSERT INTO public.paid_placements (
+				target_coordinate, pubkey, feed_scope, placement_label, boost_multiplier,
+				status, payment_hash, amount_sats_paid, starts_at, expires_at
+			) VALUES (
+				$1, $2, $3, $4, 1.25,
+				'active', $5, $6, NOW(), NOW() + ($7 || ' hours')::interval
+			)`, body.Coordinate, merchPK, scope, label, hashPtr, plPolicy.PromotedSlots.BoostPriceSats, strconv.Itoa(hours))
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"status":          "placement_active",
+		"coordinate":      body.Coordinate,
+		"feed_scope":      scope,
+		"placement_label": label,
+		"duration_hours":  hours,
+		"payment_hash":    paymentHash,
 	})
 }
 
@@ -853,14 +1163,16 @@ func (d *Dependencies) handleProWoTExport(w http.ResponseWriter, r *http.Request
 			})
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"count": len(items), "profiles": items})
+	grant, _ := r.Context().Value(accessGrantCtxKey).(string)
+	writeJSON(w, http.StatusOK, map[string]any{"access_grant": grant, "count": len(items), "profiles": items})
 }
 
 func (d *Dependencies) handleProFirehose(w http.ResponseWriter, r *http.Request) {
 	loc := ResolveShopperLocation(r)
+	grant, _ := r.Context().Value(accessGrantCtxKey).(string)
 	limit := clampLimit(r.URL.Query().Get("limit"), 100, 250)
 	products := d.hydrateProductsWithFoundationRules(r.Context(), nil, "", "", loc.Country, d.Cfg.MinDiscoverWoT, limit)
-	writeJSON(w, http.StatusOK, map[string]any{"count": len(products), "products": products})
+	writeJSON(w, http.StatusOK, map[string]any{"access_grant": grant, "count": len(products), "products": products})
 }
 
 // ============================================================================

@@ -292,13 +292,16 @@ func AppGateMiddleware(cfg *config.Config) func(http.Handler) http.Handler {
 
 func isL402MonetizedPath(p string) bool {
 	return strings.HasPrefix(p, "/api/v1/pro/") ||
+		strings.HasPrefix(p, "/api/v1/feeds/custom/") ||
 		p == "/api/v1/subscriptions/upgrade" ||
+		p == "/api/v1/placements/boost" ||
 		strings.HasPrefix(p, "/api/v1/payments/status/")
 }
 
 func isNIP98ExemptPath(p string) bool {
 	return p == "/api/v1/health" ||
 		p == "/api/v1/payments/discovery" ||
+		p == "/api/v1/payments/ruleset" ||
 		p == "/api/v1/webhooks/lnbits"
 }
 

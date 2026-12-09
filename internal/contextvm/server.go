@@ -19,6 +19,7 @@ import (
 	"github.com/conduit-market/newrelay/internal/config"
 	"github.com/conduit-market/newrelay/internal/domain"
 	"github.com/conduit-market/newrelay/internal/payments"
+	"github.com/conduit-market/newrelay/internal/rules"
 	"github.com/conduit-market/newrelay/internal/security"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -28,10 +29,11 @@ const maxCtxVMContentBytes = 128 * 1024
 const maxTransparentWatchers = 32
 
 type ToolSpec struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	PriceSats   int64          `json:"-"`
-	InputSchema map[string]any `json:"inputSchema"`
+	Name          string         `json:"name"`
+	Description   string         `json:"description"`
+	PriceSats     int64          `json:"-"`
+	CapabilityKey string         `json:"-"`
+	InputSchema   map[string]any `json:"inputSchema"`
 }
 
 type Server struct {
@@ -39,6 +41,7 @@ type Server struct {
 	db             *pgxpool.Pool
 	bs             *brainstorm.Service
 	l402           *payments.L402Service
+	rules          *rules.Engine
 	serverSK       nostr.SecretKey
 	serverPK       nostr.PubKey
 	hasKey         bool
@@ -64,6 +67,7 @@ func NewServer(
 		db:          db,
 		bs:          bs,
 		l402:        l402,
+		rules:       rules.NewEngine(cfg),
 		rateLimiter: security.NewRateLimiter(perMin, max(4, perMin/3)),
 		replay:      security.NewReplayGuard(32768),
 		watcherSem:  make(chan struct{}, maxTransparentWatchers),
@@ -78,16 +82,34 @@ func NewServer(
 	return s
 }
 
+func (s *Server) SetRulesEngine(re *rules.Engine) {
+	if re != nil {
+		s.rules = re
+	}
+}
+
 func (s *Server) SetBroadcaster(fn func(ev nostr.Event)) {
 	s.broadcastFn = fn
 }
 
 func (s *Server) Tools() []ToolSpec {
+	proPrice := s.cfg.ProTierPriceSats
+	wotPrice := s.cfg.WoTExportPriceSats
+	if s.rules != nil {
+		if c, ok := s.rules.Capability("subscription:pro"); ok && c.PriceSats > 0 {
+			proPrice = c.PriceSats
+		}
+		if c, ok := s.rules.Capability("wot:export"); ok && c.PriceSats > 0 {
+			wotPrice = c.PriceSats
+		}
+	}
+
 	return []ToolSpec{
 		{
-			Name:        "search_marketplace",
-			Description: "Search WoT-ranked NIP-99 products, merchants, and event markets on Conduit",
-			PriceSats:   0,
+			Name:          "search_marketplace",
+			Description:   "Search WoT-ranked NIP-99 products, merchants, and event markets on ACE Relay",
+			PriceSats:     0,
+			CapabilityKey: "feed:search",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -111,21 +133,24 @@ func (s *Server) Tools() []ToolSpec {
 			},
 		},
 		{
-			Name:        "upgrade_merchant_subscription",
-			Description: "Upgrade a merchant pubkey to Pro listing quota via CEP-8 / L402 Lightning settlement",
-			PriceSats:   s.cfg.ProTierPriceSats,
+			Name:          "upgrade_merchant_subscription",
+			Description:   "Upgrade a merchant pubkey to Pro listing quota via CEP-8 / L402 Lightning settlement",
+			PriceSats:     proPrice,
+			CapabilityKey: "subscription:pro",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"pubkey"},
 				"properties": map[string]any{
 					"pubkey": map[string]any{"type": "string"},
+					"tier":   map[string]any{"type": "string"},
 				},
 			},
 		},
 		{
-			Name:        "export_wot_dataset",
-			Description: "Paid bulk export of reconciled Conduit merchant WoT rankings and readiness scores",
-			PriceSats:   s.cfg.WoTExportPriceSats,
+			Name:          "export_wot_dataset",
+			Description:   "Subscriber-included or paid bulk export of reconciled Conduit merchant WoT rankings and readiness scores",
+			PriceSats:     wotPrice,
+			CapabilityKey: "wot:export",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -376,11 +401,22 @@ func (s *Server) handleToolCall(
 		invHash := hashInvocation(toolName, args)
 
 		paid := false
-		// 1. Check CEP-8 direct_payment bearer L402 optimization tag: ["direct_payment", "l402", "<mac>:<preimage>"]
-		if dp := ev.Tags.Find("direct_payment"); len(dp) >= 3 && strings.EqualFold(dp[1], "l402") && s.l402 != nil {
-			if _, boundPK, err := s.l402.VerifyAndConsumeL402Token(ctx, dp[2], capability, spec.PriceSats); err == nil {
-				if boundPK == "" || boundPK == ev.PubKey.Hex() {
+		// 0. Check JSON Ruleset subscriber entitlement first (for `subscriber_or_l402` capabilities)
+		if spec.CapabilityKey != "" && s.rules != nil {
+			if pol, ok := s.rules.Capability(spec.CapabilityKey); ok && pol.AccessMode == rules.AccessSubscriberOrL402 {
+				if entitled, _ := s.rules.IsSubscriberEntitled(ctx, s.db, ev.PubKey.Hex(), spec.CapabilityKey); entitled {
 					paid = true
+				}
+			}
+		}
+
+		// 1. Check CEP-8 direct_payment bearer L402 optimization tag: ["direct_payment", "l402", "<mac>:<preimage>"]
+		if !paid {
+			if dp := ev.Tags.Find("direct_payment"); len(dp) >= 3 && strings.EqualFold(dp[1], "l402") && s.l402 != nil {
+				if _, boundPK, err := s.l402.VerifyAndConsumeL402Token(ctx, dp[2], capability, spec.PriceSats); err == nil {
+					if boundPK == "" || boundPK == ev.PubKey.Hex() {
+						paid = true
+					}
 				}
 			}
 		}
@@ -625,21 +661,18 @@ func (s *Server) executeTool(ctx context.Context, callerPubkey string, toolName 
 				return nil, fmt.Errorf("caller pubkey must match upgraded merchant pubkey")
 			}
 		}
-		if s.db != nil {
-			_, err := s.db.Exec(ctx, `
-				INSERT INTO public.profiles (pubkey, role, subscription_tier, active_listing_cap, subscription_expires_at)
-				VALUES ($1, 'merchant', 'pro', $2, NOW() + INTERVAL '30 days')
-				ON CONFLICT (pubkey) DO UPDATE SET
-					role = 'merchant',
-					subscription_tier = 'pro',
-					active_listing_cap = $2,
-					subscription_expires_at = GREATEST(COALESCE(public.profiles.subscription_expires_at, NOW()), NOW()) + INTERVAL '30 days'`,
-				pk, s.cfg.ProTierListingCap)
-			if err != nil {
-				return nil, err
-			}
+		tierName := strings.ToLower(strings.TrimSpace(func() string {
+			v, _ := args["tier"].(string)
+			return v
+		}()))
+		if tierName == "" {
+			tierName = "pro"
 		}
-		return map[string]any{"status": "upgraded", "pubkey": pk, "tier": "pro", "active_listing_cap": s.cfg.ProTierListingCap}, nil
+		tierSpec, err := s.rules.GrantSubscriptionEntitlement(ctx, s.db, pk, tierName, "contextvm_cep8", "")
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"status": "upgraded", "pubkey": pk, "tier": tierName, "active_listing_cap": tierSpec.ActiveListingCap}, nil
 
 	case "export_wot_dataset":
 		minWoT := s.cfg.MinDiscoverWoT

@@ -62,6 +62,8 @@ type Config struct {
 	NWCURI                       string
 	L402SecretKey                string
 	L402InvoiceTTL               time.Duration
+	MonetizationRulesPath        string
+	MonetizationLoadFromDB       bool
 	ContextVMEnabled             bool
 	ContextVMAnnounceRelays      []string
 	ContextVMSupportEncryption   bool
@@ -146,6 +148,8 @@ func Load() *Config {
 		NWCURI:                       getEnv("NWC_URI", ""),
 		L402SecretKey:                getEnv("L402_SECRET_KEY", ""),
 		L402InvoiceTTL:               time.Duration(getEnvInt("L402_INVOICE_TTL_SEC", 900)) * time.Second,
+		MonetizationRulesPath:        getEnv("MONETIZATION_RULES_PATH", "config/monetization_rules.json"),
+		MonetizationLoadFromDB:       getEnvBool("MONETIZATION_LOAD_FROM_DB", true),
 		ContextVMEnabled:             getEnv("CONTEXTVM_ENABLED", "true") == "true",
 		ContextVMAnnounceRelays:      splitAnnounceRelays(),
 		ContextVMSupportEncryption:   getEnv("CONTEXTVM_SUPPORT_ENCRYPTION", "true") == "true",

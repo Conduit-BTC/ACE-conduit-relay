@@ -97,6 +97,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	cfg.NIP42AuthEnabled = true
 	cfg.NIP42AuthMode = "giftwrap"
 	cfg.NIP98AuthEnabled = true
+	cfg.MonetizationRulesPath = "../config/monetization_rules.json"
 	cfg.ContextVMEnabled = true
 	cfg.ContextVMAnnounceRelays = nil
 
@@ -333,6 +334,42 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	// Now 3rd product succeeds under Pro tier!
 	if err := wsClient.Publish(ctx, teapot); err != nil {
 		t.Fatalf("expected 3rd product to succeed after Pro upgrade, got %v", err)
+	}
+
+	// Verify JSON Monetization Ruleset:
+	// (a) Unpaid caller hitting /api/v1/feeds/custom/verified_ready gets freemium_preview with merchant_wot_score redacted
+	previewCustom := getJSONMap(t, ts.URL+"/api/v1/feeds/custom/verified_ready?country=US")
+	if previewCustom["access_grant"] != "freemium_preview" {
+		t.Fatalf("expected freemium_preview grant on unpaid custom feed, got %v", previewCustom["access_grant"])
+	}
+	if prods, ok := previewCustom["products"].([]any); ok && len(prods) > 0 {
+		firstCard := prods[0].(map[string]any)
+		if _, leaked := firstCard["merchant_wot_score"]; leaked {
+			t.Fatalf("expected merchant_wot_score to be redacted in unpaid freemium preview")
+		}
+	}
+
+	// (b) Active Pro subscriber (merchPK) authenticating via NIP-98 bypasses per-call L402 on /pro/wot/export & /feeds/custom/verified_ready!
+	wotSubURL := ts.URL + "/api/v1/pro/wot/export?limit=10"
+	wotSubNIP98 := nostr.Event{
+		PubKey:    merchPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindNIP98HTTPAuth,
+		Tags:      nostr.Tags{{"u", wotSubURL}, {"method", "GET"}},
+	}
+	_ = wotSubNIP98.Sign(merchSK)
+	wotSubRaw, _ := json.Marshal(wotSubNIP98)
+	wotSubReq, _ := http.NewRequest(http.MethodGet, wotSubURL, nil)
+	wotSubReq.Header.Set("Authorization", "Nostr "+base64.StdEncoding.EncodeToString(wotSubRaw))
+	wotSubResp, err := http.DefaultClient.Do(wotSubReq)
+	if err != nil || wotSubResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected active Pro subscriber to bypass L402 on /pro/wot/export via NIP-98, got %v %v", wotSubResp, err)
+	}
+	var wotSubData map[string]any
+	_ = json.NewDecoder(wotSubResp.Body).Decode(&wotSubData)
+	wotSubResp.Body.Close()
+	if wotSubData["access_grant"] != "subscriber_entitlement:pro" {
+		t.Fatalf("expected subscriber_entitlement:pro grant, got %v", wotSubData["access_grant"])
 	}
 
 	// 6. PR #15 Three-Layer Event Markets Redesign + Automatic terms_hash Invalidation

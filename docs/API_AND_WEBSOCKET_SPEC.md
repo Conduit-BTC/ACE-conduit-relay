@@ -32,7 +32,9 @@
 * **`GET /api/v1/health`**
   * Returns Supabase connectivity, active Lightning rail (`lnbits` or `nwc`), ContextVM status, and per-relay Brainstorm circuit-breaker state.
 * **`GET /api/v1/payments/discovery`**
-  * Returns L402 satoshi pricing, protected REST routes, and ContextVM server metadata (`server_pubkey`, `announcement_kinds: [11316, 11317]`, `transport_kind: 25910`, `pmis: ["bitcoin-lightning-bolt11", "l402"]`, and MCP tool schemas).
+  * Returns L402 satoshi pricing, active ruleset metadata (`ruleset_id`, `ruleset_version`, `ruleset_source`, `tiers`, `placement`), protected REST routes, and ContextVM server metadata (`server_pubkey`, `announcement_kinds: [11316, 11317]`, `transport_kind: 25910`, `pmis: ["bitcoin-lightning-bolt11", "l402"]`, and MCP tool schemas).
+* **`GET /api/v1/payments/ruleset`**
+  * Returns the complete active JSON monetization, subscriber entitlement, delivery redaction, and placement policy (`config/monetization_rules.json` or active `public.monetization_rulesets` override). See [`MONETIZATION_AND_PLACEMENT_RULES.md`](./MONETIZATION_AND_PLACEMENT_RULES.md).
 
 ### 3.2 Buyer & Public Marketplace Feeds
 * **`GET /api/v1/feeds/favorites`** *(alias: `/api/v1/feeds/featured`)*
@@ -70,7 +72,9 @@
     3. `kind: 30410` booth has `status = 'accepted'` AND `terms_valid = TRUE` (`SHA256([start, end, location, collection_mode, collection_policy, rate_bps])`). If an organizer changes schedule, venue, or fee rate on `31922/31923` or `30409`, ACE Relay automatically recomputes `terms_valid` and drops invalidated booths until re-signed.
     4. Returns effective event price (booth override or inherited `30402` base price), event quantity (`null` = confirmation required, `0` = sold out), `handoff_mode`, `pickup_label`, and `booth_30410_event_id` for checkout pinning.
 * **`GET /api/v1/feeds/following?pubkey=<64-hex>`**
-  * Returns chronological active listings from merchants followed (`kind: 3`) by `pubkey`.
+  * Returns chronological active listings from merchants followed (`kind: 3`) by `pubkey` (or `pubkey=me` when authenticated via NIP-98).
+* **`GET /api/v1/feeds/custom/{feedKey}`**
+  * Dynamically serves any custom feed (`feed:custom:<feedKey>`) defined in `config/monetization_rules.json` or `public.monetization_rulesets`, enforcing its configured `access_mode` (`public`, `nip98_free`, `subscriber_or_l402`, `l402_per_call`, `subscriber_only`), limits, WoT floor, and unpaid field redactions without code changes.
 
 ### 3.3 Enriched Merchant Profiles & Tagging
 * **`GET /api/v1/merchants/{pubkey}`**
@@ -97,13 +101,15 @@
   * **Cryptographic Webhook & NWC Verification**: LNBits webhooks (`X-Webhook-Secret` header only) require either `SHA256(preimage) == payment_hash` or live `LookupInvoice` confirmation; NWC `23195` responses verify Schnorr signatures against `WalletPubkey`.
 * **`POST /api/v1/subscriptions/upgrade`** *(L402 Protected)*
   * **Unpaid Request**: Returns `HTTP 402 Payment Required` with `WWW-Authenticate: L402 macaroon="<base64>", invoice="<bolt11>"`.
-  * **Paid Retry**: Send `Authorization: L402 <macaroon>:<hex_preimage>` with JSON body `{"pubkey": "<64-hex>"}` (must match Macaroon `pubkey` caveat and optional `X-Nostr-Auth` NIP-98 pubkey). Upgrades merchant to `pro` (`active_listing_cap = PRO_TIER_LISTING_CAP` for 30 days).
+  * **Paid Retry**: Send `Authorization: L402 <macaroon>:<hex_preimage>` with JSON body `{"pubkey": "<64-hex>", "tier": "pro"}`. Atomically marks `payment_challenges` `consumed`, inserts an auditable row in `public.subscriber_entitlements`, and updates `public.profiles`.
+* **`POST /api/v1/placements/boost`** *(JSON Ruleset + L402 Protected)*
+  * Inert (`403`) while `placement.promoted_slots.enabled = false` in `monetization_rules.json`. When enabled, charges `boost_price_sats` via L402, verifies merchant `wot_score >= min_wot_for_placement`, and records an active promoted slot in `public.paid_placements`.
 * **`GET /api/v1/payments/status/{paymentHash}`**
   * Validates 64-hex `paymentHash` against known relay challenges (blocking SSRF/path-traversal and arbitrary wallet probing) and polls Supabase + LNBits/NWC `LookupInvoice`.
 * **`POST /api/v1/webhooks/lnbits`**
   * Verifies `X-Webhook-Secret` header in constant time + cryptographic preimage or upstream `LookupInvoice` before marking `pending` challenges `settled`.
-* **`GET /api/v1/pro/wot/export`** & **`GET /api/v1/pro/feeds/firehose`** *(L402 Protected)*
-  * Single-use per-request Lightning-monetized bulk feeds for external indexers and autonomous agents.
+* **`GET /api/v1/pro/wot/export`** & **`GET /api/v1/pro/feeds/firehose`** *(Subscriber-Included or L402 Protected)*
+  * Configured as `subscriber_or_l402` by default: active `pro`/`enterprise` subscribers authenticating via NIP-98 (`Authorization: Nostr ...`) receive immediate free access (`access_grant: "subscriber_entitlement:pro"`), while unsubscribed callers pay per-request via L402.
 
 ---
 
