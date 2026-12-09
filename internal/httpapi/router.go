@@ -1,8 +1,10 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -87,8 +89,7 @@ func NewRouter(d Dependencies) http.Handler {
 		v1.With(payLimiter.Middleware(ipExt)).Get("/payments/status/{paymentHash}", d.handlePaymentStatus)
 		v1.With(payLimiter.Middleware(ipExt)).Post("/webhooks/lnbits", d.handleLNBitsWebhook)
 
-		v1.With(payLimiter.Middleware(ipExt), d.gateCapability("subscription:pro", "subscription_pro", d.Cfg.ProTierPriceSats)).
-			Post("/subscriptions/upgrade", d.handleSubscriptionUpgrade)
+		v1.With(payLimiter.Middleware(ipExt)).Post("/subscriptions/upgrade", d.handleSubscriptionUpgrade)
 
 		v1.With(payLimiter.Middleware(ipExt), d.gateCapability("wot:export", "wot_export", d.Cfg.WoTExportPriceSats)).
 			Get("/pro/wot/export", d.handleProWoTExport)
@@ -997,63 +998,99 @@ func (d *Dependencies) handleLNBitsWebhook(w http.ResponseWriter, r *http.Reques
 }
 
 func (d *Dependencies) handleSubscriptionUpgrade(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+	if d.L402 == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Lightning L402 payment rail disabled"})
+		return
+	}
+
+	// Peek body safely so `tier` and `pubkey` are available both during 402 challenge minting and paid redemption
+	var rawBody []byte
+	if r.Body != nil {
+		var rErr error
+		rawBody, rErr = io.ReadAll(http.MaxBytesReader(w, r.Body, 16*1024))
+		if rErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(rawBody))
+	}
+
 	var body struct {
 		Pubkey string `json:"pubkey"`
 		Tier   string `json:"tier"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
-	pk := strings.ToLower(strings.TrimSpace(body.Pubkey))
-	if pk == "" {
-		pk = strings.ToLower(strings.TrimSpace(r.URL.Query().Get("pubkey")))
+	if len(rawBody) > 0 {
+		_ = json.Unmarshal(rawBody, &body)
 	}
+
 	tierName := strings.ToLower(strings.TrimSpace(body.Tier))
+	if tierName == "" {
+		tierName = strings.ToLower(strings.TrimSpace(r.URL.Query().Get("tier")))
+	}
 	if tierName == "" {
 		tierName = "pro"
 	}
-	boundPK, hasBound := payments.GetBoundPayerPubkey(r.Context())
-	if pk == "" && hasBound {
-		pk = boundPK
-	}
-	nip98PK, hasNIP98 := auth.GetNIP98Pubkey(r.Context())
-	if pk == "" && hasNIP98 {
-		pk = nip98PK
-	}
-	if !nostr.IsValid32ByteHex(pk) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid 64-char hex pubkey required"})
+
+	tierSpec, tierExists := d.Rules.Tier(tierName)
+	if !tierExists || tierSpec.PriceSats <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown or non-purchasable subscription tier: " + tierName})
 		return
 	}
-	if hasBound && pk != boundPK {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "target pubkey does not match macaroon-bound payer pubkey"})
-		return
-	}
-	if hasNIP98 && pk != nip98PK {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "target pubkey does not match NIP-98 authenticated pubkey"})
+	if pol, hasCap := d.Rules.Capability("subscription:" + tierName); hasCap && !pol.Enabled {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "subscription tier '" + tierName + "' is disabled in ruleset"})
 		return
 	}
 
-	paymentHash, _ := payments.GetSettledPaymentHash(r.Context())
-	if paymentHash != "" && d.DB != nil {
-		_, _ = d.DB.Exec(r.Context(), `
-			UPDATE public.payment_challenges
-			SET payer_pubkey = COALESCE(payer_pubkey, $2)
-			WHERE payment_hash = $1`, paymentHash, pk)
-	}
+	l402CapName := "subscription_" + tierName
+	d.L402.RequirePayment(tierSpec.PriceSats, l402CapName)(http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
+		pk := strings.ToLower(strings.TrimSpace(body.Pubkey))
+		if pk == "" {
+			pk = strings.ToLower(strings.TrimSpace(r2.URL.Query().Get("pubkey")))
+		}
+		boundPK, hasBound := payments.GetBoundPayerPubkey(r2.Context())
+		if pk == "" && hasBound {
+			pk = boundPK
+		}
+		nip98PK, hasNIP98 := auth.GetNIP98Pubkey(r2.Context())
+		if pk == "" && hasNIP98 {
+			pk = nip98PK
+		}
+		if !nostr.IsValid32ByteHex(pk) {
+			writeJSON(w2, http.StatusBadRequest, map[string]string{"error": "valid 64-char hex pubkey required"})
+			return
+		}
+		if hasBound && pk != boundPK {
+			writeJSON(w2, http.StatusForbidden, map[string]string{"error": "target pubkey does not match macaroon-bound payer pubkey"})
+			return
+		}
+		if hasNIP98 && pk != nip98PK {
+			writeJSON(w2, http.StatusForbidden, map[string]string{"error": "target pubkey does not match NIP-98 authenticated pubkey"})
+			return
+		}
 
-	tierSpec, err := d.Rules.GrantSubscriptionEntitlement(r.Context(), d.DB, pk, tierName, "l402", paymentHash)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
+		paymentHash, _ := payments.GetSettledPaymentHash(r2.Context())
+		if paymentHash != "" && d.DB != nil {
+			_, _ = d.DB.Exec(r2.Context(), `
+				UPDATE public.payment_challenges
+				SET payer_pubkey = COALESCE(payer_pubkey, $2)
+				WHERE payment_hash = $1`, paymentHash, pk)
+		}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":                "upgraded",
-		"pubkey":                pk,
-		"subscription_tier":     tierName,
-		"active_listing_cap":    tierSpec.ActiveListingCap,
-		"entitled_capabilities": tierSpec.EntitledCapabilities,
-		"payment_hash":          paymentHash,
-	})
+		grantedSpec, err := d.Rules.GrantSubscriptionEntitlement(r2.Context(), d.DB, pk, tierName, "l402", paymentHash)
+		if err != nil {
+			writeJSON(w2, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+
+		writeJSON(w2, http.StatusOK, map[string]any{
+			"status":                "upgraded",
+			"pubkey":                pk,
+			"subscription_tier":     tierName,
+			"active_listing_cap":    grantedSpec.ActiveListingCap,
+			"entitled_capabilities": grantedSpec.EntitledCapabilities,
+			"payment_hash":          paymentHash,
+		})
+	})).ServeHTTP(w, r)
 }
 
 func (d *Dependencies) handlePurchasePlacementBoost(w http.ResponseWriter, r *http.Request) {

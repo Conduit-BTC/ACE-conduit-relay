@@ -97,6 +97,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	cfg.NIP42AuthEnabled = true
 	cfg.NIP42AuthMode = "giftwrap"
 	cfg.NIP98AuthEnabled = true
+	cfg.PaymentRateLimitPerMin = 60
 	cfg.MonetizationRulesPath = "../config/monetization_rules.json"
 	cfg.ContextVMEnabled = true
 	cfg.ContextVMAnnounceRelays = nil
@@ -370,6 +371,38 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	wotSubResp.Body.Close()
 	if wotSubData["access_grant"] != "subscriber_entitlement:pro" {
 		t.Fatalf("expected subscriber_entitlement:pro grant, got %v", wotSubData["access_grant"])
+	}
+
+	// (c) Attempting to claim 100k-sat 'enterprise' tier using a 21k-sat 'subscription_pro' L402 token MUST be rejected!
+	proChal2, err := l402Svc.MintChallenge(ctx, "l402", "subscription_pro", 21000, merchPK.Hex(), "", "")
+	if err != nil {
+		t.Fatalf("mint proChal2 failed: %v", err)
+	}
+	createdPaymentHashes = append(createdPaymentHashes, proChal2.PaymentHash)
+	downgradeAttempt, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/subscriptions/upgrade", bytes.NewReader([]byte(`{"pubkey":"`+merchPK.Hex()+`","tier":"enterprise"}`)))
+	downgradeAttempt.Header.Set("Content-Type", "application/json")
+	downgradeAttempt.Header.Set("Authorization", "L402 "+proChal2.MacaroonB64+":"+lnMock.Preimage())
+	downgradeResp, err := http.DefaultClient.Do(downgradeAttempt)
+	if err != nil || downgradeResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("SECURITY FAILURE: 21k pro token was accepted for 100k enterprise upgrade (status=%v)", downgradeResp)
+	}
+	downgradeResp.Body.Close()
+
+	// (d) Verify Supabase trigger `trg_sync_profile_entitlement`: revoking in `subscriber_entitlements`
+	// immediately resets `profiles.subscription_tier` to 'free', and re-activating restores 'pro'!
+	_, err = pool.Exec(ctx, `UPDATE public.subscriber_entitlements SET status = 'revoked' WHERE pubkey = $1`, merchPK.Hex())
+	if err != nil {
+		t.Fatalf("revoke subscriber_entitlements failed: %v", err)
+	}
+	var syncedTier string
+	_ = pool.QueryRow(ctx, `SELECT subscription_tier FROM public.profiles WHERE pubkey = $1`, merchPK.Hex()).Scan(&syncedTier)
+	if syncedTier != "free" {
+		t.Fatalf("expected Supabase trigger to reset profiles.subscription_tier to 'free', got %q", syncedTier)
+	}
+	_, _ = pool.Exec(ctx, `UPDATE public.subscriber_entitlements SET status = 'active' WHERE pubkey = $1`, merchPK.Hex())
+	_ = pool.QueryRow(ctx, `SELECT subscription_tier FROM public.profiles WHERE pubkey = $1`, merchPK.Hex()).Scan(&syncedTier)
+	if syncedTier != "pro" {
+		t.Fatalf("expected Supabase trigger to restore profiles.subscription_tier to 'pro', got %q", syncedTier)
 	}
 
 	// 6. PR #15 Three-Layer Event Markets Redesign + Automatic terms_hash Invalidation

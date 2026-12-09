@@ -395,7 +395,24 @@ func (s *Server) handleToolCall(
 		return
 	}
 
-	// Gate priced capabilities via CEP-8 + L402
+	// Dynamically enforce tier-specific pricing on `upgrade_merchant_subscription`
+	if toolName == "upgrade_merchant_subscription" && s.rules != nil {
+		reqTier, _ := args["tier"].(string)
+		reqTier = strings.ToLower(strings.TrimSpace(reqTier))
+		if reqTier == "" {
+			reqTier = "pro"
+		}
+		tSpec, ok := s.rules.Tier(reqTier)
+		if !ok || tSpec.PriceSats <= 0 {
+			s.sendResponse(ev.PubKey, ev.ID.Hex(), encrypted, extraTags, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      rpcReq.ID,
+				"error":   map[string]any{"code": -32602, "message": "Unknown or non-purchasable subscription tier: " + reqTier},
+			})
+			return
+		}
+		spec.PriceSats = tSpec.PriceSats
+	}
 	if spec.PriceSats > 0 {
 		capability := "tool:" + spec.Name
 		invHash := hashInvocation(toolName, args)

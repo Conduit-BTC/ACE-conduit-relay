@@ -274,7 +274,10 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	if req.MinWoT < 0 {
 		req.MinWoT = s.cfg.MinDiscoverWoT
 	}
-	if req.Scope == "" {
+	switch strings.ToLower(strings.TrimSpace(req.Scope)) {
+	case "all", "products", "merchants", "events", "category", "ws_nip50":
+		req.Scope = strings.ToLower(strings.TrimSpace(req.Scope))
+	default:
 		req.Scope = "all"
 	}
 
