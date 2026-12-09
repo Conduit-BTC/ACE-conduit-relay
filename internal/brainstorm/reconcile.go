@@ -131,10 +131,10 @@ func (r *Reconciler) ReconcileProfile(ctx context.Context, ev nostr.Event, _ str
 	if err != nil {
 		return err
 	}
-	rawJSON, _ := json.Marshal(ev)
-	hoursJSON, _ := json.Marshal(p.OpeningHours)
-	if p.OpeningHours == nil {
-		hoursJSON = []byte("{}")
+	rawJSON := marshalJSONStr(ev)
+	hoursJSON := "{}"
+	if p.OpeningHours != nil {
+		hoursJSON = marshalJSONStr(p.OpeningHours)
 	}
 	policyStatus, policyReason := r.evaluatePolicy(p.Name, p.DisplayName, p.About)
 
@@ -226,7 +226,7 @@ func (r *Reconciler) ReconcileWoTAssertion(ctx context.Context, ev nostr.Event, 
 	if err != nil {
 		return err
 	}
-	rawJSON, _ := json.Marshal(ev)
+	rawJSON := marshalJSONStr(ev)
 
 	_, err = r.db.Exec(ctx, `
 		INSERT INTO public.wot_assertions_cache (
@@ -293,8 +293,8 @@ func (r *Reconciler) ReconcileShippingOption(ctx context.Context, ev nostr.Event
 	_, _ = r.db.Exec(ctx, `INSERT INTO public.profiles (pubkey, active_listing_cap) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
 		so.Pubkey, r.cfg.FreeTierListingCap)
 
-	rawJSON, _ := json.Marshal(ev)
-	constraintsJSON, _ := json.Marshal(so.Constraints)
+	rawJSON := marshalJSONStr(ev)
+	constraintsJSON := marshalJSONStr(so.Constraints)
 
 	_, err = r.db.Exec(ctx, `
 		INSERT INTO public.shipping_options (
@@ -404,10 +404,10 @@ func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, origi
 		}
 	}
 
-	rawJSON, _ := json.Marshal(ev)
-	imagesJSON, _ := json.Marshal(pl.Images)
-	specsJSON, _ := json.Marshal(pl.Specs)
-	shipRefsJSON, _ := json.Marshal(pl.ShippingRefs)
+	rawJSON := marshalJSONStr(ev)
+	imagesJSON := marshalJSONStr(pl.Images)
+	specsJSON := marshalJSONStr(pl.Specs)
+	shipRefsJSON := marshalJSONStr(pl.ShippingRefs)
 	policyStatus, policyReason := r.evaluatePolicy(pl.Title, pl.Summary, pl.Content)
 
 	_, err = r.db.Exec(ctx, `
@@ -494,7 +494,7 @@ func (r *Reconciler) ReconcileCalendarOccurrence(ctx context.Context, ev nostr.E
 	_, _ = r.db.Exec(ctx, `INSERT INTO public.profiles (pubkey, active_listing_cap) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
 		occ.OrganizerPubkey, r.cfg.FreeTierListingCap)
 
-	rawJSON, _ := json.Marshal(ev)
+	rawJSON := marshalJSONStr(ev)
 	_, err = r.db.Exec(ctx, `
 		INSERT INTO public.calendar_occurrences (
 			coordinate, event_id, organizer_pubkey, kind, d_tag, title, summary, description,
@@ -542,8 +542,8 @@ func (r *Reconciler) ReconcileEventMarket(ctx context.Context, ev nostr.Event) e
 	_, _ = r.db.Exec(ctx, `INSERT INTO public.profiles (pubkey, active_listing_cap) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
 		em.OrganizerPubkey, r.cfg.FreeTierListingCap)
 
-	rawJSON, _ := json.Marshal(ev)
-	admittedJSON, _ := json.Marshal(em.AdmittedMerchants)
+	rawJSON := marshalJSONStr(ev)
+	admittedJSON := marshalJSONStr(em.AdmittedMerchants)
 	policyStatus, _ := r.evaluatePolicy(em.Title, em.Description)
 
 	_, err = r.db.Exec(ctx, `
@@ -594,7 +594,7 @@ func (r *Reconciler) ReconcileMerchantBooth(ctx context.Context, ev nostr.Event)
 		mb.MerchantPubkey, r.cfg.FreeTierListingCap)
 
 	termsValid := r.verifyBoothTermsAgainstDB(ctx, mb.MarketCoordinate, mb.OccurrenceCoordinate, mb.TermsHash)
-	rawJSON, _ := json.Marshal(ev)
+	rawJSON := marshalJSONStr(ev)
 
 	var updated bool
 	err = r.db.QueryRow(ctx, `
@@ -752,7 +752,7 @@ func (r *Reconciler) ReconcileLabel(ctx context.Context, ev nostr.Event, relayed
 		return nil
 	}
 
-	rawJSON, _ := json.Marshal(ev)
+	rawJSON := marshalJSONStr(ev)
 	_, err := r.db.Exec(ctx, `
 		INSERT INTO public.entity_tags (
 			event_id, author_pubkey, namespace, label, target_pubkey, target_coordinate,
@@ -845,4 +845,14 @@ func appendUnique(slice []string, val string) []string {
 		}
 	}
 	return append(slice, val)
+}
+
+// marshalJSONStr returns a string rather than []byte so pgx in QueryExecModeSimpleProtocol
+// (required for Supabase Supavisor :6543 transaction pooling) sends text JSON instead of bytea.
+func marshalJSONStr(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil || len(b) == 0 {
+		return "{}"
+	}
+	return string(b)
 }

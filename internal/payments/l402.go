@@ -176,10 +176,15 @@ func (s *L402Service) VerifyL402Token(ctx context.Context, rawToken string, expe
 	}
 
 	if s.db != nil {
+		var currentStatus string
+		err := s.db.QueryRow(ctx, `SELECT status FROM public.payment_challenges WHERE payment_hash = $1`, paymentHash).Scan(&currentStatus)
+		if err == nil && currentStatus == "consumed" {
+			return "", fmt.Errorf("L402 token already consumed")
+		}
 		_, _ = s.db.Exec(ctx, `
 			UPDATE public.payment_challenges
 			SET status = 'settled', preimage = $2, settled_at = COALESCE(settled_at, NOW())
-			WHERE payment_hash = $1`,
+			WHERE payment_hash = $1 AND status = 'pending'`,
 			paymentHash, hex.EncodeToString(preimageBytes),
 		)
 	}

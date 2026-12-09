@@ -24,7 +24,8 @@ func NewPostgresStore(db *pgxpool.Pool, reconciler *brainstorm.Reconciler) *Post
 
 func (s *PostgresStore) SaveEvent(ctx context.Context, ev nostr.Event) error {
 	dTag, tagVals := domain.ExtractIndexedTagValues(ev.Tags)
-	tagsJSON, _ := json.Marshal(ev.Tags)
+	tagsJSONBytes, _ := json.Marshal(ev.Tags)
+	tagsJSON := string(tagsJSONBytes)
 	sigHex := nostr.HexEncodeToString(ev.Sig[:])
 
 	var err error

@@ -101,9 +101,21 @@ func Load() *Config {
 		L402SecretKey:                getEnv("L402_SECRET_KEY", ""),
 		L402InvoiceTTL:               time.Duration(getEnvInt("L402_INVOICE_TTL_SEC", 900)) * time.Second,
 		ContextVMEnabled:             getEnv("CONTEXTVM_ENABLED", "true") == "true",
-		ContextVMAnnounceRelays:      splitCSV(getEnv("CONTEXTVM_ANNOUNCE_RELAYS", "wss://relay.contextvm.org")),
+		ContextVMAnnounceRelays:      splitAnnounceRelays(),
 		ContextVMSupportEncryption:   getEnv("CONTEXTVM_SUPPORT_ENCRYPTION", "true") == "true",
 	}
+}
+
+func splitAnnounceRelays() []string {
+	val, exists := os.LookupEnv("CONTEXTVM_ANNOUNCE_RELAYS")
+	if !exists {
+		return []string{"wss://relay.contextvm.org"}
+	}
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" || strings.EqualFold(trimmed, "none") {
+		return nil
+	}
+	return splitCSV(trimmed)
 }
 
 func getEnv(key, fallback string) string {

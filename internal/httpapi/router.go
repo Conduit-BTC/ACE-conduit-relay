@@ -693,7 +693,7 @@ func (d *Dependencies) handleLNBitsWebhook(w http.ResponseWriter, r *http.Reques
 	_, _ = d.DB.Exec(r.Context(), `
 		UPDATE public.payment_challenges
 		SET status = 'settled', preimage = NULLIF($2, ''), settled_at = COALESCE(settled_at, NOW())
-		WHERE payment_hash = $1`, strings.ToLower(payload.PaymentHash), strings.ToLower(payload.Preimage))
+		WHERE payment_hash = $1 AND status = 'pending'`, strings.ToLower(payload.PaymentHash), strings.ToLower(payload.Preimage))
 	writeJSON(w, http.StatusOK, map[string]string{"status": "recorded"})
 }
 

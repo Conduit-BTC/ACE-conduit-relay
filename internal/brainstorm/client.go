@@ -270,7 +270,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	if req.Limit <= 0 || req.Limit > 100 {
 		req.Limit = 30
 	}
-	if req.MinWoT <= 0 {
+	if req.MinWoT < 0 {
 		req.MinWoT = s.cfg.MinDiscoverWoT
 	}
 	if req.Scope == "" {
@@ -387,11 +387,12 @@ func (s *Service) queryBrainstormLive(ctx context.Context, req SearchRequest) ([
 func (s *Service) persistRawAndReconcile(ctx context.Context, ev nostr.Event, originRelay string) error {
 	if s.db != nil {
 		dTag, tagVals := domain.ExtractIndexedTagValues(ev.Tags)
-		tagsJSON, _ := json.Marshal(ev.Tags)
+		tagsJSON := marshalJSONStr(ev.Tags)
 		sigHex := nostr.HexEncodeToString(ev.Sig[:])
 
+		var dbErr error
 		if ev.Kind >= 30000 && ev.Kind < 40000 {
-			_, _ = s.db.Exec(ctx, `
+			_, dbErr = s.db.Exec(ctx, `
 				INSERT INTO public.nostr_events (id, pubkey, created_at, kind, d_tag, tags, tag_values, content, sig, origin_relay)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 				ON CONFLICT (kind, pubkey, d_tag) WHERE (kind >= 30000 AND kind < 40000)
@@ -400,7 +401,7 @@ func (s *Service) persistRawAndReconcile(ctx context.Context, ev nostr.Event, or
 				WHERE EXCLUDED.created_at >= public.nostr_events.created_at`,
 				ev.ID.Hex(), ev.PubKey.Hex(), int64(ev.CreatedAt), int(ev.Kind), dTag, tagsJSON, nonNilSlice(tagVals), ev.Content, sigHex, originRelay)
 		} else if ev.Kind == 0 || ev.Kind == 3 || (ev.Kind >= 10000 && ev.Kind < 20000) {
-			_, _ = s.db.Exec(ctx, `
+			_, dbErr = s.db.Exec(ctx, `
 				INSERT INTO public.nostr_events (id, pubkey, created_at, kind, d_tag, tags, tag_values, content, sig, origin_relay)
 				VALUES ($1, $2, $3, $4, '', $5, $6, $7, $8, $9)
 				ON CONFLICT (kind, pubkey) WHERE (kind IN (0, 3) OR (kind >= 10000 AND kind < 20000))
@@ -409,11 +410,14 @@ func (s *Service) persistRawAndReconcile(ctx context.Context, ev nostr.Event, or
 				WHERE EXCLUDED.created_at >= public.nostr_events.created_at`,
 				ev.ID.Hex(), ev.PubKey.Hex(), int64(ev.CreatedAt), int(ev.Kind), tagsJSON, nonNilSlice(tagVals), ev.Content, sigHex, originRelay)
 		} else {
-			_, _ = s.db.Exec(ctx, `
+			_, dbErr = s.db.Exec(ctx, `
 				INSERT INTO public.nostr_events (id, pubkey, created_at, kind, d_tag, tags, tag_values, content, sig, origin_relay)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 				ON CONFLICT (id) DO NOTHING`,
 				ev.ID.Hex(), ev.PubKey.Hex(), int64(ev.CreatedAt), int(ev.Kind), dTag, tagsJSON, nonNilSlice(tagVals), ev.Content, sigHex, originRelay)
+		}
+		if dbErr != nil {
+			return dbErr
 		}
 	}
 	if s.reconciler != nil {
@@ -424,17 +428,32 @@ func (s *Service) persistRawAndReconcile(ctx context.Context, ev nostr.Event, or
 
 func (s *Service) saveCacheAndBuildResult(ctx context.Context, qHash string, req SearchRequest, events []nostr.Event, sourceRelay string) *SearchResult {
 	var ids, coords, pubkeys []string
-	for _, ev := range events {
+	wotFiltered := !strings.Contains(strings.ToLower(req.Query), "include:spam")
+
+	for idx, ev := range events {
 		ids = append(ids, ev.ID.Hex())
-		pubkeys = appendUnique(pubkeys, ev.PubKey.Hex())
+		pkHex := ev.PubKey.Hex()
+		pubkeys = appendUnique(pubkeys, pkHex)
 		if ev.Kind >= 30000 && ev.Kind < 40000 {
 			d := ev.Tags.GetD()
-			coords = appendUnique(coords, fmt.Sprintf("%d:%s:%s", ev.Kind, ev.PubKey.Hex(), d))
+			coords = appendUnique(coords, fmt.Sprintf("%d:%s:%s", ev.Kind, pkHex, d))
+		}
+		// When Brainstorm's observer:<ROOT> sort:rank search returns hits, membership in the
+		// result proves the author is inside the observer's Web of Trust even before their
+		// explicit kind:30382 assertion arrives. Seed a conservative rank-ordered floor until 30382 syncs.
+		if s.db != nil && wotFiltered && (s.cfg.ConduitRootObserverPubkey == "" || req.ObserverPubkey == s.cfg.ConduitRootObserverPubkey) {
+			derivedScore := 0.35 - float64(minInt(idx, 25))*0.01
+			_, _ = s.db.Exec(ctx, `
+				UPDATE public.profiles
+				SET wot_score = GREATEST(wot_score, $2),
+				    wot_source_relay = COALESCE(wot_source_relay, $3)
+				WHERE pubkey = $1 AND wot_updated_at IS NULL`,
+				pkHex, derivedScore, sourceRelay)
 		}
 	}
 
 	if s.db != nil {
-		filterJSON, _ := json.Marshal(req)
+		filterJSON := marshalJSONStr(req)
 		freshSec := int(s.cfg.BrainstormCacheTTL.Seconds())
 		staleSec := int(s.cfg.BrainstormStaleTTL.Seconds())
 		_, _ = s.db.Exec(ctx, `

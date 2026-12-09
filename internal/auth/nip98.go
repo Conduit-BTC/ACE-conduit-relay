@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -71,7 +72,11 @@ func VerifyNIP98Request(r *http.Request, maxSkew time.Duration) (string, error) 
 	}
 
 	uTag := ev.Tags.Find("u")
-	if len(uTag) < 2 || !strings.HasSuffix(uTag[1], r.URL.RequestURI()) {
+	if len(uTag) < 2 {
+		return "", fmt.Errorf("NIP-98 URL mismatch")
+	}
+	parsedU, err := url.Parse(uTag[1])
+	if err != nil || parsedU.RequestURI() != r.URL.RequestURI() || (r.Host != "" && !strings.EqualFold(parsedU.Host, r.Host)) {
 		return "", fmt.Errorf("NIP-98 URL mismatch")
 	}
 

@@ -31,9 +31,9 @@
    CREATE ROLE conduit_relay_app WITH LOGIN PASSWORD 'GENERATE_STRONG_RANDOM_PASSWORD';
    GRANT conduit_relay_service TO conduit_relay_app;
    ```
-3. Copy your **Transaction Pooler (`:6543`)** connection string from **Project Settings → Database → Connection string**, replace the user/password with `conduit_relay_app`, and set it in `.env`:
+3. Copy your **Transaction Pooler (`:6543`)** connection string from **Project Settings → Database → Connection string**, replace `postgres.<PROJECT_REF>` with `conduit_relay_app.<PROJECT_REF>`, and set it in `.env`:
    ```env
-   DATABASE_URL="postgres://conduit_relay_app:PASSWORD@aws-0-us-west-1.pooler.supabase.com:6543/postgres?sslmode=require"
+   DATABASE_URL="postgres://conduit_relay_app.<YOUR_PROJECT_REF>:PASSWORD@aws-2-us-east-1.pooler.supabase.com:6543/postgres?sslmode=require"
    DB_POOL_MODE="transaction"
    ```
 
