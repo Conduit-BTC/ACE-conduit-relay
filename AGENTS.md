@@ -8,7 +8,6 @@
 - **Build binary**: `make build` (outputs `bin/conduit-relay`)
 
 ## Supabase Workflow
-- Linked test project: `storm-relay` (`noqtcbfkvhfqohbzoobx` in org `Conduit Relays` `zgnklvnelwmzsstfrvxx`).
 - Migrations live in `supabase/migrations/` and seed categories in `supabase/seed.sql`. Always create new migrations via `supabase migration new <name>` and run `supabase db advisors --linked` after DDL changes.
 - Every table in `public` MUST enable Row-Level Security (`ENABLE ROW LEVEL SECURITY`) and grant `FOR ALL TO service_role, conduit_relay_service` (since PostgreSQL does not inherit `BYPASSRLS` across `GRANT role TO user`).
 - Views in `public` MUST set `WITH (security_invoker = true)`.

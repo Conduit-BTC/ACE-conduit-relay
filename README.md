@@ -149,3 +149,10 @@ docker run --rm -p 3334:3334 --env-file .env ace-relay
 | `GET /api/v1/pro/feeds/firehose` | **L402** (`402`) | Paid per-call firehose feed for external indexers and autonomous AI agents |
 
 See **`docs/API_AND_WEBSOCKET_SPEC.md`** for full protocol payloads and architectural gap notes, and **`docs/SUPABASE_SECURITY_AND_OPS.md`** for full database hardening and operational runbooks.
+
+---
+
+## 6. License & Community
+
+* **License**: [MIT License](./LICENSE) — Copyright (c) 2026 Conduit-BTC contributors. (`Conduit` names, logos, and marks remain reserved.)
+* **Code of Conduct**: [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) — Enforcement & security contact: `contact@conduitbtc.com`.
