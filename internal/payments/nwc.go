@@ -1,0 +1,235 @@
+package payments
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"strings"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/nip04"
+	"fiatjaf.com/nostr/nip44"
+	"github.com/conduit-market/newrelay/internal/domain"
+)
+
+// NWCProvider implements NIP-47 Nostr Wallet Connect (`make_invoice` and `lookup_invoice`)
+// supporting both NIP-44 v2 (`nip44_v2`) and NIP-04 (`nip04`) wallet encryption.
+type NWCProvider struct {
+	WalletPubkey nostr.PubKey
+	ClientSecret nostr.SecretKey
+	ClientPubkey nostr.PubKey
+	Relays       []string
+}
+
+func NewNWCProvider(nwcURI string) (*NWCProvider, error) {
+	u, err := url.Parse(strings.TrimSpace(nwcURI))
+	if err != nil {
+		return nil, fmt.Errorf("invalid NWC_URI: %w", err)
+	}
+	if u.Scheme != "nostr+walletconnect" {
+		return nil, fmt.Errorf("NWC_URI must start with nostr+walletconnect://")
+	}
+
+	walletHex := u.Host
+	if walletHex == "" {
+		walletHex = strings.TrimPrefix(u.Opaque, "//")
+	}
+	walletPK, err := nostr.PubKeyFromHex(walletHex)
+	if err != nil {
+		return nil, fmt.Errorf("invalid wallet pubkey in NWC_URI: %w", err)
+	}
+
+	secretHex := u.Query().Get("secret")
+	clientSK, err := nostr.SecretKeyFromHex(secretHex)
+	if err != nil {
+		return nil, fmt.Errorf("invalid secret in NWC_URI: %w", err)
+	}
+
+	relays := u.Query()["relay"]
+	if len(relays) == 0 {
+		return nil, fmt.Errorf("NWC_URI missing ?relay= parameter")
+	}
+
+	return &NWCProvider{
+		WalletPubkey: walletPK,
+		ClientSecret: clientSK,
+		ClientPubkey: nostr.GetPublicKey(clientSK),
+		Relays:       relays,
+	}, nil
+}
+
+func (n *NWCProvider) ProviderName() string { return "nwc" }
+
+func (n *NWCProvider) CreateInvoice(ctx context.Context, amountSats int64, memo string, expirySec int) (*InvoiceResult, error) {
+	if expirySec <= 0 {
+		expirySec = 900
+	}
+	reqBody := map[string]any{
+		"method": "make_invoice",
+		"params": map[string]any{
+			"amount":      amountSats * 1000, // NIP-47 uses millisatoshis
+			"description": memo,
+			"expiry":      expirySec,
+		},
+	}
+
+	respMap, err := n.rpc(ctx, reqBody)
+	if err != nil {
+		return nil, err
+	}
+
+	result, _ := respMap["result"].(map[string]any)
+	if result == nil {
+		return nil, fmt.Errorf("NWC make_invoice returned empty result")
+	}
+	invoice, _ := result["invoice"].(string)
+	paymentHash, _ := result["payment_hash"].(string)
+	if invoice == "" || paymentHash == "" {
+		return nil, fmt.Errorf("NWC make_invoice missing invoice or payment_hash")
+	}
+
+	return &InvoiceResult{
+		Bolt11:      invoice,
+		PaymentHash: strings.ToLower(paymentHash),
+		ExpiresAt:   time.Now().Unix() + int64(expirySec),
+	}, nil
+}
+
+func (n *NWCProvider) LookupInvoice(ctx context.Context, paymentHash string) (*InvoiceStatus, error) {
+	reqBody := map[string]any{
+		"method": "lookup_invoice",
+		"params": map[string]any{
+			"payment_hash": strings.ToLower(paymentHash),
+		},
+	}
+
+	respMap, err := n.rpc(ctx, reqBody)
+	if err != nil {
+		return nil, err
+	}
+
+	result, _ := respMap["result"].(map[string]any)
+	if result == nil {
+		return nil, fmt.Errorf("NWC lookup_invoice returned empty result")
+	}
+
+	var settled bool
+	if settledAt, ok := result["settled_at"].(float64); ok && settledAt > 0 {
+		settled = true
+	}
+	if state, ok := result["state"].(string); ok && strings.EqualFold(state, "settled") {
+		settled = true
+	}
+	preimage, _ := result["preimage"].(string)
+	amtMsat, _ := result["amount"].(float64)
+
+	return &InvoiceStatus{
+		Settled:     settled,
+		Preimage:    strings.ToLower(preimage),
+		AmountSats:  int64(amtMsat) / 1000,
+		PaymentHash: strings.ToLower(paymentHash),
+	}, nil
+}
+
+func (n *NWCProvider) rpc(ctx context.Context, payload map[string]any) (map[string]any, error) {
+	rpcCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+
+	var relay *nostr.Relay
+	var err error
+	for _, rURL := range n.Relays {
+		relay, err = nostr.RelayConnect(rpcCtx, rURL, nostr.RelayOptions{})
+		if err == nil {
+			break
+		}
+	}
+	if relay == nil {
+		return nil, fmt.Errorf("connect NWC relay failed: %w", err)
+	}
+	defer relay.Close()
+
+	plainBytes, _ := json.Marshal(payload)
+
+	// Encrypt with NIP-44 v2 (preferred modern NIP-47 standard)
+	convKey, err := nip44.GenerateConversationKey(n.WalletPubkey, n.ClientSecret)
+	if err != nil {
+		return nil, fmt.Errorf("nip44 conversation key: %w", err)
+	}
+	ciphertext, err := nip44.Encrypt(string(plainBytes), convKey)
+	if err != nil {
+		return nil, fmt.Errorf("nip44 encrypt: %w", err)
+	}
+
+	reqEv := nostr.Event{
+		PubKey:    n.ClientPubkey,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindNIP47Request,
+		Tags: nostr.Tags{
+			{"p", n.WalletPubkey.Hex()},
+			{"encryption", "nip44_v2"},
+		},
+		Content: ciphertext,
+	}
+	if err := reqEv.Sign(n.ClientSecret); err != nil {
+		return nil, fmt.Errorf("sign NWC request: %w", err)
+	}
+
+	sub, err := relay.Subscribe(rpcCtx, nostr.Filter{
+		Kinds:   []nostr.Kind{domain.KindNIP47Response},
+		Authors: []nostr.PubKey{n.WalletPubkey},
+		Tags: nostr.TagMap{
+			"p": []string{n.ClientPubkey.Hex()},
+			"e": []string{reqEv.ID.Hex()},
+		},
+		Limit: 1,
+	}, nostr.SubscriptionOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("subscribe NWC response: %w", err)
+	}
+	defer sub.Unsub()
+
+	if err := relay.Publish(rpcCtx, reqEv); err != nil {
+		return nil, fmt.Errorf("publish NWC request: %w", err)
+	}
+
+	select {
+	case <-rpcCtx.Done():
+		return nil, fmt.Errorf("NWC wallet response timed out")
+	case respEv, ok := <-sub.Events:
+		if !ok {
+			return nil, fmt.Errorf("NWC subscription closed without response")
+		}
+		decrypted, err := n.decryptNWC(respEv)
+		if err != nil {
+			return nil, err
+		}
+		var out map[string]any
+		if err := json.Unmarshal([]byte(decrypted), &out); err != nil {
+			return nil, fmt.Errorf("invalid NWC response json: %w", err)
+		}
+		if errObj, ok := out["error"].(map[string]any); ok && errObj != nil {
+			msg, _ := errObj["message"].(string)
+			code, _ := errObj["code"].(string)
+			return nil, fmt.Errorf("NWC wallet error (%s): %s", code, msg)
+		}
+		return out, nil
+	}
+}
+
+func (n *NWCProvider) decryptNWC(ev nostr.Event) (string, error) {
+	encTag := ev.Tags.Find("encryption")
+	if (len(encTag) >= 2 && strings.Contains(encTag[1], "nip04")) || strings.Contains(ev.Content, "?iv=") {
+		shared, err := nip04.ComputeSharedSecret(n.WalletPubkey, n.ClientSecret)
+		if err != nil {
+			return "", err
+		}
+		return nip04.Decrypt(ev.Content, shared)
+	}
+	convKey, err := nip44.GenerateConversationKey(n.WalletPubkey, n.ClientSecret)
+	if err != nil {
+		return "", err
+	}
+	return nip44.Decrypt(ev.Content, convKey)
+}

@@ -1,0 +1,1160 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"github.com/conduit-market/newrelay/internal/auth"
+	"github.com/conduit-market/newrelay/internal/brainstorm"
+	"github.com/conduit-market/newrelay/internal/config"
+	"github.com/conduit-market/newrelay/internal/contextvm"
+	"github.com/conduit-market/newrelay/internal/domain"
+	"github.com/conduit-market/newrelay/internal/payments"
+	"github.com/conduit-market/newrelay/internal/relay"
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type Dependencies struct {
+	Cfg   *config.Config
+	DB    *pgxpool.Pool
+	Store *relay.PostgresStore
+	BS    *brainstorm.Service
+	L402  *payments.L402Service
+	CtxVM *contextvm.Server
+}
+
+// NewRouter constructs the Conduit REST API (`/api/v1/*`).
+// Custom Domain & Subdomain Resolution Middleware is intentionally excluded per specification.
+func NewRouter(d Dependencies) http.Handler {
+	r := chi.NewRouter()
+	r.Use(middleware.RealIP)
+	r.Use(middleware.Recoverer)
+	r.Use(middleware.Timeout(15 * time.Second))
+	r.Use(auth.AppGateMiddleware(d.Cfg))
+
+	r.Route("/api/v1", func(v1 chi.Router) {
+		v1.Get("/health", d.handleHealth)
+
+		// 1. Public / Buyer Marketplace Feeds
+		v1.Get("/feeds/favorites", d.handleFavoritesFeed)
+		v1.Get("/feeds/featured", d.handleFavoritesFeed)
+		v1.Get("/feeds/search", d.handleSearchFeed)
+		v1.Get("/feeds/categories", d.handleListCategories)
+		v1.Get("/feeds/categories/{slug}", d.handleCategoryFeed)
+		v1.Get("/feeds/events", d.handleEventsDiscoveryFeed)
+		v1.Get("/feeds/events/{marketRef}/catalog", d.handleEventCatalogFeed)
+		v1.Get("/feeds/following", d.handleFollowingFeed)
+
+		// 2. Enriched Merchant Profiles & In-App NIP-32 Tagging
+		v1.Get("/merchants/{pubkey}", d.handleMerchantProfile)
+		v1.Post("/merchants/{pubkey}/tags", d.handlePublishMerchantTag)
+
+		// 3. Authenticated Merchant Telemetry & Readiness Dashboard (NIP-98)
+		v1.With(auth.RequireNIP98).Get("/merchant/me/telemetry", d.handleMerchantTelemetry)
+
+		// 4. Unified Payment, Subscription & ContextVM Discovery Rail
+		v1.Get("/payments/discovery", d.handlePaymentDiscovery)
+		v1.Get("/payments/status/{paymentHash}", d.handlePaymentStatus)
+		v1.Post("/webhooks/lnbits", d.handleLNBitsWebhook)
+
+		if d.L402 != nil {
+			v1.With(d.L402.RequirePayment(d.Cfg.ProTierPriceSats, "subscription_pro")).
+				Post("/subscriptions/upgrade", d.handleSubscriptionUpgrade)
+
+			v1.With(d.L402.RequirePayment(d.Cfg.WoTExportPriceSats, "wot_export")).
+				Get("/pro/wot/export", d.handleProWoTExport)
+
+			v1.With(d.L402.RequirePayment(d.Cfg.FirehoseQueryPriceSats, "feed_firehose")).
+				Get("/pro/feeds/firehose", d.handleProFirehose)
+		}
+	})
+
+	return r
+}
+
+func (d *Dependencies) handleHealth(w http.ResponseWriter, r *http.Request) {
+	dbOK := false
+	if d.DB != nil && d.DB.Ping(r.Context()) == nil {
+		dbOK = true
+	}
+	provider := d.Cfg.LightningProvider
+	if d.L402 != nil && d.L402.Backend() != nil {
+		provider = d.L402.Backend().ProviderName()
+	}
+	var bsHealth any
+	if d.BS != nil {
+		bsHealth = d.BS.RelayHealthSummary()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":             "ok",
+		"supabase_connected": dbOK,
+		"lightning_provider": provider,
+		"contextvm_enabled":  d.Cfg.ContextVMEnabled,
+		"brainstorm_relays":  bsHealth,
+	})
+}
+
+// handleFavoritesFeed implements Conduit Favorites / Featured using Efraimidis-Spirakis
+// weighted random sampling (-LN(RANDOM()) / weight) over WoT + Shopping Readiness weights.
+func (d *Dependencies) handleFavoritesFeed(w http.ResponseWriter, r *http.Request) {
+	loc := ResolveShopperLocation(r)
+	limit := clampLimit(r.URL.Query().Get("limit"), 12, 48)
+	minWoT := parseFloatOr(r.URL.Query().Get("min_wot"), d.Cfg.MinDiscoverWoT)
+
+	products := d.queryWeightedProducts(r.Context(), loc.Country, minWoT, limit)
+	merchants := d.queryWeightedMerchants(r.Context(), loc.Country, minWoT, limit)
+	events := d.queryDiscoveryEvents(r.Context(), false, "", limit)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"shopper_location":            loc,
+		"observer_pubkey":             d.Cfg.ConduitRootObserverPubkey,
+		"non_reservable_display_only": true,
+		"products":                    products,
+		"merchants":                   merchants,
+		"events":                      events,
+	})
+}
+
+// handleSearchFeed implements Unified & Scoped Search across all 5 surfaces in Conduit Feeds V1 Scope:
+// `all` (products + merchants groups), `products`, `merchants`, `events`, and `event_catalog`.
+func (d *Dependencies) handleSearchFeed(w http.ResponseWriter, r *http.Request) {
+	loc := ResolveShopperLocation(r)
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	scope := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scope")))
+	if scope == "" {
+		scope = "all"
+	}
+	category := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("category")))
+	merchantPK := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("merchant_pubkey")))
+	marketRef := strings.TrimSpace(r.URL.Query().Get("market"))
+	occRef := strings.TrimSpace(r.URL.Query().Get("occurrence"))
+	observer := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("observer")))
+	if observer == "" {
+		observer = d.Cfg.ConduitRootObserverPubkey
+	}
+	minWoT := parseFloatOr(r.URL.Query().Get("min_wot"), d.Cfg.MinDiscoverWoT)
+	limit := clampLimit(r.URL.Query().Get("limit"), 24, 100)
+	offset := clampOffset(r.URL.Query().Get("offset"))
+
+	if scope == "event_catalog" && marketRef != "" {
+		items := d.queryVerifiedEventCatalog(r.Context(), marketRef, occRef, merchantPK, q, limit, offset)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"scope":                       "event_catalog",
+			"source":                      "supabase_verified_catalog",
+			"shopper_location":            loc,
+			"non_reservable_display_only": true,
+			"items":                       items,
+		})
+		return
+	}
+
+	if scope == "events" {
+		events := d.queryDiscoveryEvents(r.Context(), r.URL.Query().Get("include_ended") == "true", q, limit)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"scope":            "events",
+			"shopper_location": loc,
+			"events":           events,
+		})
+		return
+	}
+
+	res, err := d.BS.Search(r.Context(), brainstorm.SearchRequest{
+		Scope:          scope,
+		Query:          q,
+		Category:       category,
+		MerchantPubkey: merchantPK,
+		ObserverPubkey: observer,
+		Country:        loc.Country,
+		Region:         loc.Region,
+		MinWoT:         minWoT,
+		Limit:          limit,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	resp := map[string]any{
+		"scope":                       scope,
+		"source":                      res.Source,
+		"observer_pubkey":             res.ObserverPubkey,
+		"shopper_location":            loc,
+		"non_reservable_display_only": true,
+	}
+
+	if scope == "all" || scope == "products" {
+		resp["products"] = d.hydrateProductsWithFoundationRules(r.Context(), res.Coordinates, category, merchantPK, loc.Country, minWoT, limit)
+	}
+	if scope == "all" || scope == "merchants" {
+		resp["merchants"] = d.hydrateMerchantsWithFoundationRules(r.Context(), res.MatchedPubkeys, loc.Country, minWoT, limit)
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (d *Dependencies) handleListCategories(w http.ResponseWriter, r *http.Request) {
+	rows, err := d.DB.Query(r.Context(), `
+		SELECT slug, display_name, description, brainstorm_query, sort_order, last_preloaded_at, cardinality(cached_listing_coordinates)
+		FROM public.category_feeds
+		WHERE is_active = TRUE
+		ORDER BY sort_order ASC`)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	defer rows.Close()
+
+	var categories []map[string]any
+	for rows.Next() {
+		var slug, name, bsQuery string
+		var desc *string
+		var order, cachedCnt int
+		var preloadedAt *time.Time
+		if rows.Scan(&slug, &name, &desc, &bsQuery, &order, &preloadedAt, &cachedCnt) == nil {
+			categories = append(categories, map[string]any{
+				"slug":              slug,
+				"display_name":      name,
+				"description":       desc,
+				"brainstorm_query":  bsQuery,
+				"sort_order":        order,
+				"cached_item_count": cachedCnt,
+				"last_preloaded_at": preloadedAt,
+			})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"categories": categories})
+}
+
+func (d *Dependencies) handleCategoryFeed(w http.ResponseWriter, r *http.Request) {
+	slug := chi.URLParam(r, "slug")
+	loc := ResolveShopperLocation(r)
+	qFilter := strings.TrimSpace(r.URL.Query().Get("q"))
+	limit := clampLimit(r.URL.Query().Get("limit"), 24, 100)
+	minWoT := parseFloatOr(r.URL.Query().Get("min_wot"), d.Cfg.MinDiscoverWoT)
+
+	var displayName, bsQuery string
+	var cachedCoords []string
+	err := d.DB.QueryRow(r.Context(), `
+		SELECT display_name, brainstorm_query, cached_listing_coordinates
+		FROM public.category_feeds
+		WHERE slug = $1 AND is_active = TRUE`, slug).Scan(&displayName, &bsQuery, &cachedCoords)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "category not found"})
+		return
+	}
+
+	source := "category_preloaded_cache"
+	if len(cachedCoords) == 0 || qFilter != "" {
+		effectiveQuery := bsQuery
+		if qFilter != "" {
+			effectiveQuery = bsQuery + " " + qFilter
+		}
+		if searchRes, sErr := d.BS.Search(r.Context(), brainstorm.SearchRequest{
+			Scope:   "category",
+			Query:   effectiveQuery,
+			Country: loc.Country,
+			MinWoT:  minWoT,
+			Limit:   limit,
+		}); sErr == nil {
+			cachedCoords = searchRes.Coordinates
+			source = searchRes.Source
+		}
+	}
+
+	products := d.hydrateProductsWithFoundationRules(r.Context(), cachedCoords, "", "", loc.Country, minWoT, limit)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"slug":                        slug,
+		"display_name":                displayName,
+		"source":                      source,
+		"shopper_location":            loc,
+		"non_reservable_display_only": true,
+		"products":                    products,
+	})
+}
+
+// handleEventsDiscoveryFeed orders Active Event Markets first, then Upcoming by start_ts ASC,
+// and optionally Historical/Ended events last.
+func (d *Dependencies) handleEventsDiscoveryFeed(w http.ResponseWriter, r *http.Request) {
+	includeEnded := r.URL.Query().Get("include_ended") == "true"
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	limit := clampLimit(r.URL.Query().Get("limit"), 20, 100)
+
+	events := d.queryDiscoveryEvents(r.Context(), includeEnded, q, limit)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"include_ended": includeEnded,
+		"events":        events,
+	})
+}
+
+// handleEventCatalogFeed serves the Individual Event Catalog using the PR #15 Redesign 3-layer join.
+func (d *Dependencies) handleEventCatalogFeed(w http.ResponseWriter, r *http.Request) {
+	marketRef := chi.URLParam(r, "marketRef")
+	occRef := strings.TrimSpace(r.URL.Query().Get("occurrence"))
+	merchantPK := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("merchant_pubkey")))
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	limit := clampLimit(r.URL.Query().Get("limit"), 30, 100)
+	offset := clampOffset(r.URL.Query().Get("offset"))
+
+	items := d.queryVerifiedEventCatalog(r.Context(), marketRef, occRef, merchantPK, q, limit, offset)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"market_ref":                  marketRef,
+		"occurrence_filter":           occRef,
+		"merchant_filter":             merchantPK,
+		"non_reservable_display_only": true,
+		"count":                       len(items),
+		"items":                       items,
+	})
+}
+
+// handleMerchantProfile serves Enriched Merchant Profiles with sparse fieldset selection (`?fields=...`)
+// so checkout can fetch `?fields=shipping,payment` without loading the entire store payload.
+func (d *Dependencies) handleMerchantProfile(w http.ResponseWriter, r *http.Request) {
+	pubkey := strings.ToLower(strings.TrimSpace(chi.URLParam(r, "pubkey")))
+	if !nostr.IsValid32ByteHex(pubkey) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid 64-char hex pubkey"})
+		return
+	}
+
+	fieldSet := parseFieldSet(r.URL.Query().Get("fields"))
+	want := func(section string) bool {
+		return len(fieldSet) == 0 || fieldSet[section]
+	}
+
+	var npub, name, displayName, about, picture, banner, website, nip05, lud16, linkedSocial *string
+	var retPolicy, cancelPolicy, fulfillTerms *string
+	var payPref string
+	var nip05Ver, shopReady bool
+	var cats, bsTags, areas, fulfillMethods []string
+	var hoursBytes []byte
+	var wotScore, readyScore float64
+	var wotRank, wotFollowers int
+
+	err := d.DB.QueryRow(r.Context(), `
+		SELECT npub, name, display_name, about, picture, banner, website, nip05, nip05_verified,
+		       lud16, payment_preference, linked_social_pubkey,
+		       merchant_categories, brainstorm_tags, service_areas, supported_fulfillment,
+		       return_policy, cancellation_policy, fulfillment_terms, opening_hours,
+		       wot_score, wot_rank, wot_followers_count, merchant_shopping_ready, readiness_score
+		FROM public.profiles
+		WHERE pubkey = $1 AND policy_status = 'allowed'`, pubkey).
+		Scan(
+			&npub, &name, &displayName, &about, &picture, &banner, &website, &nip05, &nip05Ver,
+			&lud16, &payPref, &linkedSocial,
+			&cats, &bsTags, &areas, &fulfillMethods,
+			&retPolicy, &cancelPolicy, &fulfillTerms, &hoursBytes,
+			&wotScore, &wotRank, &wotFollowers, &shopReady, &readyScore,
+		)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "merchant profile not found"})
+		return
+	}
+
+	out := map[string]any{"pubkey": pubkey}
+
+	if want("profile") {
+		out["profile"] = map[string]any{
+			"npub":                   npub,
+			"name":                   name,
+			"display_name":           displayName,
+			"about":                  about,
+			"picture":                picture,
+			"banner":                 banner,
+			"website":                website,
+			"nip05":                  nip05,
+			"nip05_verified":         nip05Ver,
+			"linked_social_pubkey":   linkedSocial,
+			"categories":             cats,
+			"service_areas":          areas,
+			"supported_fulfillment":  fulfillMethods,
+			"merchant_shopping_ready": shopReady,
+			"readiness_score":        readyScore,
+		}
+	}
+	if want("payment") || want("profile") {
+		out["payment"] = map[string]any{
+			"lud16":              lud16,
+			"payment_preference": payPref,
+		}
+	}
+	if want("wot") {
+		out["wot"] = map[string]any{
+			"score":           wotScore,
+			"rank":            wotRank,
+			"followers_count": wotFollowers,
+			"observer_pubkey": d.Cfg.ConduitRootObserverPubkey,
+		}
+	}
+	if want("policies") {
+		out["policies"] = map[string]any{
+			"return_policy":       retPolicy,
+			"cancellation_policy": cancelPolicy,
+			"fulfillment_terms":   fulfillTerms,
+		}
+	}
+	if want("hours") {
+		var hrs any
+		_ = json.Unmarshal(hoursBytes, &hrs)
+		out["opening_hours"] = hrs
+	}
+	if want("tags") {
+		out["brainstorm_tags"] = bsTags
+	}
+	if want("shipping") {
+		sRows, sErr := d.DB.Query(r.Context(), `
+			SELECT coordinate, d_tag, title, service, base_price_amount, base_price_currency,
+			       carrier, countries, regions, duration_min, duration_max, duration_unit, pickup_location, geohash
+			FROM public.shipping_options
+			WHERE pubkey = $1 ORDER BY service ASC, base_price_amount ASC`, pubkey)
+		var shipList []map[string]any
+		if sErr == nil {
+			for sRows.Next() {
+				var coord, dTag, title, svc, curr string
+				var price float64
+				var carrier, pickupLoc, geo, durUnit *string
+				var durMin, durMax *int
+				var countries, regions []string
+				if sRows.Scan(&coord, &dTag, &title, &svc, &price, &curr, &carrier, &countries, &regions, &durMin, &durMax, &durUnit, &pickupLoc, &geo) == nil {
+					shipList = append(shipList, map[string]any{
+						"coordinate":      coord,
+						"d_tag":           dTag,
+						"title":           title,
+						"service":         svc,
+						"base_price":      price,
+						"currency":        curr,
+						"carrier":         carrier,
+						"countries":       countries,
+						"regions":         regions,
+						"duration_min":    durMin,
+						"duration_max":    durMax,
+						"duration_unit":   durUnit,
+						"pickup_location": pickupLoc,
+						"geohash":         geo,
+					})
+				}
+			}
+			sRows.Close()
+		}
+		out["shipping_options"] = shipList
+	}
+	if want("events") {
+		eRows, eErr := d.DB.Query(r.Context(), `
+			SELECT mb.market_coordinate, em.title, mb.occurrence_coordinate, occ.start_ts, occ.end_ts, occ.location, mb.handoff_mode, mb.pickup_label
+			FROM public.merchant_booths mb
+			JOIN public.event_markets em ON em.coordinate = mb.market_coordinate
+			JOIN public.calendar_occurrences occ ON occ.coordinate = mb.occurrence_coordinate
+			WHERE mb.merchant_pubkey = $1 AND mb.status = 'accepted' AND mb.terms_valid = TRUE
+			ORDER BY occ.start_ts DESC LIMIT 20`, pubkey)
+		var appearances []map[string]any
+		if eErr == nil {
+			for eRows.Next() {
+				var mktCoord, mktTitle, occCoord, locStr string
+				var sTS, eTS, handoff, pLabel any
+				if eRows.Scan(&mktCoord, &mktTitle, &occCoord, &sTS, &eTS, &locStr, &handoff, &pLabel) == nil {
+					appearances = append(appearances, map[string]any{
+						"market_coordinate":     mktCoord,
+						"market_title":          mktTitle,
+						"occurrence_coordinate": occCoord,
+						"start_ts":              sTS,
+						"end_ts":                eTS,
+						"location":              locStr,
+						"handoff_mode":          handoff,
+						"pickup_label":          pLabel,
+					})
+				}
+			}
+			eRows.Close()
+		}
+		out["event_appearances"] = appearances
+	}
+	if want("social") {
+		var likes, comments, reposts, zaps int
+		var zapSats int64
+		_ = d.DB.QueryRow(r.Context(), `
+			SELECT likes_count, comments_count, reposts_count, zaps_count, zaps_sats_total
+			FROM public.social_signals WHERE target_key = $1`, pubkey).
+			Scan(&likes, &comments, &reposts, &zaps, &zapSats)
+		out["social_signals"] = map[string]any{
+			"likes": likes, "comments": comments, "reposts": reposts, "zaps": zaps, "zap_sats": zapSats,
+		}
+	}
+
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handlePublishMerchantTag accepts a user-signed NIP-32 `kind: 1985` event to enrich store/product tags
+// inside Conduit and relays it upstream to Brainstorm's tag relays.
+func (d *Dependencies) handlePublishMerchantTag(w http.ResponseWriter, r *http.Request) {
+	targetPK := strings.ToLower(strings.TrimSpace(chi.URLParam(r, "pubkey")))
+	var ev nostr.Event
+	if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expected signed NIP-32 kind:1985 event json"})
+		return
+	}
+	if ev.Kind != domain.KindLabel || !ev.CheckID() || !ev.VerifySignature() {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid kind:1985 signature"})
+		return
+	}
+	pTag := ev.Tags.Find("p")
+	if len(pTag) < 2 || strings.ToLower(pTag[1]) != targetPK {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "kind:1985 p tag must match target merchant pubkey"})
+		return
+	}
+
+	if err := d.Store.SaveEvent(r.Context(), ev); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	relayed := false
+	if d.BS != nil {
+		relayed = d.BS.RelayTagToBrainstorm(r.Context(), ev)
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"status":                "stored",
+		"event_id":              ev.ID.Hex(),
+		"relayed_to_brainstorm": relayed,
+	})
+}
+
+func (d *Dependencies) handleFollowingFeed(w http.ResponseWriter, r *http.Request) {
+	shopperPK := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("pubkey")))
+	if !nostr.IsValid32ByteHex(shopperPK) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid 64-char hex ?pubkey= required"})
+		return
+	}
+	limit := clampLimit(r.URL.Query().Get("limit"), 24, 100)
+
+	rows, err := d.DB.Query(r.Context(), `
+		SELECT ml.coordinate, ml.event_id, ml.pubkey, ml.d_tag, ml.title, ml.summary,
+		       ml.price_amount, ml.price_currency, ml.image_urls, ml.product_shopping_ready,
+		       COALESCE(p.display_name, p.name, ''), p.wot_score, ml.event_created_at
+		FROM public.user_follows uf
+		JOIN public.marketplace_listings ml ON ml.pubkey = uf.followed_pubkey
+		JOIN public.profiles p ON p.pubkey = ml.pubkey
+		WHERE uf.follower_pubkey = $1
+		  AND ml.status = 'active'
+		  AND ml.visibility <> 'hidden'
+		  AND ml.policy_status = 'allowed'
+		  AND p.policy_status = 'allowed'
+		ORDER BY ml.event_created_at DESC
+		LIMIT $2`, shopperPK, limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	defer rows.Close()
+
+	var items []map[string]any
+	for rows.Next() {
+		var coord, evID, pk, dTag, title, curr, mName string
+		var summary *string
+		var price, wot float64
+		var imgs []string
+		var ready bool
+		var createdAt int64
+		if rows.Scan(&coord, &evID, &pk, &dTag, &title, &summary, &price, &curr, &imgs, &ready, &mName, &wot, &createdAt) == nil {
+			items = append(items, map[string]any{
+				"coordinate":             coord,
+				"event_id":               evID,
+				"pubkey":                 pk,
+				"d_tag":                  dTag,
+				"title":                  title,
+				"summary":                summary,
+				"price_amount":           price,
+				"price_currency":         curr,
+				"image_urls":             imgs,
+				"product_shopping_ready": ready,
+				"merchant_name":          mName,
+				"merchant_wot_score":     wot,
+				"created_at":             createdAt,
+			})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (d *Dependencies) handleMerchantTelemetry(w http.ResponseWriter, r *http.Request) {
+	pubkey, _ := auth.GetNIP98Pubkey(r.Context())
+
+	var tier string
+	var subExp *time.Time
+	var capLimit, activeCount, readyCount int
+	var wotScore, readyScore float64
+	var hasProf, hasLud16, hasShip, shopReady bool
+
+	err := d.DB.QueryRow(r.Context(), `
+		SELECT p.subscription_tier, p.subscription_expires_at, p.active_listing_cap,
+		       p.wot_score, p.readiness_score,
+		       p.has_complete_profile, p.has_valid_lud16, p.has_shipping_or_pickup, p.merchant_shopping_ready,
+		       (SELECT COUNT(*) FROM public.marketplace_listings ml WHERE ml.pubkey = p.pubkey AND ml.status = 'active'),
+		       (SELECT COUNT(*) FROM public.marketplace_listings ml WHERE ml.pubkey = p.pubkey AND ml.status = 'active' AND ml.product_shopping_ready = TRUE)
+		FROM public.profiles p
+		WHERE p.pubkey = $1`, pubkey).
+		Scan(&tier, &subExp, &capLimit, &wotScore, &readyScore, &hasProf, &hasLud16, &hasShip, &shopReady, &activeCount, &readyCount)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "profile not yet indexed on relay"})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pubkey": pubkey,
+		"subscription": map[string]any{
+			"tier":               tier,
+			"expires_at":         subExp,
+			"active_listings":    activeCount,
+			"active_listing_cap": capLimit,
+		},
+		"shopping_readiness": map[string]any{
+			"merchant_shopping_ready": shopReady,
+			"readiness_score":         readyScore,
+			"has_complete_profile":    hasProf,
+			"has_valid_lud16":         hasLud16,
+			"has_shipping_or_pickup":  hasShip,
+			"ready_listings_count":    readyCount,
+		},
+		"visibility_health": map[string]any{
+			"wot_score":              wotScore,
+			"publish_eligible":       wotScore >= d.Cfg.MinPublishWoT,
+			"discover_feed_eligible": wotScore >= d.Cfg.MinDiscoverWoT,
+		},
+	})
+}
+
+func (d *Dependencies) handlePaymentDiscovery(w http.ResponseWriter, r *http.Request) {
+	var tools any
+	if d.CtxVM != nil {
+		tools = d.CtxVM.Tools()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"lightning_provider": d.Cfg.LightningProvider,
+		"l402": map[string]any{
+			"subscription_pro_sats": d.Cfg.ProTierPriceSats,
+			"wot_export_sats":       d.Cfg.WoTExportPriceSats,
+			"firehose_query_sats":   d.Cfg.FirehoseQueryPriceSats,
+			"endpoints": map[string]string{
+				"subscription_upgrade": "POST /api/v1/subscriptions/upgrade",
+				"wot_export":           "GET /api/v1/pro/wot/export",
+				"firehose":             "GET /api/v1/pro/feeds/firehose",
+			},
+		},
+		"contextvm": map[string]any{
+			"enabled":               d.Cfg.ContextVMEnabled,
+			"server_pubkey":         d.Cfg.RelayPubkey,
+			"relay_ws":              d.Cfg.RelayServiceURL,
+			"announce_relays":       d.Cfg.ContextVMAnnounceRelays,
+			"announcement_kinds":    []int{11316, 11317},
+			"transport_kind":        25910,
+			"pmis":                  []string{"bitcoin-lightning-bolt11", "l402"},
+			"payment_interactions":  []string{"transparent", "explicit_gating"},
+			"encryption_nip44_v2":   d.Cfg.ContextVMSupportEncryption,
+			"capabilities":          tools,
+		},
+	})
+}
+
+func (d *Dependencies) handlePaymentStatus(w http.ResponseWriter, r *http.Request) {
+	if d.L402 == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "payment rail disabled"})
+		return
+	}
+	hash := chi.URLParam(r, "paymentHash")
+	st, err := d.L402.CheckOrPollSettlement(r.Context(), hash)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (d *Dependencies) handleLNBitsWebhook(w http.ResponseWriter, r *http.Request) {
+	secret := r.Header.Get("X-Webhook-Secret")
+	if secret == "" {
+		secret = r.URL.Query().Get("secret")
+	}
+	if !payments.VerifyWebhookSecret(d.Cfg.LNBitsWebhookSecret, secret) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid webhook secret"})
+		return
+	}
+	var payload struct {
+		PaymentHash string `json:"payment_hash"`
+		Preimage    string `json:"preimage"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.PaymentHash == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid webhook payload"})
+		return
+	}
+	_, _ = d.DB.Exec(r.Context(), `
+		UPDATE public.payment_challenges
+		SET status = 'settled', preimage = NULLIF($2, ''), settled_at = COALESCE(settled_at, NOW())
+		WHERE payment_hash = $1`, strings.ToLower(payload.PaymentHash), strings.ToLower(payload.Preimage))
+	writeJSON(w, http.StatusOK, map[string]string{"status": "recorded"})
+}
+
+func (d *Dependencies) handleSubscriptionUpgrade(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Pubkey string `json:"pubkey"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	pk := strings.ToLower(strings.TrimSpace(body.Pubkey))
+	if pk == "" {
+		pk = strings.ToLower(strings.TrimSpace(r.URL.Query().Get("pubkey")))
+	}
+	if !nostr.IsValid32ByteHex(pk) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid 64-char hex pubkey required"})
+		return
+	}
+
+	paymentHash, _ := payments.GetSettledPaymentHash(r.Context())
+	if paymentHash != "" {
+		tag, err := d.DB.Exec(r.Context(), `
+			UPDATE public.payment_challenges
+			SET status = 'consumed', payer_pubkey = $2, consumed_at = NOW()
+			WHERE payment_hash = $1 AND status = 'settled'`, paymentHash, pk)
+		if err != nil || tag.RowsAffected() == 0 {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "L402 payment already redeemed for an upgrade"})
+			return
+		}
+	}
+
+	_, err := d.DB.Exec(r.Context(), `
+		INSERT INTO public.profiles (pubkey, role, subscription_tier, active_listing_cap, subscription_expires_at)
+		VALUES ($1, 'merchant', 'pro', $2, NOW() + INTERVAL '30 days')
+		ON CONFLICT (pubkey) DO UPDATE SET
+			role = 'merchant',
+			subscription_tier = 'pro',
+			active_listing_cap = $2,
+			subscription_expires_at = GREATEST(COALESCE(public.profiles.subscription_expires_at, NOW()), NOW()) + INTERVAL '30 days'`,
+		pk, d.Cfg.ProTierListingCap)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":             "upgraded",
+		"pubkey":             pk,
+		"subscription_tier":  "pro",
+		"active_listing_cap": d.Cfg.ProTierListingCap,
+		"payment_hash":       paymentHash,
+	})
+}
+
+func (d *Dependencies) handleProWoTExport(w http.ResponseWriter, r *http.Request) {
+	limit := clampLimit(r.URL.Query().Get("limit"), 100, 500)
+	minWoT := parseFloatOr(r.URL.Query().Get("min_wot"), d.Cfg.MinDiscoverWoT)
+
+	rows, err := d.DB.Query(r.Context(), `
+		SELECT pubkey, npub, COALESCE(display_name, name, ''), nip05, wot_score, wot_rank,
+		       wot_followers_count, merchant_shopping_ready, readiness_score
+		FROM public.profiles
+		WHERE policy_status = 'allowed' AND wot_score >= $1
+		ORDER BY wot_score DESC LIMIT $2`, minWoT, limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	defer rows.Close()
+
+	var items []map[string]any
+	for rows.Next() {
+		var pk, name string
+		var npub, nip05 *string
+		var wot, readyScore float64
+		var rank, followers int
+		var ready bool
+		if rows.Scan(&pk, &npub, &name, &nip05, &wot, &rank, &followers, &ready, &readyScore) == nil {
+			items = append(items, map[string]any{
+				"pubkey": pk, "npub": npub, "name": name, "nip05": nip05,
+				"wot_score": wot, "wot_rank": rank, "followers": followers,
+				"shopping_ready": ready, "readiness_score": readyScore,
+			})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"count": len(items), "profiles": items})
+}
+
+func (d *Dependencies) handleProFirehose(w http.ResponseWriter, r *http.Request) {
+	loc := ResolveShopperLocation(r)
+	limit := clampLimit(r.URL.Query().Get("limit"), 100, 250)
+	products := d.hydrateProductsWithFoundationRules(r.Context(), nil, "", "", loc.Country, d.Cfg.MinDiscoverWoT, limit)
+	writeJSON(w, http.StatusOK, map[string]any{"count": len(products), "products": products})
+}
+
+// ============================================================================
+// Shared Foundation SQL Hydration Helpers
+// ============================================================================
+
+func (d *Dependencies) queryWeightedProducts(ctx context.Context, country string, minWoT float64, limit int) []map[string]any {
+	rows, err := d.DB.Query(ctx, `
+		SELECT ml.coordinate, ml.event_id, ml.pubkey, ml.d_tag, ml.title, ml.summary,
+		       ml.price_amount, ml.price_currency, ml.image_urls,
+		       ml.product_shopping_ready, p.merchant_shopping_ready,
+		       COALESCE(p.display_name, p.name, ''), p.wot_score
+		FROM public.marketplace_listings ml
+		JOIN public.profiles p ON p.pubkey = ml.pubkey
+		WHERE ml.status = 'active'
+		  AND ml.visibility <> 'hidden'
+		  AND ml.policy_status = 'allowed'
+		  AND p.policy_status = 'allowed'
+		  AND p.wot_score >= $1
+		  AND ($2 = '' OR '*' = ANY(ml.shippable_countries) OR $2 = ANY(ml.shippable_countries) OR cardinality(ml.shippable_countries) = 0)
+		ORDER BY
+		  (p.merchant_shopping_ready AND ml.product_shopping_ready) DESC,
+		  (-LN(GREATEST(RANDOM(), 0.000001)) / GREATEST(p.wot_score * 0.6 + ml.readiness_score * 0.4, 0.05)) ASC
+		LIMIT $3`, minWoT, country, limit)
+	if err != nil {
+		return []map[string]any{}
+	}
+	defer rows.Close()
+	return scanProductCards(rows)
+}
+
+func (d *Dependencies) queryWeightedMerchants(ctx context.Context, country string, minWoT float64, limit int) []map[string]any {
+	rows, err := d.DB.Query(ctx, `
+		SELECT p.pubkey, p.npub, COALESCE(p.display_name, p.name, ''), p.about, p.picture,
+		       p.nip05, p.wot_score, p.wot_rank, p.merchant_shopping_ready, p.service_areas, p.brainstorm_tags
+		FROM public.profiles p
+		WHERE p.policy_status = 'allowed'
+		  AND p.wot_score >= $1
+		  AND EXISTS (SELECT 1 FROM public.marketplace_listings ml WHERE ml.pubkey = p.pubkey AND ml.status = 'active')
+		  AND ($2 = '' OR cardinality(p.service_areas) = 0 OR $2 = ANY(p.service_areas))
+		ORDER BY
+		  p.merchant_shopping_ready DESC,
+		  (-LN(GREATEST(RANDOM(), 0.000001)) / GREATEST(p.wot_score * 0.65 + p.readiness_score * 0.35, 0.05)) ASC
+		LIMIT $3`, minWoT, country, limit)
+	if err != nil {
+		return []map[string]any{}
+	}
+	defer rows.Close()
+	return scanMerchantCards(rows)
+}
+
+func (d *Dependencies) hydrateProductsWithFoundationRules(
+	ctx context.Context,
+	orderedCoords []string,
+	category string,
+	merchantPK string,
+	country string,
+	minWoT float64,
+	limit int,
+) []map[string]any {
+	rows, err := d.DB.Query(ctx, `
+		SELECT ml.coordinate, ml.event_id, ml.pubkey, ml.d_tag, ml.title, ml.summary,
+		       ml.price_amount, ml.price_currency, ml.image_urls,
+		       ml.product_shopping_ready, p.merchant_shopping_ready,
+		       COALESCE(p.display_name, p.name, ''), p.wot_score
+		FROM public.marketplace_listings ml
+		JOIN public.profiles p ON p.pubkey = ml.pubkey
+		WHERE ml.status = 'active'
+		  AND ml.visibility <> 'hidden'
+		  AND ml.policy_status = 'allowed'
+		  AND p.policy_status = 'allowed'
+		  AND p.wot_score >= $1
+		  AND (cardinality($2::text[]) = 0 OR ml.coordinate = ANY($2::text[]))
+		  AND ($3 = '' OR $3 = ANY(ml.categories))
+		  AND ($4 = '' OR ml.pubkey = $4)
+		  AND ($5 = '' OR '*' = ANY(ml.shippable_countries) OR $5 = ANY(ml.shippable_countries) OR cardinality(ml.shippable_countries) = 0)
+		ORDER BY
+		  (p.merchant_shopping_ready AND ml.product_shopping_ready) DESC,
+		  CASE WHEN cardinality($2::text[]) > 0 THEN COALESCE(array_position($2::text[], ml.coordinate), 999999) ELSE 999999 END ASC,
+		  p.wot_score DESC,
+		  ml.event_created_at DESC
+		LIMIT $6`,
+		minWoT, nonNilStrs(orderedCoords), category, merchantPK, country, limit)
+	if err != nil {
+		return []map[string]any{}
+	}
+	defer rows.Close()
+	return scanProductCards(rows)
+}
+
+func (d *Dependencies) hydrateMerchantsWithFoundationRules(
+	ctx context.Context,
+	orderedPubkeys []string,
+	country string,
+	minWoT float64,
+	limit int,
+) []map[string]any {
+	rows, err := d.DB.Query(ctx, `
+		SELECT p.pubkey, p.npub, COALESCE(p.display_name, p.name, ''), p.about, p.picture,
+		       p.nip05, p.wot_score, p.wot_rank, p.merchant_shopping_ready, p.service_areas, p.brainstorm_tags
+		FROM public.profiles p
+		WHERE p.policy_status = 'allowed'
+		  AND p.wot_score >= $1
+		  AND (cardinality($2::text[]) = 0 OR p.pubkey = ANY($2::text[]))
+		  AND ($3 = '' OR cardinality(p.service_areas) = 0 OR $3 = ANY(p.service_areas))
+		ORDER BY
+		  p.merchant_shopping_ready DESC,
+		  CASE WHEN cardinality($2::text[]) > 0 THEN COALESCE(array_position($2::text[], p.pubkey), 999999) ELSE 999999 END ASC,
+		  p.wot_score DESC
+		LIMIT $4`, minWoT, nonNilStrs(orderedPubkeys), country, limit)
+	if err != nil {
+		return []map[string]any{}
+	}
+	defer rows.Close()
+	return scanMerchantCards(rows)
+}
+
+func (d *Dependencies) queryDiscoveryEvents(ctx context.Context, includeEnded bool, q string, limit int) []map[string]any {
+	nowUnix := time.Now().Unix()
+	rows, err := d.DB.Query(ctx, `
+		SELECT em.coordinate, em.d_tag, em.title, em.description, em.organizer_pubkey,
+		       em.collection_mode, em.collection_rate_bps, cardinality(em.admitted_pubkeys),
+		       occ.coordinate, occ.start_ts, occ.end_ts, occ.location,
+		       CASE
+		         WHEN occ.start_ts <= $1 AND (occ.end_ts IS NULL OR occ.end_ts > $1) THEN 'active'
+		         WHEN occ.start_ts > $1 THEN 'upcoming'
+		         ELSE 'ended'
+		       END AS lifecycle_state
+		FROM public.event_markets em
+		LEFT JOIN public.calendar_occurrences occ
+		  ON (occ.coordinate = em.schedule_coordinate OR occ.coordinate = ANY(
+		      SELECT unnest(s.member_coordinates) FROM public.calendar_occurrences s WHERE s.coordinate = em.schedule_coordinate
+		  ))
+		WHERE em.status = 'open'
+		  AND em.policy_status = 'allowed'
+		  AND (occ.status IS NULL OR occ.status = 'active')
+		  AND ($2 = TRUE OR occ.end_ts IS NULL OR occ.end_ts > $1)
+		  AND ($3 = '' OR em.search_tsv @@ websearch_to_tsquery('english', $3) OR em.title ILIKE '%' || $3 || '%')
+		ORDER BY
+		  CASE
+		    WHEN occ.start_ts <= $1 AND (occ.end_ts IS NULL OR occ.end_ts > $1) THEN 0
+		    WHEN occ.start_ts > $1 THEN 1
+		    ELSE 2
+		  END ASC,
+		  COALESCE(occ.start_ts, 9999999999) ASC
+		LIMIT $4`, nowUnix, includeEnded, q, limit)
+	if err != nil {
+		return []map[string]any{}
+	}
+	defer rows.Close()
+
+	var events []map[string]any
+	for rows.Next() {
+		var mCoord, mD, mTitle, mDesc, orgPK, colMode, state string
+		var rateBPS, rosterCount int
+		var occCoord, locStr *string
+		var sTS, eTS *int64
+		if rows.Scan(&mCoord, &mD, &mTitle, &mDesc, &orgPK, &colMode, &rateBPS, &rosterCount, &occCoord, &sTS, &eTS, &locStr, &state) == nil {
+			events = append(events, map[string]any{
+				"market_coordinate":     mCoord,
+				"market_d":              mD,
+				"title":                 mTitle,
+				"description":           mDesc,
+				"organizer_pubkey":      orgPK,
+				"collection_mode":       colMode,
+				"collection_rate_bps":   rateBPS,
+				"admitted_merchants":    rosterCount,
+				"occurrence_coordinate": occCoord,
+				"start_ts":              sTS,
+				"end_ts":                eTS,
+				"location":              locStr,
+				"lifecycle_state":       state,
+			})
+		}
+	}
+	return events
+}
+
+func (d *Dependencies) queryVerifiedEventCatalog(
+	ctx context.Context,
+	marketRef string,
+	occRef string,
+	merchantPK string,
+	q string,
+	limit int,
+	offset int,
+) []map[string]any {
+	rows, err := d.DB.Query(ctx, `
+		SELECT market_coordinate, market_title, occurrence_coordinate, occurrence_title,
+		       start_ts, end_ts, occurrence_location,
+		       booth_coordinate, booth_event_id, merchant_pubkey, handoff_mode, pickup_label, terms_hash,
+		       product_coordinate, product_title, product_summary, product_type, product_format,
+		       image_urls, event_quantity, effective_price_amount, effective_price_currency,
+		       effective_price_frequency, is_event_price_override,
+		       COALESCE(merchant_display_name, merchant_name, ''), merchant_wot_score,
+		       (merchant_shopping_ready AND product_shopping_ready) AS checkout_ready
+		FROM public.v_verified_event_catalog
+		WHERE (market_coordinate = $1 OR market_d = $1)
+		  AND ($2 = '' OR occurrence_coordinate = $2 OR occurrence_d = $2)
+		  AND ($3 = '' OR merchant_pubkey = $3)
+		  AND ($4 = '' OR product_title ILIKE '%' || $4 || '%' OR COALESCE(product_summary, '') ILIKE '%' || $4 || '%')
+		ORDER BY (merchant_shopping_ready AND product_shopping_ready) DESC, merchant_wot_score DESC, product_title ASC
+		LIMIT $5 OFFSET $6`, marketRef, occRef, merchantPK, q, limit, offset)
+	if err != nil {
+		return []map[string]any{}
+	}
+	defer rows.Close()
+
+	var items []map[string]any
+	for rows.Next() {
+		var mCoord, mTitle, oCoord, oTitle, oLoc, bCoord, bEvID, mPK, tHash string
+		var pCoord, pTitle, pType, pFormat, effCurr, mName string
+		var pSummary, handoff, pickupLabel, effFreq *string
+		var sTS, eTS *int64
+		var imgs []string
+		var qty *int
+		var effPrice, wot float64
+		var isOverride, ready bool
+
+		if rows.Scan(
+			&mCoord, &mTitle, &oCoord, &oTitle, &sTS, &eTS, &oLoc,
+			&bCoord, &bEvID, &mPK, &handoff, &pickupLabel, &tHash,
+			&pCoord, &pTitle, &pSummary, &pType, &pFormat,
+			&imgs, &qty, &effPrice, &effCurr, &effFreq, &isOverride,
+			&mName, &wot, &ready,
+		) == nil {
+			items = append(items, map[string]any{
+				"market_coordinate":        mCoord,
+				"market_title":             mTitle,
+				"occurrence_coordinate":    oCoord,
+				"occurrence_title":         oTitle,
+				"start_ts":                 sTS,
+				"end_ts":                   eTS,
+				"occurrence_location":      oLoc,
+				"booth_coordinate":         bCoord,
+				"booth_30410_event_id":     bEvID,
+				"merchant_pubkey":          mPK,
+				"merchant_name":            mName,
+				"merchant_wot_score":       wot,
+				"handoff_mode":             handoff,
+				"pickup_label":             pickupLabel,
+				"terms_hash":               tHash,
+				"product_coordinate":       pCoord,
+				"product_title":            pTitle,
+				"product_summary":          pSummary,
+				"product_type":             pType,
+				"product_format":           pFormat,
+				"image_urls":               imgs,
+				"event_quantity":           qty,
+				"effective_price_amount":   effPrice,
+				"effective_price_currency": effCurr,
+				"effective_price_freq":     effFreq,
+				"is_event_price_override":  isOverride,
+				"checkout_ready":           ready,
+			})
+		}
+	}
+	return items
+}
+
+type pgRows interface {
+	Next() bool
+	Scan(dest ...any) error
+}
+
+func scanProductCards(rows pgRows) []map[string]any {
+	out := []map[string]any{}
+	for rows.Next() {
+		var coord, evID, pk, dTag, title, curr, mName string
+		var summary *string
+		var price, wot float64
+		var imgs []string
+		var prodReady, merchReady bool
+		if rows.Scan(&coord, &evID, &pk, &dTag, &title, &summary, &price, &curr, &imgs, &prodReady, &merchReady, &mName, &wot) == nil {
+			out = append(out, map[string]any{
+				"coordinate":              coord,
+				"event_id":                evID,
+				"pubkey":                  pk,
+				"d_tag":                   dTag,
+				"title":                   title,
+				"summary":                 summary,
+				"price_amount":            price,
+				"price_currency":          curr,
+				"image_urls":              imgs,
+				"product_shopping_ready":  prodReady,
+				"merchant_shopping_ready": merchReady,
+				"unilateral_checkout":     prodReady && merchReady,
+				"merchant_name":           mName,
+				"merchant_wot_score":      wot,
+			})
+		}
+	}
+	return out
+}
+
+func scanMerchantCards(rows pgRows) []map[string]any {
+	out := []map[string]any{}
+	for rows.Next() {
+		var pk, name string
+		var npub, about, pic, nip05 *string
+		var wot float64
+		var rank int
+		var ready bool
+		var areas, tags []string
+		if rows.Scan(&pk, &npub, &name, &about, &pic, &nip05, &wot, &rank, &ready, &areas, &tags) == nil {
+			out = append(out, map[string]any{
+				"pubkey":                  pk,
+				"npub":                    npub,
+				"name":                    name,
+				"about":                   about,
+				"picture":                 pic,
+				"nip05":                   nip05,
+				"wot_score":               wot,
+				"wot_rank":                rank,
+				"merchant_shopping_ready": ready,
+				"service_areas":           areas,
+				"brainstorm_tags":         tags,
+			})
+		}
+	}
+	return out
+}
+
+func parseFieldSet(csv string) map[string]bool {
+	csv = strings.TrimSpace(csv)
+	if csv == "" {
+		return nil
+	}
+	m := make(map[string]bool)
+	for _, p := range strings.Split(csv, ",") {
+		if f := strings.ToLower(strings.TrimSpace(p)); f != "" {
+			m[f] = true
+		}
+	}
+	return m
+}
+
+func clampLimit(raw string, def, max int) int {
+	if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+		if v > max {
+			return max
+		}
+		return v
+	}
+	return def
+}
+
+func clampOffset(raw string) int {
+	if v, err := strconv.Atoi(raw); err == nil && v >= 0 {
+		return v
+	}
+	return 0
+}
+
+func parseFloatOr(raw string, fallback float64) float64 {
+	if v, err := strconv.ParseFloat(raw, 64); err == nil {
+		return v
+	}
+	return fallback
+}
+
+func nonNilStrs(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}

@@ -1,0 +1,9 @@
+.env
+.env.local
+bin/
+conduit-relay
+*.test
+*.out
+.DS_Store
+supabase/.temp/
+supabase/.branches/
