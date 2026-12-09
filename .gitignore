@@ -1,7 +1,8 @@
 .env
 .env.local
-bin/
-conduit-relay
+/bin/
+/conduit-relay
+/ace-relay
 *.test
 *.out
 .DS_Store

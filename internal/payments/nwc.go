@@ -85,23 +85,27 @@ func (n *NWCProvider) CreateInvoice(ctx context.Context, amountSats int64, memo 
 		return nil, fmt.Errorf("NWC make_invoice returned empty result")
 	}
 	invoice, _ := result["invoice"].(string)
-	paymentHash, _ := result["payment_hash"].(string)
-	if invoice == "" || paymentHash == "" {
-		return nil, fmt.Errorf("NWC make_invoice missing invoice or payment_hash")
+	paymentHash := strings.ToLower(strings.TrimSpace(strFromMap(result, "payment_hash")))
+	if invoice == "" || !nostr.IsValid32ByteHex(paymentHash) {
+		return nil, fmt.Errorf("NWC make_invoice missing invoice or valid 64-hex payment_hash")
 	}
 
 	return &InvoiceResult{
 		Bolt11:      invoice,
-		PaymentHash: strings.ToLower(paymentHash),
+		PaymentHash: paymentHash,
 		ExpiresAt:   time.Now().Unix() + int64(expirySec),
 	}, nil
 }
 
 func (n *NWCProvider) LookupInvoice(ctx context.Context, paymentHash string) (*InvoiceStatus, error) {
+	hashLower := strings.ToLower(strings.TrimSpace(paymentHash))
+	if !nostr.IsValid32ByteHex(hashLower) {
+		return nil, fmt.Errorf("invalid 64-hex payment_hash")
+	}
 	reqBody := map[string]any{
 		"method": "lookup_invoice",
 		"params": map[string]any{
-			"payment_hash": strings.ToLower(paymentHash),
+			"payment_hash": hashLower,
 		},
 	}
 
@@ -122,14 +126,17 @@ func (n *NWCProvider) LookupInvoice(ctx context.Context, paymentHash string) (*I
 	if state, ok := result["state"].(string); ok && strings.EqualFold(state, "settled") {
 		settled = true
 	}
-	preimage, _ := result["preimage"].(string)
+	preimage := strings.ToLower(strings.TrimSpace(strFromMap(result, "preimage")))
+	if preimage != "" && !VerifyPreimageMatchesHash(preimage, hashLower) {
+		return nil, fmt.Errorf("NWC wallet returned invalid preimage for payment_hash")
+	}
 	amtMsat, _ := result["amount"].(float64)
 
 	return &InvoiceStatus{
 		Settled:     settled,
-		Preimage:    strings.ToLower(preimage),
+		Preimage:    preimage,
 		AmountSats:  int64(amtMsat) / 1000,
-		PaymentHash: strings.ToLower(paymentHash),
+		PaymentHash: hashLower,
 	}, nil
 }
 
@@ -201,6 +208,9 @@ func (n *NWCProvider) rpc(ctx context.Context, payload map[string]any) (map[stri
 		if !ok {
 			return nil, fmt.Errorf("NWC subscription closed without response")
 		}
+		if !respEv.CheckID() || !respEv.VerifySignature() || respEv.PubKey != n.WalletPubkey {
+			return nil, fmt.Errorf("NWC response failed cryptographic signature or wallet pubkey check")
+		}
 		decrypted, err := n.decryptNWC(respEv)
 		if err != nil {
 			return nil, err
@@ -232,4 +242,9 @@ func (n *NWCProvider) decryptNWC(ev nostr.Event) (string, error) {
 		return "", err
 	}
 	return nip44.Decrypt(ev.Content, convKey)
+}
+
+func strFromMap(m map[string]any, key string) string {
+	v, _ := m[key].(string)
+	return v
 }

@@ -1,0 +1,141 @@
+package relay
+
+import (
+	"context"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"github.com/conduit-market/newrelay/internal/config"
+	"github.com/conduit-market/newrelay/internal/domain"
+)
+
+func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	relaySK := nostr.Generate()
+	relayPK := nostr.GetPublicKey(relaySK)
+	userSK := nostr.Generate()
+	userPK := nostr.GetPublicKey(userSK)
+
+	// 1. Test NIP42_AUTH_ENABLED=true + NIP42_AUTH_MODE="writes" + anti-spam kind/tag rejection
+	cfgWrites := &config.Config{
+		RelayName:              "ACE Relay Test",
+		RelayPubkey:            relayPK.Hex(),
+		NIP42AuthEnabled:       true,
+		NIP42AuthMode:          "writes",
+		MinGiftWrapPoWBits:     8,
+		MaxEventTags:           10,
+		WSConnRateLimitPerMin:  60,
+		WSEventRateLimitPerMin: 60,
+	}
+	memStore := &PostgresStore{} // db == nil exercises pure write-gate policies before storage
+	rl := NewKhatruRelay(cfgWrites, nil, memStore, nil, nil)
+	rl.StoreEvent = func(context.Context, nostr.Event) error { return nil }
+	rl.ReplaceEvent = func(context.Context, nostr.Event) error { return nil }
+
+	ts := httptest.NewServer(rl)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+	rl.ServiceURL = wsURL
+
+	client, err := nostr.RelayConnect(ctx, wsURL, nostr.RelayOptions{})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	defer client.Close()
+
+	// Wait briefly for proactive OnConnect AUTH challenge to arrive
+	time.Sleep(80 * time.Millisecond)
+
+	// (a) Spam kind:1 social note MUST be rejected by marketplace kind allowlist
+	spamNote := nostr.Event{
+		PubKey:    userPK,
+		CreatedAt: nostr.Now(),
+		Kind:      1,
+		Content:   "buy crypto spam",
+	}
+	_ = spamNote.Sign(userSK)
+	if err := client.Publish(ctx, spamNote); err == nil {
+		t.Fatalf("expected kind:1 spam note to be rejected by ACE Relay kind allowlist")
+	}
+
+	// (b) Unauthenticated kind:0 profile write MUST be rejected when NIP42_AUTH_MODE="writes"
+	profEv := nostr.Event{
+		PubKey:    userPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindProfile,
+		Content:   `{"name":"alice"}`,
+	}
+	_ = profEv.Sign(userSK)
+	if err := client.Publish(ctx, profEv); err == nil {
+		t.Fatalf("expected unauthenticated write to fail when NIP42_AUTH_MODE=writes")
+	}
+
+	// (c) Complete NIP-42 AUTH over WebSocket -> now kind:0 write succeeds!
+	if err := client.Auth(ctx, func(_ context.Context, authEv *nostr.Event) error {
+		return authEv.Sign(userSK)
+	}); err != nil {
+		t.Fatalf("NIP-42 WebSocket Auth failed: %v", err)
+	}
+	if err := client.Publish(ctx, profEv); err != nil {
+		t.Fatalf("expected NIP-42 authenticated kind:0 write to succeed, got %v", err)
+	}
+
+	// (d) Rogue ContextVM announcement (kind:11316) from non-relay pubkey MUST be rejected
+	rogueCtxVM := nostr.Event{
+		PubKey:    userPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindCtxVMServer,
+		Content:   `{}`,
+	}
+	_ = rogueCtxVM.Sign(userSK)
+	if err := client.Publish(ctx, rogueCtxVM); err == nil {
+		t.Fatalf("expected spoofed kind:11316 announcement from non-relay pubkey to be rejected")
+	}
+
+	// (e) Excessive tags (> MaxEventTags=10) MUST be rejected
+	manyTags := make(nostr.Tags, 15)
+	for i := range manyTags {
+		manyTags[i] = nostr.Tag{"t", "spam"}
+	}
+	tagFloodEv := nostr.Event{
+		PubKey:    userPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindProfile,
+		Tags:      manyTags,
+		Content:   `{"name":"flood"}`,
+	}
+	_ = tagFloodEv.Sign(userSK)
+	if err := client.Publish(ctx, tagFloodEv); err == nil {
+		t.Fatalf("expected event exceeding MaxEventTags to be rejected")
+	}
+
+	// 2. Test NIP42_AUTH_ENABLED=false (.env off switch) allows writes without NIP-42 AUTH
+	cfgOff := &config.Config{
+		RelayName:              "ACE Relay NIP42 Off",
+		NIP42AuthEnabled:       false,
+		NIP42AuthMode:          "off",
+		MaxEventTags:           50,
+		WSConnRateLimitPerMin:  60,
+		WSEventRateLimitPerMin: 60,
+	}
+	rlOff := NewKhatruRelay(cfgOff, nil, memStore, nil, nil)
+	rlOff.StoreEvent = func(context.Context, nostr.Event) error { return nil }
+	rlOff.ReplaceEvent = func(context.Context, nostr.Event) error { return nil }
+	tsOff := httptest.NewServer(rlOff)
+	defer tsOff.Close()
+
+	clientOff, err := nostr.RelayConnect(ctx, "ws"+strings.TrimPrefix(tsOff.URL, "http"), nostr.RelayOptions{})
+	if err != nil {
+		t.Fatalf("connect off-relay failed: %v", err)
+	}
+	defer clientOff.Close()
+
+	if err := clientOff.Publish(ctx, profEv); err != nil {
+		t.Fatalf("expected write without NIP-42 AUTH to succeed when NIP42_AUTH_ENABLED=false, got %v", err)
+	}
+}

@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"fmt"
 	"iter"
 	"strings"
 	"time"
@@ -13,8 +14,37 @@ import (
 	"github.com/conduit-market/newrelay/internal/config"
 	"github.com/conduit-market/newrelay/internal/contextvm"
 	"github.com/conduit-market/newrelay/internal/domain"
+	"github.com/conduit-market/newrelay/internal/security"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+var allowedMarketplaceKinds = map[nostr.Kind]bool{
+	domain.KindProfile:           true,
+	domain.KindContacts:          true,
+	domain.KindDeletion:          true,
+	domain.KindReaction:          true,
+	domain.KindGiftWrap:          true,
+	domain.KindComment:           true,
+	domain.KindReport:            true,
+	domain.KindLabel:             true,
+	domain.KindZapReceipt:        true,
+	domain.KindRelayList:         true,
+	domain.KindDMRelayList:       true,
+	domain.KindBlossomServerList: true,
+	domain.KindCtxVMServer:       true,
+	domain.KindCtxVMToolsList:    true,
+	domain.KindCtxVMEphemeral:    true,
+	domain.KindNIP85UserAssert:   true,
+	domain.KindProductListing:    true,
+	domain.KindProductCollection: true,
+	domain.KindShippingOption:    true,
+	domain.KindEventMarket:       true,
+	domain.KindMerchantBooth:     true,
+	domain.KindCalendarDate:      true,
+	domain.KindCalendarTime:      true,
+	domain.KindCalendarSeries:    true,
+	domain.KindCalendarRSVP:      true,
+}
 
 func NewKhatruRelay(
 	cfg *config.Config,
@@ -26,12 +56,20 @@ func NewKhatruRelay(
 	rl := khatru.NewRelay()
 	rl.ServiceURL = cfg.RelayServiceURL
 	rl.MaxMessageSize = 512 * 1024
+	rl.WriteWait = 10 * time.Second
+	rl.PongWait = 60 * time.Second
+	rl.PingPeriod = 45 * time.Second
 
 	rl.Info.Name = cfg.RelayName
 	rl.Info.Description = cfg.RelayDescription
 	rl.Info.Software = "https://github.com/conduit-market/newrelay"
 	rl.Info.Version = "1.0.0"
-	rl.Info.SupportedNIPs = []any{1, 9, 11, 17, 32, 33, 42, 45, 50, 52, 59, 85, 98, 99}
+
+	supportedNIPs := []any{1, 9, 11, 13, 17, 32, 33, 45, 50, 52, 59, 85, 98, 99}
+	if cfg.NIP42AuthEnabled {
+		supportedNIPs = append(supportedNIPs, 42)
+	}
+	rl.Info.SupportedNIPs = supportedNIPs
 	if pk, err := nostr.PubKeyFromHex(cfg.RelayPubkey); err == nil {
 		rl.Info.PubKey = &pk
 	}
@@ -42,15 +80,44 @@ func NewKhatruRelay(
 		})
 	}
 
-	// 1. Write Admission & Business Rules (`OnEvent`)
+	// 0. Connection-Level Flood Protection & Configurable NIP-42 WebSocket Challenge
+	connPerMin := max(10, cfg.WSConnRateLimitPerMin)
+	rl.RejectConnection = policies.ConnectionRateLimiter(connPerMin, time.Minute, connPerMin*2)
+
+	if cfg.NIP42AuthEnabled {
+		// Proactively issue NIP-42 AUTH challenge on connect so any WS client can authenticate optionally or per mode
+		rl.OnConnect = func(ctx context.Context) {
+			khatru.RequestAuth(ctx)
+		}
+	} else {
+		// When NIP42_AUTH_ENABLED=false in .env, strip any submitted AUTH state so NIP-42 is disabled cleanly
+		rl.OnAuth = func(ctx context.Context, _ nostr.PubKey) {
+			if ws := khatru.GetConnection(ctx); ws != nil {
+				ws.AuthedPublicKeys = nil
+			}
+		}
+	}
+
+	// Enforce NIP-09 author-only deletion before DeleteEvent touches Postgres
+	rl.AllowDeleting = func(_ context.Context, target, deletion nostr.Event) bool {
+		return target.PubKey == deletion.PubKey
+	}
+
+	evRate := max(15, cfg.WSEventRateLimitPerMin)
+	giftWrapLimiter := security.NewRateLimiter(20, 10)
+	ipExt := security.NewIPExtractor(cfg.TrustedProxyCIDRs)
+
+	// 1. Write Admission, Anti-Spam & Business Rules (`OnEvent`)
 	rl.OnEvent = policies.SeqEvent(
 		policies.ValidateKind,
-		policies.PreventLargeContent(512*1024),
+		policies.PreventLargeContent(256*1024),
 		policies.PreventTimestampsInTheFuture(10*time.Minute),
+		policies.PreventTimestampsInThePast(365*24*time.Hour),
 		policies.RejectEventsWithBase64Media,
-		policies.EventIPRateLimiter(60, time.Minute, 200),
+		policies.EventIPRateLimiter(evRate, time.Minute, evRate*2),
+		policies.EventPubKeyRateLimiter(evRate, time.Minute, evRate*2),
 		func(ctx context.Context, ev nostr.Event) (bool, string) {
-			return enforceConduitWriteRules(ctx, cfg, db, ev)
+			return enforceConduitWriteRules(ctx, cfg, db, giftWrapLimiter, ipExt, ev)
 		},
 	)
 
@@ -67,21 +134,30 @@ func NewKhatruRelay(
 		}
 	}
 
-	// 4. NIP-42 Protected Gift-Wrap Reads (`kind: 1059`) & Request Rate Limits
+	// 4. NIP-42 Read Auth & Filter DoS Protection (`OnRequest` & `OnCount`)
 	rl.OnRequest = policies.SeqRequest(
 		policies.NoEmptyFilters,
-		policies.FilterIPRateLimiter(60, time.Minute, 180),
+		policies.FilterIPRateLimiter(60, time.Minute, 150),
 		func(ctx context.Context, filter nostr.Filter) (bool, string) {
-			return checkGiftWrapReadAuth(ctx, cfg, filter)
+			if reject, msg := validateFilterBounds(filter); reject {
+				return true, msg
+			}
+			return checkWSReadAuth(ctx, cfg, filter)
 		},
 	)
 	rl.OnCount = func(ctx context.Context, filter nostr.Filter) (bool, string) {
-		return checkGiftWrapReadAuth(ctx, cfg, filter)
+		if reject, msg := validateFilterBounds(filter); reject {
+			return true, msg
+		}
+		return checkWSReadAuth(ctx, cfg, filter)
 	}
 
-	// Prevent live broadcast leakage of NIP-59 gift wraps (`kind: 1059`) to unauthenticated peers
-	rl.PreventBroadcast = func(ws *khatru.WebSocket, filter nostr.Filter, ev nostr.Event) bool {
-		if ev.Kind == domain.KindGiftWrap && cfg.NIP42GiftWrapMode == "enforce" {
+	// Prevent live broadcast leakage of NIP-59 gift wraps (`kind: 1059`) & enforce `NIP42_AUTH_MODE=all`
+	rl.PreventBroadcast = func(ws *khatru.WebSocket, _ nostr.Filter, ev nostr.Event) bool {
+		if cfg.NIP42AuthEnabled && cfg.NIP42AuthMode == "all" && len(ws.AuthedPublicKeys) == 0 {
+			return true
+		}
+		if ev.Kind == domain.KindGiftWrap && cfg.NIP42AuthEnabled {
 			pTag := ev.Tags.Find("p")
 			if len(pTag) < 2 {
 				return true
@@ -99,24 +175,26 @@ func NewKhatruRelay(
 	rl.QueryStored = func(ctx context.Context, filter nostr.Filter) iter.Seq[nostr.Event] {
 		if strings.TrimSpace(filter.Search) != "" && bs != nil {
 			return func(yield func(nostr.Event) bool) {
+				q := security.SanitizeSearchQuery(filter.Search, 256)
 				observer := cfg.ConduitRootObserverPubkey
-				if authedPK, ok := khatru.GetAuthed(ctx); ok && strings.Contains(filter.Search, "observer:me") {
-					filter.Search = strings.ReplaceAll(filter.Search, "observer:me", "")
-					observer = authedPK.Hex()
+				if cfg.NIP42AuthEnabled {
+					if authedPK, ok := khatru.GetAuthed(ctx); ok && strings.Contains(q, "observer:me") {
+						q = strings.TrimSpace(strings.ReplaceAll(q, "observer:me", ""))
+						observer = authedPK.Hex()
+					}
 				}
 
 				res, err := bs.Search(ctx, brainstorm.SearchRequest{
 					Scope:          "ws_nip50",
-					Query:          filter.Search,
+					Query:          q,
 					ObserverPubkey: observer,
 					MinWoT:         cfg.MinDiscoverWoT,
-					Limit:          filter.Limit,
+					Limit:          min(max(filter.Limit, 1), 100),
 				})
 				if err != nil {
 					return
 				}
 				for _, ev := range res.RawEvents {
-					// Never emit gift-wraps via NIP-50 search
 					if ev.Kind == domain.KindGiftWrap {
 						continue
 					}
@@ -132,10 +210,99 @@ func NewKhatruRelay(
 	return rl
 }
 
-func enforceConduitWriteRules(ctx context.Context, cfg *config.Config, db *pgxpool.Pool, ev nostr.Event) (bool, string) {
+func validateFilterBounds(filter nostr.Filter) (bool, string) {
+	if len(filter.IDs) > 100 || len(filter.Authors) > 100 || len(filter.Kinds) > 30 {
+		return true, "invalid: filter exceeds maximum array bounds (max 100 ids/authors, 30 kinds)"
+	}
+	if len(filter.Tags) > 12 {
+		return true, "invalid: too many tag filters"
+	}
+	for _, vals := range filter.Tags {
+		if len(vals) > 100 {
+			return true, "invalid: tag filter exceeds 100 values"
+		}
+	}
+	return false, ""
+}
+
+func enforceConduitWriteRules(
+	ctx context.Context,
+	cfg *config.Config,
+	db *pgxpool.Pool,
+	giftWrapLimiter *security.RateLimiter,
+	ipExt *security.IPExtractor,
+	ev nostr.Event,
+) (bool, string) {
+	// 1. Strict Marketplace & Agentic Commerce Kind Allowlist
+	if !allowedMarketplaceKinds[ev.Kind] {
+		return true, fmt.Sprintf("blocked: event kind %d is not accepted on ACE Relay", ev.Kind)
+	}
+
+	// 2. Cap tag count & individual tag size to prevent GIN index amplification DoS
+	maxTags := 200
+	if cfg.MaxEventTags > 0 {
+		maxTags = cfg.MaxEventTags
+	}
+	if len(ev.Tags) > maxTags {
+		return true, fmt.Sprintf("invalid: event exceeds maximum tag count (%d)", maxTags)
+	}
+	for _, t := range ev.Tags {
+		if len(t) > 16 {
+			return true, "invalid: tag tuple has too many elements"
+		}
+		for _, elem := range t {
+			if len(elem) > 4096 {
+				return true, "invalid: tag element exceeds 4096 bytes"
+			}
+		}
+	}
+
+	// 3. Configurable NIP-42 Write Enforcement (`NIP42_AUTH_MODE="writes" | "all"`)
+	if cfg.NIP42AuthEnabled && (cfg.NIP42AuthMode == "writes" || cfg.NIP42AuthMode == "all") {
+		if ev.Kind == domain.KindGiftWrap {
+			// NIP-59 gift wraps are signed by one-time ephemeral keys; require the WS session itself to be NIP-42 authenticated
+			if len(khatru.GetAllAuthed(ctx)) == 0 {
+				khatru.RequestAuth(ctx)
+				return true, "auth-required: authenticate WebSocket via NIP-42 before publishing events"
+			}
+		} else if !khatru.IsAuthed(ctx, ev.PubKey) {
+			khatru.RequestAuth(ctx)
+			return true, "auth-required: authenticate via NIP-42 as the event pubkey to publish"
+		}
+	}
+
 	authorHex := ev.PubKey.Hex()
 
-	// Restrict NIP-85 Trusted Assertions (`kind: 30382`) to trusted Brainstorm signers
+	// 4. Protect ContextVM Server Announcements (`11316` & `11317`) against spoofing
+	if ev.Kind == domain.KindCtxVMServer || ev.Kind == domain.KindCtxVMToolsList {
+		if cfg.RelayPubkey == "" || authorHex != cfg.RelayPubkey {
+			return true, "restricted: ContextVM server announcements may only be published by ACE Relay pubkey"
+		}
+		return false, ""
+	}
+
+	// 5. Harden NIP-59 Gift Wraps (`kind: 1059`) against spam floods & optional NIP-13 PoW
+	if ev.Kind == domain.KindGiftWrap {
+		if len(ev.Content) > 128*1024 {
+			return true, "invalid: gift wrap exceeds 128KB limit"
+		}
+		pTag := ev.Tags.Find("p")
+		if len(pTag) < 2 || !nostr.IsValid32ByteHex(pTag[1]) {
+			return true, "invalid: kind 1059 gift wrap requires valid 64-hex #p recipient tag"
+		}
+		if cfg.MinGiftWrapPoWBits > 0 && security.CountLeadingZeroBits(ev.ID) < cfg.MinGiftWrapPoWBits {
+			return true, fmt.Sprintf("pow: kind 1059 requires at least %d bits of NIP-13 Proof-of-Work", cfg.MinGiftWrapPoWBits)
+		}
+		if ws := khatru.GetConnection(ctx); ws != nil && ws.Request != nil && giftWrapLimiter != nil {
+			ip := ipExt.ClientIP(ws.Request)
+			if !giftWrapLimiter.Allow("gw:" + ip) {
+				return true, "rate-limited: too many kind 1059 gift wraps from this IP"
+			}
+		}
+		return false, ""
+	}
+
+	// 6. Restrict NIP-85 Trusted Assertions (`kind: 30382`) to trusted Brainstorm signers
 	if ev.Kind == domain.KindNIP85UserAssert {
 		if len(cfg.BrainstormTrustedSigners) == 0 {
 			return true, "restricted: kind 30382 assertions are managed by Brainstorm sync"
@@ -153,7 +320,7 @@ func enforceConduitWriteRules(ctx context.Context, cfg *config.Config, db *pgxpo
 		return false, ""
 	}
 
-	// Validate commerce schemas upfront so invalid NIP-99 / Event Market drafts fail fast
+	// 7. Validate commerce schemas upfront so invalid NIP-99 / Event Market drafts fail fast
 	switch ev.Kind {
 	case domain.KindProductListing:
 		if _, err := domain.ParseProductListing(ev); err != nil {
@@ -181,7 +348,7 @@ func enforceConduitWriteRules(ctx context.Context, cfg *config.Config, db *pgxpo
 		return false, ""
 	}
 
-	// Enforce Shared Foundation moderation, Brainstorm WoT threshold, and subscription tier listing quota
+	// 8. Enforce Shared Foundation moderation, Brainstorm WoT threshold, and subscription tier listing quota
 	if ev.Kind == domain.KindProductListing || ev.Kind == domain.KindShippingOption ||
 		ev.Kind == domain.KindEventMarket || ev.Kind == domain.KindMerchantBooth {
 		var wot float64
@@ -195,7 +362,7 @@ func enforceConduitWriteRules(ctx context.Context, cfg *config.Config, db *pgxpo
 			Scan(&wot, &policyStatus, &role, &capLimit, &subExp)
 		if err == nil {
 			if policyStatus == "blocked" {
-				return true, "blocked: account suspended under Conduit marketplace policy"
+				return true, "blocked: account suspended under ACE Relay marketplace policy"
 			}
 			if role != "admin" && wot < cfg.MinPublishWoT {
 				return true, "blocked: insufficient Brainstorm Web of Trust score to publish commerce listings"
@@ -230,10 +397,16 @@ func enforceConduitWriteRules(ctx context.Context, cfg *config.Config, db *pgxpo
 	return false, ""
 }
 
-func checkGiftWrapReadAuth(ctx context.Context, cfg *config.Config, filter nostr.Filter) (bool, string) {
-	if cfg.NIP42GiftWrapMode != "enforce" {
+func checkWSReadAuth(ctx context.Context, cfg *config.Config, filter nostr.Filter) (bool, string) {
+	if !cfg.NIP42AuthEnabled {
 		return false, ""
 	}
+
+	if cfg.NIP42AuthMode == "all" && len(khatru.GetAllAuthed(ctx)) == 0 {
+		khatru.RequestAuth(ctx)
+		return true, "auth-required: authenticate via NIP-42 to query ACE Relay"
+	}
+
 	requestsGiftWrap := len(filter.Kinds) == 0
 	for _, k := range filter.Kinds {
 		if k == domain.KindGiftWrap {
@@ -245,7 +418,6 @@ func checkGiftWrapReadAuth(ctx context.Context, cfg *config.Config, filter nostr
 		return false, ""
 	}
 
-	// If client didn't ask specifically for kind:1059 (i.e. empty kinds filter), reject ambiguous wildcard read
 	if len(filter.Kinds) == 0 {
 		return true, "restricted: specify explicit event kinds"
 	}

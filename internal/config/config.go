@@ -33,7 +33,22 @@ type Config struct {
 	BrainstormTimeout            time.Duration
 	MinPublishWoT                float64
 	MinDiscoverWoT               float64
-	NIP42GiftWrapMode            string
+	NIP42AuthEnabled             bool
+	NIP42AuthMode                string // "giftwrap" | "writes" | "all" | "off"
+	NIP98AuthEnabled             bool
+	NIP98ProtectAllREST          bool
+	NIP98RequireOnUpgrade        bool
+	NIP98MaxSkew                 time.Duration
+	TrustedProxyCIDRs            []string
+	MinGiftWrapPoWBits           int
+	MaxEventTags                 int
+	HTTPRateLimitPerMin          int
+	SearchRateLimitPerMin        int
+	PaymentRateLimitPerMin       int
+	WSConnRateLimitPerMin        int
+	WSEventRateLimitPerMin       int
+	ContextVMRateLimitPerMin     int
+	MaxPendingChallengesPerActor int
 	BlockedKeywords              []string
 	FreeTierListingCap           int
 	ProTierListingCap            int
@@ -62,11 +77,27 @@ func Load() *Config {
 
 	blocked := splitCSV(strings.ToLower(getEnv("BLOCKED_KEYWORDS", "")))
 
+	nip42Enabled := getEnvBool("NIP42_AUTH_ENABLED", true)
+	nip42Mode := strings.ToLower(getEnv("NIP42_AUTH_MODE", ""))
+	if nip42Mode == "" {
+		// Backwards-compatible fallback to NIP42_GIFTWRAP_MODE if set
+		if legacy := strings.ToLower(getEnv("NIP42_GIFTWRAP_MODE", "")); legacy == "off" || legacy == "disable" {
+			nip42Enabled = false
+			nip42Mode = "off"
+		} else {
+			nip42Mode = "giftwrap"
+		}
+	}
+	if !nip42Enabled || nip42Mode == "off" {
+		nip42Enabled = false
+		nip42Mode = "off"
+	}
+
 	return &Config{
 		Port:                         getEnv("RELAY_PORT", "3334"),
 		RelayServiceURL:              getEnv("RELAY_SERVICE_URL", "ws://localhost:3334"),
-		RelayName:                    getEnv("RELAY_NAME", "Conduit Marketplace Relay"),
-		RelayDescription:             getEnv("RELAY_DESCRIPTION", "WoT-verified Nostr Marketplace & Event Markets Relay"),
+		RelayName:                    getEnv("RELAY_NAME", "ACE Relay (Agentic Commerce Engine Relay)"),
+		RelayDescription:             getEnv("RELAY_DESCRIPTION", "Agentic Commerce Engine Relay — WoT-verified Nostr Marketplace, Event Markets, L402 & ContextVM"),
 		RelayPubkey:                  strings.ToLower(getEnv("RELAY_PUBKEY", "")),
 		RelayPrivkey:                 strings.ToLower(getEnv("RELAY_PRIVKEY", "")),
 		AllowedAppOrigins:            splitCSV(getEnv("ALLOWED_APP_ORIGINS", "*")),
@@ -86,7 +117,22 @@ func Load() *Config {
 		BrainstormTimeout:            time.Duration(getEnvInt("BRAINSTORM_TIMEOUT_MS", 3000)) * time.Millisecond,
 		MinPublishWoT:                getEnvFloat("MIN_PUBLISH_WOT_SCORE", 0.05),
 		MinDiscoverWoT:               getEnvFloat("MIN_DISCOVER_WOT_SCORE", 0.02),
-		NIP42GiftWrapMode:            strings.ToLower(getEnv("NIP42_GIFTWRAP_MODE", "enforce")),
+		NIP42AuthEnabled:             nip42Enabled,
+		NIP42AuthMode:                nip42Mode,
+		NIP98AuthEnabled:             getEnvBool("NIP98_AUTH_ENABLED", true),
+		NIP98ProtectAllREST:          getEnvBool("NIP98_PROTECT_ALL_REST", false),
+		NIP98RequireOnUpgrade:        getEnvBool("NIP98_REQUIRE_ON_UPGRADE", false),
+		NIP98MaxSkew:                 time.Duration(getEnvInt("NIP98_MAX_SKEW_SEC", 60)) * time.Second,
+		TrustedProxyCIDRs:            splitCSV(getEnv("TRUSTED_PROXY_CIDRS", "")),
+		MinGiftWrapPoWBits:           getEnvInt("MIN_GIFTWRAP_POW_BITS", 0),
+		MaxEventTags:                 getEnvInt("MAX_EVENT_TAGS", 200),
+		HTTPRateLimitPerMin:          getEnvInt("HTTP_RATE_LIMIT_PER_MIN", 120),
+		SearchRateLimitPerMin:        getEnvInt("SEARCH_RATE_LIMIT_PER_MIN", 30),
+		PaymentRateLimitPerMin:       getEnvInt("PAYMENT_RATE_LIMIT_PER_MIN", 12),
+		WSConnRateLimitPerMin:        getEnvInt("WS_CONN_RATE_LIMIT_PER_MIN", 30),
+		WSEventRateLimitPerMin:       getEnvInt("WS_EVENT_RATE_LIMIT_PER_MIN", 60),
+		ContextVMRateLimitPerMin:     getEnvInt("CONTEXTVM_RATE_LIMIT_PER_MIN", 20),
+		MaxPendingChallengesPerActor: getEnvInt("MAX_PENDING_CHALLENGES_PER_ACTOR", 5),
 		BlockedKeywords:              blocked,
 		FreeTierListingCap:           getEnvInt("FREE_TIER_LISTING_CAP", 10),
 		ProTierListingCap:            getEnvInt("PRO_TIER_LISTING_CAP", 250),
@@ -137,6 +183,18 @@ func getEnvFloat(key string, fallback float64) float64 {
 		return v
 	}
 	return fallback
+}
+
+func getEnvBool(key string, fallback bool) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	switch v {
+	case "true", "1", "yes", "on":
+		return true
+	case "false", "0", "no", "off":
+		return false
+	default:
+		return fallback
+	}
 }
 
 func splitCSV(s string) []string {

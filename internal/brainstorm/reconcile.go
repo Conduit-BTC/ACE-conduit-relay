@@ -808,6 +808,10 @@ func (r *Reconciler) ReconcileSocialSignal(ctx context.Context, ev nostr.Event) 
 	case domain.KindComment:
 		comments = 1
 	case domain.KindZapReceipt:
+		// Require basic NIP-57 structure (`bolt11` + signed `description` zap request)
+		if ev.Tags.Find("bolt11") == nil || ev.Tags.Find("description") == nil {
+			return nil
+		}
 		zaps = 1
 	}
 

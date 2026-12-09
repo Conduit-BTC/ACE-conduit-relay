@@ -14,6 +14,7 @@ import (
 	"fiatjaf.com/nostr"
 	"github.com/conduit-market/newrelay/internal/config"
 	"github.com/conduit-market/newrelay/internal/domain"
+	"github.com/conduit-market/newrelay/internal/security"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -540,7 +541,8 @@ func (s *Service) localPostgresFallback(ctx context.Context, req SearchRequest) 
 	}
 
 	res := &SearchResult{ObserverPubkey: req.ObserverPubkey}
-	q := strings.TrimSpace(req.Query)
+	q := security.SanitizeSearchQuery(req.Query, 256)
+	qLike := security.EscapeILIKE(q)
 
 	if req.Scope == "all" || req.Scope == "products" || req.Scope == "category" {
 		rows, err := s.db.Query(ctx, `
@@ -552,7 +554,7 @@ func (s *Service) localPostgresFallback(ctx context.Context, req SearchRequest) 
 			  AND ml.policy_status = 'allowed'
 			  AND p.policy_status = 'allowed'
 			  AND p.wot_score >= $1
-			  AND ($2 = '' OR ml.search_tsv @@ websearch_to_tsquery('english', $2) OR ml.title ILIKE '%' || $2 || '%')
+			  AND ($2 = '' OR ml.search_tsv @@ websearch_to_tsquery('english', $2) OR ml.title ILIKE '%' || $7 || '%' ESCAPE '\')
 			  AND ($3 = '' OR $3 = ANY(ml.categories))
 			  AND ($4 = '' OR ml.pubkey = $4)
 			  AND ($5 = '' OR '*' = ANY(ml.shippable_countries) OR $5 = ANY(ml.shippable_countries) OR cardinality(ml.shippable_countries) = 0)
@@ -562,7 +564,7 @@ func (s *Service) localPostgresFallback(ctx context.Context, req SearchRequest) 
 			   CASE WHEN $2 <> '' THEN ts_rank(ml.search_tsv, websearch_to_tsquery('english', $2)) * 0.20 ELSE 0.10 END) DESC,
 			  ml.event_created_at DESC
 			LIMIT $6`,
-			req.MinWoT, q, strings.ToLower(req.Category), req.MerchantPubkey, strings.ToUpper(req.Country), req.Limit)
+			req.MinWoT, q, strings.ToLower(req.Category), req.MerchantPubkey, strings.ToUpper(req.Country), req.Limit, qLike)
 		if err == nil {
 			for rows.Next() {
 				var coord, evID, pk string
@@ -587,9 +589,9 @@ func (s *Service) localPostgresFallback(ctx context.Context, req SearchRequest) 
 			FROM public.profiles
 			WHERE policy_status = 'allowed'
 			  AND wot_score >= $1
-			  AND ($2 = '' OR search_tsv @@ websearch_to_tsquery('english', $2) OR display_name ILIKE '%' || $2 || '%' OR name ILIKE '%' || $2 || '%')
+			  AND ($2 = '' OR search_tsv @@ websearch_to_tsquery('english', $2) OR display_name ILIKE '%' || $4 || '%' ESCAPE '\' OR name ILIKE '%' || $4 || '%' ESCAPE '\')
 			ORDER BY merchant_shopping_ready DESC, wot_score DESC, readiness_score DESC
-			LIMIT $3`, req.MinWoT, q, req.Limit)
+			LIMIT $3`, req.MinWoT, q, req.Limit, qLike)
 		if err == nil {
 			for rows.Next() {
 				var pk string

@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -17,10 +19,13 @@ import (
 	"github.com/conduit-market/newrelay/internal/config"
 	"github.com/conduit-market/newrelay/internal/domain"
 	"github.com/conduit-market/newrelay/internal/payments"
+	"github.com/conduit-market/newrelay/internal/security"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const MCPProtocolVersion = "2025-07-02"
+const maxCtxVMContentBytes = 128 * 1024
+const maxTransparentWatchers = 32
 
 type ToolSpec struct {
 	Name        string         `json:"name"`
@@ -30,14 +35,18 @@ type ToolSpec struct {
 }
 
 type Server struct {
-	cfg        *config.Config
-	db         *pgxpool.Pool
-	bs         *brainstorm.Service
-	l402       *payments.L402Service
-	serverSK   nostr.SecretKey
-	serverPK   nostr.PubKey
-	hasKey     bool
-	broadcastFn func(ev nostr.Event)
+	cfg            *config.Config
+	db             *pgxpool.Pool
+	bs             *brainstorm.Service
+	l402           *payments.L402Service
+	serverSK       nostr.SecretKey
+	serverPK       nostr.PubKey
+	hasKey         bool
+	broadcastFn    func(ev nostr.Event)
+	rateLimiter    *security.RateLimiter
+	replay         *security.ReplayGuard
+	watcherSem     chan struct{}
+	activeWatchers sync.Map
 }
 
 func NewServer(
@@ -46,7 +55,19 @@ func NewServer(
 	bs *brainstorm.Service,
 	l402 *payments.L402Service,
 ) *Server {
-	s := &Server{cfg: cfg, db: db, bs: bs, l402: l402}
+	perMin := 20
+	if cfg != nil && cfg.ContextVMRateLimitPerMin > 0 {
+		perMin = cfg.ContextVMRateLimitPerMin
+	}
+	s := &Server{
+		cfg:         cfg,
+		db:          db,
+		bs:          bs,
+		l402:        l402,
+		rateLimiter: security.NewRateLimiter(perMin, max(4, perMin/3)),
+		replay:      security.NewReplayGuard(32768),
+		watcherSem:  make(chan struct{}, maxTransparentWatchers),
+	}
 	if cfg.RelayPrivkey != "" {
 		if sk, err := nostr.SecretKeyFromHex(cfg.RelayPrivkey); err == nil {
 			s.serverSK = sk
@@ -147,7 +168,7 @@ func (s *Server) BuildAnnouncementEvents() (serverEv nostr.Event, toolsEv nostr.
 			"name":    s.cfg.RelayName,
 			"version": "1.0.0",
 		},
-		"instructions": "Conduit Marketplace MCP Server over Nostr (ContextVM CEP-6/CEP-8 + L402).",
+		"instructions": "ACE Relay (Agentic Commerce Engine Relay) MCP Server over Nostr (ContextVM CEP-6/CEP-8 + L402).",
 	})
 
 	serverEv = nostr.Event{
@@ -225,8 +246,25 @@ func (s *Server) HandleIncomingEvent(ctx context.Context, ev nostr.Event) {
 	if !s.cfg.ContextVMEnabled || !s.hasKey || ev.Kind != domain.KindCtxVMEphemeral {
 		return
 	}
+	if len(ev.Content) > maxCtxVMContentBytes {
+		return
+	}
+	if !ev.CheckID() || !ev.VerifySignature() {
+		return
+	}
+	// Reject stale or future-dated ephemeral tool calls (±120s) and block packet replay
+	if math.Abs(float64(time.Now().Unix()-int64(ev.CreatedAt))) > 120 {
+		return
+	}
 	pTag := ev.Tags.Find("p")
 	if len(pTag) < 2 || strings.ToLower(pTag[1]) != s.serverPK.Hex() {
+		return
+	}
+	if !s.replay.ClaimOnce("ctxvm:"+ev.ID.Hex(), 5*time.Minute) {
+		return
+	}
+	clientPKHex := ev.PubKey.Hex()
+	if !s.rateLimiter.Allow(clientPKHex) {
 		return
 	}
 
@@ -250,7 +288,6 @@ func (s *Server) HandleIncomingEvent(ctx context.Context, ev nostr.Event) {
 		return
 	}
 
-	clientPKHex := ev.PubKey.Hex()
 	mode, modeChanged, modeErr := s.negotiateSessionMode(ctx, clientPKHex, ev.Tags)
 	if modeErr != nil {
 		s.sendResponse(ev.PubKey, ev.ID.Hex(), encrypted, nil, map[string]any{
@@ -341,8 +378,10 @@ func (s *Server) handleToolCall(
 		paid := false
 		// 1. Check CEP-8 direct_payment bearer L402 optimization tag: ["direct_payment", "l402", "<mac>:<preimage>"]
 		if dp := ev.Tags.Find("direct_payment"); len(dp) >= 3 && strings.EqualFold(dp[1], "l402") && s.l402 != nil {
-			if _, err := s.l402.VerifyL402Token(ctx, dp[2], capability); err == nil {
-				paid = true
+			if _, boundPK, err := s.l402.VerifyAndConsumeL402Token(ctx, dp[2], capability, spec.PriceSats); err == nil {
+				if boundPK == "" || boundPK == ev.PubKey.Hex() {
+					paid = true
+				}
 			}
 		}
 
@@ -402,13 +441,33 @@ func (s *Server) handleToolCall(
 				return
 			}
 
-			// CEP-8 `transparent` mode: emit `notifications/payment_required` and poll settlement asynchronously
+			// CEP-8 `transparent` mode: bound background watchers to prevent goroutine/wallet-polling DoS
+			if _, alreadyWatching := s.activeWatchers.LoadOrStore(ev.PubKey.Hex(), true); alreadyWatching {
+				s.sendResponse(ev.PubKey, ev.ID.Hex(), encrypted, extraTags, map[string]any{
+					"jsonrpc": "2.0",
+					"id":      rpcReq.ID,
+					"error":   map[string]any{"code": -32000, "message": "another transparent payment is already awaiting settlement for this pubkey"},
+				})
+				return
+			}
+			select {
+			case s.watcherSem <- struct{}{}:
+			default:
+				s.activeWatchers.Delete(ev.PubKey.Hex())
+				s.sendResponse(ev.PubKey, ev.ID.Hex(), encrypted, extraTags, map[string]any{
+					"jsonrpc": "2.0",
+					"id":      rpcReq.ID,
+					"error":   map[string]any{"code": -32000, "message": "transparent payment queue full; use explicit_gating or direct_payment"},
+				})
+				return
+			}
+
 			s.sendResponse(ev.PubKey, ev.ID.Hex(), encrypted, extraTags, map[string]any{
 				"method": "notifications/payment_required",
 				"params": map[string]any{
 					"amount":      bundle.AmountSats,
 					"pay_req":     bundle.Bolt11,
-					"description": "Conduit MCP: " + toolName,
+					"description": "ACE Relay MCP: " + toolName,
 					"pmi":         "bitcoin-lightning-bolt11",
 					"ttl":         int(s.cfg.L402InvoiceTTL.Seconds()),
 					"_meta": map[string]any{
@@ -423,7 +482,7 @@ func (s *Server) handleToolCall(
 		}
 	}
 
-	resultObj, err := s.executeTool(ctx, toolName, args)
+	resultObj, err := s.executeTool(ctx, ev.PubKey.Hex(), toolName, args)
 	if err != nil {
 		s.sendResponse(ev.PubKey, ev.ID.Hex(), encrypted, extraTags, map[string]any{
 			"jsonrpc": "2.0",
@@ -453,6 +512,11 @@ func (s *Server) awaitTransparentPaymentAndFulfill(
 	paymentHash string,
 	encrypted bool,
 ) {
+	defer func() {
+		<-s.watcherSem
+		s.activeWatchers.Delete(ev.PubKey.Hex())
+	}()
+
 	pollCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	ticker := time.NewTicker(3 * time.Second)
@@ -465,11 +529,21 @@ func (s *Server) awaitTransparentPaymentAndFulfill(
 		case <-ticker.C:
 			st, err := s.l402.CheckOrPollSettlement(pollCtx, paymentHash)
 			if err == nil && st.Settled {
+				// Atomically consume so this invoice cannot also be redeemed via explicit_gating or HTTP L402
+				if s.db != nil {
+					tag, cErr := s.db.Exec(pollCtx, `
+						UPDATE public.payment_challenges
+						SET status = 'consumed', consumed_at = NOW()
+						WHERE payment_hash = $1 AND status = 'settled'`, paymentHash)
+					if cErr != nil || tag.RowsAffected() == 0 {
+						return
+					}
+				}
 				s.sendResponse(ev.PubKey, ev.ID.Hex(), encrypted, nil, map[string]any{
 					"method": "notifications/payment_accepted",
 					"params": map[string]any{"payment_hash": paymentHash, "pmi": "bitcoin-lightning-bolt11"},
 				})
-				resObj, execErr := s.executeTool(pollCtx, toolName, args)
+				resObj, execErr := s.executeTool(pollCtx, ev.PubKey.Hex(), toolName, args)
 				if execErr == nil {
 					textOut, _ := json.Marshal(resObj)
 					s.sendResponse(ev.PubKey, ev.ID.Hex(), encrypted, nil, map[string]any{
@@ -486,7 +560,7 @@ func (s *Server) awaitTransparentPaymentAndFulfill(
 	}
 }
 
-func (s *Server) executeTool(ctx context.Context, toolName string, args map[string]any) (any, error) {
+func (s *Server) executeTool(ctx context.Context, callerPubkey string, toolName string, args map[string]any) (any, error) {
 	switch toolName {
 	case "search_marketplace":
 		q, _ := args["query"].(string)
@@ -496,12 +570,15 @@ func (s *Server) executeTool(ctx context.Context, toolName string, args map[stri
 		if lf, ok := args["limit"].(float64); ok && lf > 0 {
 			limit = int(lf)
 		}
+		if limit > 50 {
+			limit = 50
+		}
 		if s.bs == nil {
 			return map[string]any{"items": []any{}}, nil
 		}
 		return s.bs.Search(ctx, brainstorm.SearchRequest{
 			Scope:   scope,
-			Query:   q,
+			Query:   security.SanitizeSearchQuery(q, 256),
 			Country: country,
 			Limit:   limit,
 		})
@@ -509,6 +586,9 @@ func (s *Server) executeTool(ctx context.Context, toolName string, args map[stri
 	case "get_merchant_profile":
 		pk, _ := args["pubkey"].(string)
 		pk = strings.ToLower(strings.TrimSpace(pk))
+		if !nostr.IsValid32ByteHex(pk) {
+			return nil, fmt.Errorf("valid 64-char hex pubkey required")
+		}
 		if s.db == nil {
 			return nil, fmt.Errorf("database unavailable")
 		}
@@ -536,6 +616,14 @@ func (s *Server) executeTool(ctx context.Context, toolName string, args map[stri
 		pk = strings.ToLower(strings.TrimSpace(pk))
 		if !nostr.IsValid32ByteHex(pk) {
 			return nil, fmt.Errorf("valid 64-char hex pubkey required")
+		}
+		// Prevent unauthorized pubkey hijacking: caller must match target pubkey (unless admin)
+		if callerPubkey != "" && pk != callerPubkey && s.db != nil {
+			var callerRole string
+			_ = s.db.QueryRow(ctx, `SELECT role FROM public.profiles WHERE pubkey = $1`, callerPubkey).Scan(&callerRole)
+			if callerRole != "admin" {
+				return nil, fmt.Errorf("caller pubkey must match upgraded merchant pubkey")
+			}
 		}
 		if s.db != nil {
 			_, err := s.db.Exec(ctx, `

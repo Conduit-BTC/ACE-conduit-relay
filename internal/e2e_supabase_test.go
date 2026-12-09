@@ -94,7 +94,9 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	cfg.ProTierListingCap = 250
 	cfg.MinPublishWoT = 0.05
 	cfg.MinDiscoverWoT = 0.02
-	cfg.NIP42GiftWrapMode = "enforce"
+	cfg.NIP42AuthEnabled = true
+	cfg.NIP42AuthMode = "giftwrap"
+	cfg.NIP98AuthEnabled = true
 	cfg.ContextVMEnabled = true
 	cfg.ContextVMAnnounceRelays = nil
 
@@ -163,7 +165,13 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	}
 	defer wsClient.Close()
 
-	// 3. Untrusted merchant write gate: kind:30402 MUST be rejected before NIP-85 WoT assertion
+	// 3. Anti-spam kind allowlist + Untrusted merchant write gate
+	spamEv := nostr.Event{PubKey: merchPK, CreatedAt: nostr.Now(), Kind: 1, Content: "unsolicited kind 1 spam"}
+	_ = spamEv.Sign(merchSK)
+	if err := wsClient.Publish(ctx, spamEv); err == nil {
+		t.Fatalf("expected kind:1 social spam to be rejected by ACE Relay")
+	}
+
 	mug1 := buildProductEvent(merchSK, "stoneware-mug", "Hand-Thrown Stoneware Mug", "30.00", "30406:"+merchPK.Hex()+":us-ca")
 	if err := wsClient.Publish(ctx, mug1); err == nil {
 		t.Fatalf("expected untrusted merchant kind:30402 publish to be rejected by WoT gate")
@@ -278,6 +286,15 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	if shopReadyMap["merchant_shopping_ready"] != true {
 		t.Fatalf("expected merchant_shopping_ready=true, got %+v", shopReadyMap)
 	}
+
+	// Replaying the exact same NIP-98 Authorization header MUST be rejected with 401!
+	telemReplayReq, _ := http.NewRequest(http.MethodGet, telemURL, nil)
+	telemReplayReq.Header.Set("Authorization", "Nostr "+base64.StdEncoding.EncodeToString(nip98Raw))
+	telemReplayResp, err := http.DefaultClient.Do(telemReplayReq)
+	if err != nil || telemReplayResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected NIP-98 replay to be rejected with 401, got %v", telemReplayResp)
+	}
+	telemReplayResp.Body.Close()
 
 	// Trigger HTTP 402 L402 Challenge
 	upBody := []byte(`{"pubkey":"` + merchPK.Hex() + `"}`)

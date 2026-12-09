@@ -10,6 +10,7 @@ import (
 	"fiatjaf.com/nostr"
 	"github.com/conduit-market/newrelay/internal/brainstorm"
 	"github.com/conduit-market/newrelay/internal/domain"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -28,10 +29,11 @@ func (s *PostgresStore) SaveEvent(ctx context.Context, ev nostr.Event) error {
 	tagsJSON := string(tagsJSONBytes)
 	sigHex := nostr.HexEncodeToString(ev.Sig[:])
 
+	var cmdTag pgconn.CommandTag
 	var err error
 	switch {
 	case ev.Kind >= 30000 && ev.Kind < 40000:
-		_, err = s.db.Exec(ctx, `
+		cmdTag, err = s.db.Exec(ctx, `
 			INSERT INTO public.nostr_events (id, pubkey, created_at, kind, d_tag, tags, tag_values, content, sig, origin_relay)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'conduit')
 			ON CONFLICT (kind, pubkey, d_tag) WHERE (kind >= 30000 AND kind < 40000)
@@ -42,7 +44,7 @@ func (s *PostgresStore) SaveEvent(ctx context.Context, ev nostr.Event) error {
 			ev.ID.Hex(), ev.PubKey.Hex(), int64(ev.CreatedAt), int(ev.Kind), dTag, tagsJSON, ensureSlice(tagVals), ev.Content, sigHex)
 
 	case ev.Kind == 0 || ev.Kind == 3 || (ev.Kind >= 10000 && ev.Kind < 20000):
-		_, err = s.db.Exec(ctx, `
+		cmdTag, err = s.db.Exec(ctx, `
 			INSERT INTO public.nostr_events (id, pubkey, created_at, kind, d_tag, tags, tag_values, content, sig, origin_relay)
 			VALUES ($1, $2, $3, $4, '', $5, $6, $7, $8, 'conduit')
 			ON CONFLICT (kind, pubkey) WHERE (kind IN (0, 3) OR (kind >= 10000 AND kind < 20000))
@@ -53,7 +55,7 @@ func (s *PostgresStore) SaveEvent(ctx context.Context, ev nostr.Event) error {
 			ev.ID.Hex(), ev.PubKey.Hex(), int64(ev.CreatedAt), int(ev.Kind), tagsJSON, ensureSlice(tagVals), ev.Content, sigHex)
 
 	default:
-		_, err = s.db.Exec(ctx, `
+		cmdTag, err = s.db.Exec(ctx, `
 			INSERT INTO public.nostr_events (id, pubkey, created_at, kind, d_tag, tags, tag_values, content, sig, origin_relay)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'conduit')
 			ON CONFLICT (id) DO NOTHING`,
@@ -61,6 +63,11 @@ func (s *PostgresStore) SaveEvent(ctx context.Context, ev nostr.Event) error {
 	}
 	if err != nil {
 		return err
+	}
+	// Only reconcile into domain/social tables when a new or newer event actually won storage
+	// (prevents duplicate-replay inflation on reactions/comments/zaps and redundant SQL writes).
+	if cmdTag.RowsAffected() == 0 && ev.Kind != domain.KindDeletion {
+		return nil
 	}
 
 	if s.reconciler != nil {

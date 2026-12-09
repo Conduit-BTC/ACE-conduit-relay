@@ -1,4 +1,4 @@
-# AGENTS.md — Conduit New Relay (`newrelay`)
+# AGENTS.md — ACE Relay (Agentic Commerce Engine Relay)
 
 ## Build & Verification Commands
 - **Compile all packages**: `go build ./...`
@@ -18,4 +18,6 @@
 ## Architectural Guardrails
 - Custom Domain & Subdomain Resolution Middleware is intentionally out of scope — do not add host-header storefront routing middleware.
 - Feed responses are display snapshots (`non_reservable_display_only: true`); client apps remain responsible for live authority checks and NIP-07/NIP-46 signing.
-- Never allow unauthenticated reads or broadcasts of `kind: 1059` NIP-59 gift wraps (`NIP42_GIFTWRAP_MODE="enforce"`).
+- Never allow unauthenticated reads or broadcasts of `kind: 1059` NIP-59 gift wraps in production (`NIP42_AUTH_ENABLED=true`, `NIP42_AUTH_MODE="giftwrap"|"writes"|"all"`), and keep `NIP98_AUTH_ENABLED=true` on REST APIs.
+- Keep `TRUSTED_PROXY_CIDRS` empty unless deployed behind a known reverse proxy so clients cannot spoof `X-Forwarded-For` to bypass rate limits.
+- Never weaken `L402_SECRET_KEY` checks or remove atomic `status -> 'consumed'` transitions on paid L402 / ContextVM capabilities.

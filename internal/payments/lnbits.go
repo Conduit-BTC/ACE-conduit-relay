@@ -3,12 +3,17 @@ package payments
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
+
+	"fiatjaf.com/nostr"
 )
 
 type LNBitsProvider struct {
@@ -29,6 +34,9 @@ func (l *LNBitsProvider) client() *http.Client {
 func (l *LNBitsProvider) CreateInvoice(ctx context.Context, amountSats int64, memo string, expirySec int) (*InvoiceResult, error) {
 	if l.BaseURL == "" || l.InvoiceAPIKey == "" {
 		return nil, fmt.Errorf("LNBITS_URL and LNBITS_INVOICE_KEY are required")
+	}
+	if amountSats <= 0 {
+		return nil, fmt.Errorf("invoice amount must be positive")
 	}
 	if expirySec <= 0 {
 		expirySec = 900
@@ -64,20 +72,21 @@ func (l *LNBitsProvider) CreateInvoice(ctx context.Context, amountSats int64, me
 		PaymentRequest string `json:"payment_request"`
 		Bolt11         string `json:"bolt11"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&res); err != nil {
 		return nil, fmt.Errorf("decode lnbits response: %w", err)
 	}
 	bolt11 := res.PaymentRequest
 	if bolt11 == "" {
 		bolt11 = res.Bolt11
 	}
-	if bolt11 == "" || res.PaymentHash == "" {
-		return nil, fmt.Errorf("lnbits response missing bolt11 or payment_hash")
+	hashLower := strings.ToLower(strings.TrimSpace(res.PaymentHash))
+	if bolt11 == "" || !nostr.IsValid32ByteHex(hashLower) {
+		return nil, fmt.Errorf("lnbits response missing valid bolt11 or 64-hex payment_hash")
 	}
 
 	return &InvoiceResult{
 		Bolt11:      bolt11,
-		PaymentHash: strings.ToLower(res.PaymentHash),
+		PaymentHash: hashLower,
 		ExpiresAt:   time.Now().Unix() + int64(expirySec),
 	}, nil
 }
@@ -86,8 +95,12 @@ func (l *LNBitsProvider) LookupInvoice(ctx context.Context, paymentHash string) 
 	if l.BaseURL == "" || l.InvoiceAPIKey == "" {
 		return nil, fmt.Errorf("LNBITS_URL and LNBITS_INVOICE_KEY are required")
 	}
+	hashLower := strings.ToLower(strings.TrimSpace(paymentHash))
+	if !nostr.IsValid32ByteHex(hashLower) {
+		return nil, fmt.Errorf("invalid 64-hex payment_hash")
+	}
 
-	u := fmt.Sprintf("%s/api/v1/payments/%s", strings.TrimRight(l.BaseURL, "/"), strings.ToLower(paymentHash))
+	u := fmt.Sprintf("%s/api/v1/payments/%s", strings.TrimRight(l.BaseURL, "/"), hashLower)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
@@ -111,20 +124,35 @@ func (l *LNBitsProvider) LookupInvoice(ctx context.Context, paymentHash string) 
 			Amount int64 `json:"amount"` // msats in LNBits
 		} `json:"details"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&res); err != nil {
 		return nil, err
+	}
+
+	preimageLower := strings.ToLower(strings.TrimSpace(res.Preimage))
+	if preimageLower != "" && !VerifyPreimageMatchesHash(preimageLower, hashLower) {
+		return nil, fmt.Errorf("lnbits returned preimage that does not hash to payment_hash")
 	}
 
 	return &InvoiceStatus{
 		Settled:     res.Paid,
-		Preimage:    strings.ToLower(res.Preimage),
+		Preimage:    preimageLower,
 		AmountSats:  res.Details.Amount / 1000,
-		PaymentHash: strings.ToLower(paymentHash),
+		PaymentHash: hashLower,
 	}, nil
 }
 
+func VerifyPreimageMatchesHash(preimageHex, paymentHashHex string) bool {
+	preBytes, err := hex.DecodeString(strings.TrimSpace(preimageHex))
+	if err != nil || len(preBytes) != 32 {
+		return false
+	}
+	sum := sha256.Sum256(preBytes)
+	computed := hex.EncodeToString(sum[:])
+	return subtle.ConstantTimeCompare([]byte(computed), []byte(strings.ToLower(strings.TrimSpace(paymentHashHex)))) == 1
+}
+
 func VerifyWebhookSecret(expected, provided string) bool {
-	if expected == "" {
+	if len(strings.TrimSpace(expected)) < 12 {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(expected), []byte(provided)) == 1
