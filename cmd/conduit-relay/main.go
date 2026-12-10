@@ -73,6 +73,8 @@ func main() {
 	mux := khatruRelay.Router()
 	mux.Handle("/api/", apiRouter)
 	mux.Handle("/docs/", httpapi.NewDocsHandler(cfg))
+	mux.Handle("/favicon.svg", httpapi.NewFaviconHandler())
+	mux.Handle("/favicon.ico", httpapi.NewFaviconHandler())
 	mux.Handle("/", httpapi.NewBrowserIndexHandler(cfg))
 
 	// Start Brainstorm WoT/NIP-99 sync, predefined category preloader, DB ruleset sync, and ContextVM CEP-6 announcements

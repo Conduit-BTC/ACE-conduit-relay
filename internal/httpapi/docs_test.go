@@ -38,12 +38,17 @@ func TestDocsHandlerServesSelfHostedAPIReference(t *testing.T) {
 			"https://relay.example/api/v1",
 			"OpenAPI JSON",
 			"observer:me",
+			"href=\"/favicon.ico\"",
+			"href=\"/favicon.svg\"",
+			"--primary: #bb00ff",
+			"--bg: #05001d",
+			"theme-color\" content=\"#05001d",
 		} {
 			if !strings.Contains(body, want) {
 				t.Fatalf("expected docs page to contain %q", want)
 			}
 		}
-		for _, unwanted := range []string{"github.com", "ace-conduit-relay.exe.xyz:3334", "wss://relay.example:3334"} {
+		for _, unwanted := range []string{"github.com", "ace-conduit-relay.exe.xyz:3334", "wss://relay.example:3334", "#71d6ff", "#090d14", "data:image/svg+xml"} {
 			if strings.Contains(body, unwanted) {
 				t.Fatalf("docs page must not contain %q", unwanted)
 			}

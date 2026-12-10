@@ -60,14 +60,19 @@ func TestBrowserIndexHandler(t *testing.T) {
 		"href=\"/docs/openapi.json\"",
 		"href=\"/docs/#websocket\"",
 		"href=\"/docs/#authentication\"",
+		"href=\"/favicon.ico\"",
+		"href=\"/favicon.svg\"",
 		"Machine-readable OpenAPI document",
 		"enabled · giftwrap",
+		"--primary: #bb00ff",
+		"--bg: #05001d",
+		"theme-color\" content=\"#05001d",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("expected index page to contain %q", want)
 		}
 	}
-	for _, unwanted := range []string{"github.com", "API_AND_WEBSOCKET_SPEC.md", "ace-conduit-relay.exe.xyz:3334"} {
+	for _, unwanted := range []string{"github.com", "API_AND_WEBSOCKET_SPEC.md", "ace-conduit-relay.exe.xyz:3334", "#71d6ff", "#090d14", "data:image/svg+xml"} {
 		if strings.Contains(body, unwanted) {
 			t.Fatalf("index page must not contain %q", unwanted)
 		}
@@ -79,6 +84,8 @@ func TestBrowserIndexDoesNotInterceptNIP11OrWebSocket(t *testing.T) {
 	store := &relaypkg.PostgresStore{}
 	rl := relaypkg.NewKhatruRelay(cfg, nil, store, nil, nil)
 	rl.Router().Handle("/docs/", NewDocsHandler(cfg))
+	rl.Router().Handle("/favicon.svg", NewFaviconHandler())
+	rl.Router().Handle("/favicon.ico", NewFaviconHandler())
 	rl.Router().Handle("/", NewBrowserIndexHandler(cfg))
 
 	nip11Req := httptest.NewRequest(http.MethodGet, "http://relay.example/", nil)
@@ -115,6 +122,13 @@ func TestBrowserIndexDoesNotInterceptNIP11OrWebSocket(t *testing.T) {
 	rl.ServeHTTP(docsRR, docsReq)
 	if docsRR.Code != http.StatusOK || !strings.Contains(docsRR.Body.String(), "Endpoint reference") {
 		t.Fatalf("expected self-hosted docs HTML through relay mux, got status=%d body=%q", docsRR.Code, docsRR.Body.String())
+	}
+
+	faviconReq := httptest.NewRequest(http.MethodGet, "http://relay.example/favicon.svg", nil)
+	faviconRR := httptest.NewRecorder()
+	rl.ServeHTTP(faviconRR, faviconReq)
+	if faviconRR.Code != http.StatusOK || !strings.Contains(faviconRR.Header().Get("Content-Type"), "image/svg+xml") {
+		t.Fatalf("expected favicon through relay mux, got status=%d content-type=%q", faviconRR.Code, faviconRR.Header().Get("Content-Type"))
 	}
 
 	server := httptest.NewServer(rl)

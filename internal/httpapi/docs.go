@@ -28,22 +28,23 @@ type docsPageData struct {
 }
 
 const docsPageCSS = `
-    details.endpoint { border: 1px solid var(--line); border-radius: .8rem; background: #0b1321; margin: .75rem 0; overflow: hidden; }
+    details.endpoint { border: 1px solid var(--line); border-radius: var(--radius); background: rgb(5 0 29 / 88%); margin: .75rem 0; overflow: hidden; }
     details.endpoint summary { cursor: pointer; display: grid; grid-template-columns: 4.5rem minmax(14rem, 1.2fr) 1fr auto; gap: .7rem; align-items: center; padding: .8rem .9rem; list-style: none; }
     details.endpoint summary::-webkit-details-marker { display: none; }
-    details.endpoint[open] summary { border-bottom: 1px solid var(--line); background: #0e1829; }
+    details.endpoint[open] summary { border-bottom: 1px solid var(--line); background: var(--surface-2); }
     details.endpoint[open] summary::after { content: "collapse"; justify-self: end; color: var(--muted); font-size: .78rem; text-transform: uppercase; letter-spacing: .07em; }
     details.endpoint:not([open]) summary::after { content: "expand"; justify-self: end; color: var(--muted); font-size: .78rem; text-transform: uppercase; letter-spacing: .07em; }
     .method { display: inline-flex; justify-content: center; border-radius: .45rem; padding: .24rem .45rem; font-weight: 800; font-size: .78rem; letter-spacing: .06em; }
-    .method.get { color: #06130b; background: var(--accent2); }
-    .method.post { color: #151005; background: var(--warn); }
-    .endpoint-path { border: 0; background: transparent; padding: 0; color: var(--accent); font-weight: 750; }
+    .method.get { color: #05001d; background: var(--accent-soft); }
+    .method.post { color: #05001d; background: var(--orange); }
+    .endpoint-path { border: 0; background: transparent; padding: 0; color: var(--accent-soft); font-weight: 700; }
     .endpoint-summary { color: var(--muted); }
     .endpoint-body { padding: 1rem; }
     .badge-row { display: flex; flex-wrap: wrap; gap: .35rem; margin: .55rem 0 .85rem; }
     .toc { display: flex; flex-wrap: wrap; gap: .45rem; margin-top: .7rem; }
-    .toc a { border: 1px solid var(--line); border-radius: 999px; padding: .3rem .65rem; background: #0b1421; }
-    pre { overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: #d9f6df; background: #060b13; border: 1px solid var(--line); border-radius: .65rem; padding: .8rem; }
+    .toc a { border: 1px solid var(--line); border-radius: 999px; padding: .3rem .65rem; background: var(--surface); }
+    .toc a:hover { border-color: rgb(187 0 255 / 55%); color: var(--text); }
+    pre { overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--accent-soft); background: var(--bg); border: 1px solid var(--line); border-radius: .65rem; padding: .8rem; }
     pre code { border: 0; background: transparent; padding: 0; color: inherit; }
     h3 { margin: 1.1rem 0 .45rem; }
     h4 { margin: .9rem 0 .35rem; color: var(--muted); font-size: .86rem; text-transform: uppercase; letter-spacing: .06em; }
@@ -59,7 +60,9 @@ var docsTemplate = template.Must(template.New("docs").Funcs(template.FuncMap{
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{.RelayName}} API Documentation</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2371d6ff'/%3E%3Ctext x='32' y='42' font-family='sans-serif' font-size='31' font-weight='700' text-anchor='middle' fill='%23090d14'%3EA%3C/text%3E%3C/svg%3E">
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <meta name="theme-color" content="#05001d">
   <style>` + sharedPageCSS + docsPageCSS + `</style>
 </head>
 <body>
