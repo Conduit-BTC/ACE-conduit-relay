@@ -56,14 +56,20 @@ func TestBrowserIndexHandler(t *testing.T) {
 		">31925<",
 		"kind: 1</code> social notes are not accepted",
 		"Brainstorm Web-of-Trust minimums",
-		"API_AND_WEBSOCKET_SPEC.md",
-		"ARCHITECTURE_AND_DATA_FLOWS.md",
-		"MONETIZATION_AND_PLACEMENT_RULES.md",
-		"SUPABASE_SECURITY_AND_OPS.md",
+		"href=\"/docs/\"",
+		"href=\"/docs/openapi.json\"",
+		"href=\"/docs/#websocket\"",
+		"href=\"/docs/#authentication\"",
+		"Machine-readable OpenAPI document",
 		"enabled · giftwrap",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("expected index page to contain %q", want)
+		}
+	}
+	for _, unwanted := range []string{"github.com", "API_AND_WEBSOCKET_SPEC.md", "ace-conduit-relay.exe.xyz:3334"} {
+		if strings.Contains(body, unwanted) {
+			t.Fatalf("index page must not contain %q", unwanted)
 		}
 	}
 }
@@ -72,6 +78,7 @@ func TestBrowserIndexDoesNotInterceptNIP11OrWebSocket(t *testing.T) {
 	cfg := testIndexConfig()
 	store := &relaypkg.PostgresStore{}
 	rl := relaypkg.NewKhatruRelay(cfg, nil, store, nil, nil)
+	rl.Router().Handle("/docs/", NewDocsHandler(cfg))
 	rl.Router().Handle("/", NewBrowserIndexHandler(cfg))
 
 	nip11Req := httptest.NewRequest(http.MethodGet, "http://relay.example/", nil)
@@ -91,6 +98,9 @@ func TestBrowserIndexDoesNotInterceptNIP11OrWebSocket(t *testing.T) {
 	if info["name"] != cfg.RelayName {
 		t.Fatalf("unexpected NIP-11 payload: %+v", info)
 	}
+	if info["software"] != "https://relay.example/docs/" {
+		t.Fatalf("expected self-hosted software documentation URL, got %+v", info["software"])
+	}
 
 	browserReq := httptest.NewRequest(http.MethodGet, "http://relay.example/", nil)
 	browserReq.Header.Set("Accept", "text/html,application/xhtml+xml")
@@ -98,6 +108,13 @@ func TestBrowserIndexDoesNotInterceptNIP11OrWebSocket(t *testing.T) {
 	rl.ServeHTTP(browserRR, browserReq)
 	if browserRR.Code != http.StatusOK || !strings.Contains(browserRR.Body.String(), "Accepted Nostr event kinds") {
 		t.Fatalf("expected browser index HTML, got status=%d body=%q", browserRR.Code, browserRR.Body.String())
+	}
+
+	docsReq := httptest.NewRequest(http.MethodGet, "http://relay.example/docs/", nil)
+	docsRR := httptest.NewRecorder()
+	rl.ServeHTTP(docsRR, docsReq)
+	if docsRR.Code != http.StatusOK || !strings.Contains(docsRR.Body.String(), "Endpoint reference") {
+		t.Fatalf("expected self-hosted docs HTML through relay mux, got status=%d body=%q", docsRR.Code, docsRR.Body.String())
 	}
 
 	server := httptest.NewServer(rl)

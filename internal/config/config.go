@@ -70,6 +70,18 @@ type Config struct {
 	ContextVMSupportEncryption   bool
 }
 
+func RelayHTTPBaseURL(serviceURL string) string {
+	u := strings.TrimSuffix(strings.TrimSpace(serviceURL), "/")
+	switch {
+	case strings.HasPrefix(u, "wss://"):
+		return "https://" + strings.TrimPrefix(u, "wss://")
+	case strings.HasPrefix(u, "ws://"):
+		return "http://" + strings.TrimPrefix(u, "ws://")
+	default:
+		return u
+	}
+}
+
 func Load() *Config {
 	_ = godotenv.Load()
 

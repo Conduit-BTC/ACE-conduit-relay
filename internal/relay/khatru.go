@@ -34,7 +34,7 @@ func NewKhatruRelay(
 
 	rl.Info.Name = cfg.RelayName
 	rl.Info.Description = cfg.RelayDescription
-	rl.Info.Software = "https://github.com/Conduit-BTC/ACE-conduit-relay"
+	rl.Info.Software = config.RelayHTTPBaseURL(cfg.RelayServiceURL) + "/docs/"
 	rl.Info.Version = "1.0.0"
 
 	supportedNIPs := []any{1, 9, 11, 13, 17, 32, 33, 45, 50, 52, 59, 85, 98, 99}

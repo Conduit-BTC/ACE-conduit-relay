@@ -1,0 +1,379 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"html/template"
+	"net/http"
+	"strings"
+
+	"github.com/conduit-market/newrelay/internal/config"
+	"github.com/conduit-market/newrelay/internal/relay"
+	"github.com/conduit-market/newrelay/internal/security"
+)
+
+type docsPageData struct {
+	RelayName        string
+	RelayDescription string
+	RelayServiceURL  string
+	HTTPBaseURL      string
+	APIBaseURL       string
+	DocsURL          string
+	RelayPubkey      string
+	NIP42Enabled     bool
+	NIP42Mode        string
+	NIP98Enabled     bool
+	EndpointCount    int
+	Groups           []docsGroup
+	AcceptedKinds    []relay.MarketplaceKindInfo
+}
+
+const docsPageCSS = `
+    details.endpoint { border: 1px solid var(--line); border-radius: .8rem; background: #0b1321; margin: .75rem 0; overflow: hidden; }
+    details.endpoint summary { cursor: pointer; display: grid; grid-template-columns: 4.5rem minmax(14rem, 1.2fr) 1fr auto; gap: .7rem; align-items: center; padding: .8rem .9rem; list-style: none; }
+    details.endpoint summary::-webkit-details-marker { display: none; }
+    details.endpoint[open] summary { border-bottom: 1px solid var(--line); background: #0e1829; }
+    details.endpoint[open] summary::after { content: "collapse"; justify-self: end; color: var(--muted); font-size: .78rem; text-transform: uppercase; letter-spacing: .07em; }
+    details.endpoint:not([open]) summary::after { content: "expand"; justify-self: end; color: var(--muted); font-size: .78rem; text-transform: uppercase; letter-spacing: .07em; }
+    .method { display: inline-flex; justify-content: center; border-radius: .45rem; padding: .24rem .45rem; font-weight: 800; font-size: .78rem; letter-spacing: .06em; }
+    .method.get { color: #06130b; background: var(--accent2); }
+    .method.post { color: #151005; background: var(--warn); }
+    .endpoint-path { border: 0; background: transparent; padding: 0; color: var(--accent); font-weight: 750; }
+    .endpoint-summary { color: var(--muted); }
+    .endpoint-body { padding: 1rem; }
+    .badge-row { display: flex; flex-wrap: wrap; gap: .35rem; margin: .55rem 0 .85rem; }
+    .toc { display: flex; flex-wrap: wrap; gap: .45rem; margin-top: .7rem; }
+    .toc a { border: 1px solid var(--line); border-radius: 999px; padding: .3rem .65rem; background: #0b1421; }
+    pre { overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: #d9f6df; background: #060b13; border: 1px solid var(--line); border-radius: .65rem; padding: .8rem; }
+    pre code { border: 0; background: transparent; padding: 0; color: inherit; }
+    h3 { margin: 1.1rem 0 .45rem; }
+    h4 { margin: .9rem 0 .35rem; color: var(--muted); font-size: .86rem; text-transform: uppercase; letter-spacing: .06em; }
+    .two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; }
+    @media (max-width: 760px) { details.endpoint summary { grid-template-columns: 4.2rem 1fr; } .endpoint-summary { grid-column: 2; } details.endpoint summary::after { display: none; } }
+`
+
+var docsTemplate = template.Must(template.New("docs").Funcs(template.FuncMap{
+	"lower": strings.ToLower,
+}).Parse(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.RelayName}} API Documentation</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2371d6ff'/%3E%3Ctext x='32' y='42' font-family='sans-serif' font-size='31' font-weight='700' text-anchor='middle' fill='%23090d14'%3EA%3C/text%3E%3C/svg%3E">
+  <style>` + sharedPageCSS + docsPageCSS + `</style>
+</head>
+<body>
+  <header>
+    <div class="eyebrow">Self-hosted API reference</div>
+    <h1>{{.RelayName}} documentation</h1>
+    <p class="lede">REST, WebSocket, authentication, payment, and event-kind documentation served directly by this relay. No private repository or external documentation service is required.</p>
+    <div class="actions">
+      <a class="button primary" href="/docs/openapi.json">OpenAPI JSON</a>
+      <a class="button" href="/">Relay home</a>
+      <a class="button" href="/api/v1/health">Live health</a>
+    </div>
+  </header>
+
+  <main>
+    <section id="quickstart">
+      <h2>Connection details</h2>
+      <dl>
+        <dt>REST base URL</dt><dd><code>{{.APIBaseURL}}</code></dd>
+        <dt>WebSocket URL</dt><dd><code>{{.RelayServiceURL}}</code></dd>
+        <dt>OpenAPI document</dt><dd><a href="/docs/openapi.json"><code>{{.DocsURL}}openapi.json</code></a></dd>
+        <dt>Relay pubkey</dt><dd>{{if .RelayPubkey}}<code>{{.RelayPubkey}}</code>{{else}}<span class="muted">not configured</span>{{end}}</dd>
+        <dt>NIP-42 auth</dt><dd>{{if .NIP42Enabled}}<span class="pill">enabled · {{.NIP42Mode}}</span>{{else}}<span class="pill warning">disabled</span>{{end}}</dd>
+        <dt>NIP-98 REST auth</dt><dd>{{if .NIP98Enabled}}<span class="pill">enabled</span>{{else}}<span class="pill warning">disabled</span>{{end}}</dd>
+      </dl>
+      <p class="muted">For shell examples, set <code>ACE_API={{.APIBaseURL}}</code>. NIP-42 authentication is signed for the exact canonical WebSocket URL shown above.</p>
+    </section>
+
+    <section id="endpoint-reference">
+      <h2>Endpoint reference</h2>
+      <p class="muted">{{.EndpointCount}} documented REST operations. Expand an operation for parameters, request bodies, response behavior, and examples. Public GET examples include a live link where a representative unauthenticated request is useful.</p>
+      <nav class="toc" aria-label="Endpoint sections">
+        {{range .Groups}}<a href="#{{.ID}}">{{.Title}}</a>{{end}}
+        <a href="#authentication">Authentication</a>
+        <a href="#websocket">WebSocket</a>
+        <a href="#event-kinds">Event kinds</a>
+      </nav>
+    </section>
+
+    {{range .Groups}}
+    <section id="{{.ID}}">
+      <h2>{{.Title}}</h2>
+      <p class="muted">{{.Description}}</p>
+      {{range .Endpoints}}
+      <details class="endpoint">
+        <summary>
+          <span class="method {{lower .Method}}">{{.Method}}</span>
+          <code class="endpoint-path">{{.Path}}</code>
+          <span class="endpoint-summary">{{.Summary}}</span>
+        </summary>
+        <div class="endpoint-body">
+          <p>{{.Description}}</p>
+          <div class="badge-row">
+            <span class="pill">auth: {{.Auth}}</span>
+            <span class="pill">access: {{.Access}}</span>
+          </div>
+          {{if .SamplePath}}<p><a class="button" href="{{.SamplePath}}">Open live GET example</a></p>{{end}}
+          {{if .Params}}
+          <h4>Parameters</h4>
+          <table>
+            <thead><tr><th>Name</th><th>In</th><th>Type</th><th>Required</th><th>Description</th></tr></thead>
+            <tbody>{{range .Params}}<tr><td><code>{{.Name}}</code></td><td>{{.In}}</td><td>{{.Type}}</td><td>{{if .Required}}yes{{else}}no{{end}}</td><td>{{.Description}}{{if .Enum}}<br><span class="muted">values: {{range .Enum}}<code>{{.}}</code> {{end}}</span>{{end}}</td></tr>{{end}}</tbody>
+          </table>
+          {{end}}
+          {{if .RequestBody}}<h4>Request body</h4><p>{{.RequestBody}}</p>{{end}}
+          {{if .Responses}}
+          <h4>Responses</h4>
+          <table>
+            <thead><tr><th>Status</th><th>Meaning</th></tr></thead>
+            <tbody>{{range .Responses}}<tr><td><code>{{.Status}}</code></td><td>{{.Description}}</td></tr>{{end}}</tbody>
+          </table>
+          {{end}}
+          {{if .Example}}<h4>Example</h4><pre><code>{{.Example}}</code></pre>{{end}}
+        </div>
+      </details>
+      {{end}}
+    </section>
+    {{end}}
+
+    <section id="authentication">
+      <h2>Authentication and payment proofs</h2>
+      <div class="two-col">
+        <div class="card">
+          <h3>NIP-98 HTTP authentication</h3>
+          <p>Protected REST endpoints accept either <code>Authorization: Nostr &lt;base64-kind-27235&gt;</code> or <code>X-Nostr-Auth: Nostr &lt;base64-kind-27235&gt;</code>. The signed event must match the exact host, path, query string, and HTTP method, include a current timestamp, and include a SHA-256 payload tag when a request body is present.</p>
+          <p>Every kind:27235 event ID is single-use. <code>nak curl</code> can generate the header automatically:</p>
+          <pre><code>nak curl --sec &lt;nsec-or-hex-key&gt; "$ACE_API/merchant/me/telemetry"</code></pre>
+        </div>
+        <div class="card">
+          <h3>L402 Lightning authentication</h3>
+          <p>Paywalled endpoints first return <code>402 Payment Required</code> with a <code>WWW-Authenticate: L402</code> challenge containing a macaroon and BOLT11 invoice. After paying, retry with:</p>
+          <pre><code>Authorization: L402 &lt;macaroon&gt;:&lt;hex-preimage&gt;</code></pre>
+          <p>Payment tokens are bound to capability, amount, expiry, and optional pubkey caveats, then consumed atomically so they cannot be replayed across endpoints.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="websocket">
+      <h2>WebSocket Nostr protocol</h2>
+      <p>Connect Nostr clients to <code>{{.RelayServiceURL}}</code>. The same origin serves NIP-11 metadata when requested with <code>Accept: application/nostr+json</code> and serves this documentation only for ordinary browser requests below <code>/docs/</code>.</p>
+      <table>
+        <thead><tr><th>Protocol area</th><th>Behavior</th></tr></thead>
+        <tbody>
+          <tr><td>NIP-01</td><td>Standard <code>EVENT</code>, <code>REQ</code>, <code>CLOSE</code>, <code>EOSE</code>, and <code>NOTICE</code> relay flow with marketplace write admission.</td></tr>
+          <tr><td>NIP-09</td><td>Author-only event deletion.</td></tr>
+          <tr><td>NIP-11</td><td>Relay metadata document at the WebSocket origin.</td></tr>
+          <tr><td>NIP-42</td><td>{{if .NIP42Enabled}}Enabled in <code>{{.NIP42Mode}}</code> mode. AUTH events must use the exact canonical relay URL <code>{{.RelayServiceURL}}</code>.{{else}}Disabled by relay configuration.{{end}}</td></tr>
+          <tr><td>NIP-45</td><td>Event <code>COUNT</code> support with read-authentication and filter bounds.</td></tr>
+          <tr><td>NIP-50</td><td>Search filters use the Brainstorm/cache/PostgreSQL pipeline. <code>observer:me</code> is available after NIP-42 authentication.</td></tr>
+          <tr><td>NIP-59</td><td>Stored and live kind:1059 gift-wrap reads are restricted to the authenticated recipient.</td></tr>
+          <tr><td>ContextVM</td><td>CEP-6 kinds 11316/11317 announce server and tool metadata; CEP-8 encrypted or plaintext JSON-RPC uses ephemeral kind:25910.</td></tr>
+        </tbody>
+      </table>
+      <h3>NIP-50 search example</h3>
+      <pre><code>["REQ","search-1",{"kinds":[30402],"search":"espresso","limit":10}]</code></pre>
+      <h3>Authenticated inbox query shape</h3>
+      <pre><code>["REQ","inbox-1",{"kinds":[1059],"#p":["recipient_64_hex_pubkey"],"limit":20}]</code></pre>
+    </section>
+
+    <section id="event-kinds">
+      <h2>Accepted Nostr event kinds</h2>
+      <p>ACE Relay is intentionally not a general-purpose social relay. Writes outside this allowlist are rejected, including ordinary kind:1 notes.</p>
+      <table>
+        <thead><tr><th>Kind</th><th>Name</th><th>Purpose / restriction</th></tr></thead>
+        <tbody>{{range .AcceptedKinds}}<tr><td><code>{{.Kind}}</code></td><td>{{.Name}}</td><td>{{.Description}}</td></tr>{{end}}</tbody>
+      </table>
+    </section>
+
+    <section id="limits">
+      <h2>Operational limits and data-authority rules</h2>
+      <ul>
+        <li>REST responses are display snapshots and are not checkout authority. Buyers must re-query live kind:30402, 30406, 30410, and deletion events over WebSocket before payment.</li>
+        <li>Marketplace writes are subject to schema validation, moderation state, Brainstorm WoT minimums, rate limits, and subscription listing caps.</li>
+        <li>Filters, tag counts, event size, connection rates, event rates, search rates, and payment-invoice creation are bounded to reduce spam and denial-of-service impact.</li>
+        <li>ContextVM kind:11316 and kind:11317 writes are accepted only from the relay pubkey; kind:30382 WoT assertions are accepted only from configured trusted Brainstorm signers.</li>
+        <li>L402 invoice minting is available only when the operator configures a real LNBits invoice key or NWC URI.</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer>{{.RelayName}} · locally hosted documentation · <a href="/">relay home</a></footer>
+</body>
+</html>`))
+
+func docsData(cfg *config.Config) docsPageData {
+	mode := cfg.NIP42AuthMode
+	if mode == "" {
+		mode = "giftwrap"
+	}
+	httpBase := config.RelayHTTPBaseURL(cfg.RelayServiceURL)
+	groups := docsCatalog()
+	endpointCount := 0
+	for _, group := range groups {
+		endpointCount += len(group.Endpoints)
+	}
+	return docsPageData{
+		RelayName:        cfg.RelayName,
+		RelayDescription: cfg.RelayDescription,
+		RelayServiceURL:  cfg.RelayServiceURL,
+		HTTPBaseURL:      httpBase,
+		APIBaseURL:       httpBase + "/api/v1",
+		DocsURL:          httpBase + "/docs/",
+		RelayPubkey:      cfg.RelayPubkey,
+		NIP42Enabled:     cfg.NIP42AuthEnabled,
+		NIP42Mode:        mode,
+		NIP98Enabled:     cfg.NIP98AuthEnabled,
+		EndpointCount:    endpointCount,
+		Groups:           groups,
+		AcceptedKinds:    relay.AcceptedMarketplaceKinds(),
+	}
+}
+
+func NewDocsHandler(cfg *config.Config) http.Handler {
+	return security.SecurityHeadersMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		switch r.URL.Path {
+		case "/docs", "/docs/":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "public, max-age=300")
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+			_ = docsTemplate.Execute(w, docsData(cfg))
+		case "/docs/openapi.json":
+			payload, err := json.MarshalIndent(buildOpenAPIDocument(cfg), "", "  ")
+			if err != nil {
+				http.Error(w, "openapi generation failed", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "public, max-age=300")
+			_, _ = w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+}
+
+func buildOpenAPIDocument(cfg *config.Config) map[string]any {
+	httpBase := config.RelayHTTPBaseURL(cfg.RelayServiceURL)
+	paths := make(map[string]any)
+	for _, group := range docsCatalog() {
+		for _, endpoint := range group.Endpoints {
+			apiPath := strings.TrimPrefix(endpoint.Path, "/api/v1")
+			if apiPath == "" {
+				apiPath = "/"
+			}
+			operation := map[string]any{
+				"operationId": openAPIOperationID(endpoint.Method, apiPath),
+				"summary":     endpoint.Summary,
+				"description": endpoint.Description + "\n\nAuthentication: " + endpoint.Auth + "\nAccess: " + endpoint.Access,
+				"tags":        []string{group.Title},
+			}
+			if len(endpoint.Params) > 0 {
+				params := make([]map[string]any, 0, len(endpoint.Params))
+				for _, p := range endpoint.Params {
+					schemaType := p.Type
+					if schemaType == "" {
+						schemaType = "string"
+					}
+					schema := map[string]any{"type": schemaType}
+					if len(p.Enum) > 0 {
+						schema["enum"] = p.Enum
+					}
+					params = append(params, map[string]any{
+						"name":        p.Name,
+						"in":          p.In,
+						"required":    p.Required || p.In == "path",
+						"description": p.Description,
+						"schema":      schema,
+					})
+				}
+				operation["parameters"] = params
+			}
+			if endpoint.RequestBody != "" {
+				operation["requestBody"] = map[string]any{
+					"required":    true,
+					"description": endpoint.RequestBody,
+					"content": map[string]any{
+						"application/json": map[string]any{
+							"schema": map[string]any{"type": "object"},
+						},
+					},
+				}
+			}
+			responses := make(map[string]any)
+			for _, response := range endpoint.Responses {
+				responses[response.Status] = map[string]any{
+					"description": response.Description,
+					"content": map[string]any{
+						"application/json": map[string]any{
+							"schema": map[string]any{"type": "object"},
+						},
+					},
+				}
+			}
+			if len(responses) == 0 {
+				responses["200"] = map[string]any{"description": "JSON response"}
+			}
+			operation["responses"] = responses
+			if len(endpoint.Security) > 0 {
+				securityRequirements := make([]map[string][]string, 0, len(endpoint.Security))
+				for _, scheme := range endpoint.Security {
+					securityRequirements = append(securityRequirements, map[string][]string{scheme: {}})
+				}
+				operation["security"] = securityRequirements
+			}
+
+			pathItem, _ := paths[apiPath].(map[string]any)
+			if pathItem == nil {
+				pathItem = make(map[string]any)
+				paths[apiPath] = pathItem
+			}
+			pathItem[strings.ToLower(endpoint.Method)] = operation
+		}
+	}
+
+	return map[string]any{
+		"openapi": "3.0.3",
+		"info": map[string]any{
+			"title":       cfg.RelayName + " API",
+			"description": "Self-hosted ACE Relay REST API documentation. Feed responses are display snapshots; WebSocket Nostr events remain checkout authority.",
+			"version":     "1.0.0",
+		},
+		"servers": []map[string]any{
+			{"url": httpBase + "/api/v1", "description": "This relay deployment"},
+		},
+		"paths": paths,
+		"components": map[string]any{
+			"securitySchemes": map[string]any{
+				"NIP98": map[string]any{
+					"type":        "apiKey",
+					"in":          "header",
+					"name":        "Authorization",
+					"description": "Nostr <base64-kind-27235>; X-Nostr-Auth is also accepted. Signed events are single-use.",
+				},
+				"L402": map[string]any{
+					"type":        "apiKey",
+					"in":          "header",
+					"name":        "Authorization",
+					"description": "L402 <macaroon>:<hex-preimage> after paying the invoice challenge.",
+				},
+				"WebhookSecret": map[string]any{
+					"type":        "apiKey",
+					"in":          "header",
+					"name":        "X-Webhook-Secret",
+					"description": "Operator-configured LNBits webhook secret.",
+				},
+			},
+		},
+		"x-relay-websocket": cfg.RelayServiceURL,
+		"x-relay-docs":      httpBase + "/docs/",
+	}
+}

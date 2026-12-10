@@ -72,6 +72,7 @@ func main() {
 	})
 	mux := khatruRelay.Router()
 	mux.Handle("/api/", apiRouter)
+	mux.Handle("/docs/", httpapi.NewDocsHandler(cfg))
 	mux.Handle("/", httpapi.NewBrowserIndexHandler(cfg))
 
 	// Start Brainstorm WoT/NIP-99 sync, predefined category preloader, DB ruleset sync, and ContextVM CEP-6 announcements
