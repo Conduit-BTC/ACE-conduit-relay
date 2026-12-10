@@ -66,36 +66,50 @@ var docsTemplate = template.Must(template.New("docs").Funcs(template.FuncMap{
   <style>` + sharedPageCSS + docsPageCSS + `</style>
 </head>
 <body>
-  <header>
-    <div class="header-layout">
-      <div class="header-copy">
-        <div class="eyebrow">Self-hosted API reference</div>
-        <h1>{{.RelayName}} documentation</h1>
-        <p class="lede">REST, WebSocket, authentication, payment, and event-kind documentation served directly by this relay. No private repository or external documentation service is required.</p>
-        <div class="actions">
-          <a class="button primary" href="/docs/openapi.json">OpenAPI JSON</a>
-          <a class="button" href="/">Relay home</a>
-          <a class="button" href="/api/v1/health">Live health</a>
-        </div>
+  <nav class="topbar" aria-label="Primary">
+    <div class="topbar-inner">
+      <a class="brand" href="/" aria-label="ACE Conduit Relay home">
+        <img src="/logo.svg" alt="Conduit" width="94" height="28">
+        <span class="brand-divider" aria-hidden="true"></span>
+        <span class="brand-label">Relay</span>
+      </a>
+      <div class="topnav">
+        <a href="/">Home</a>
+        <a href="/docs/" aria-current="page">Docs</a>
+        <a href="/api/v1/health">Health</a>
       </div>
-      <img class="header-logo" src="/logo.svg" alt="Conduit" width="220" height="66">
     </div>
+  </nav>
+
+  <header class="hero">
+    <div class="hero-copy">
+      <div class="eyebrow">Self-hosted API reference</div>
+      <h1>{{.RelayName}} documentation</h1>
+      <p class="lede">REST, WebSocket, authentication, payment, and event-kind documentation served directly by this relay. No private repository or external documentation service is required.</p>
+      <div class="actions">
+        <a class="button primary" href="/docs/openapi.json">OpenAPI JSON</a>
+        <a class="button" href="/">Relay home</a>
+        <a class="button" href="/api/v1/health">Live health</a>
+      </div>
+    </div>
+    <aside class="hero-card" id="quickstart" aria-labelledby="quickstart-title">
+      <div class="hero-card-head">
+        <h2 id="quickstart-title">Connection details</h2>
+        <span class="status"><span class="status-dot" aria-hidden="true"></span>{{.EndpointCount}} endpoints</span>
+      </div>
+      <dl>
+        <dt>REST base</dt><dd><code>{{.APIBaseURL}}</code></dd>
+        <dt>WebSocket</dt><dd><code>{{.RelayServiceURL}}</code></dd>
+        <dt>OpenAPI</dt><dd><a href="/docs/openapi.json"><code>{{.DocsURL}}openapi.json</code></a></dd>
+        <dt>Relay pubkey</dt><dd>{{if .RelayPubkey}}<code>{{.RelayPubkey}}</code>{{else}}<span class="muted">not configured</span>{{end}}</dd>
+        <dt>Auth</dt><dd>{{if .NIP42Enabled}}<span class="pill">NIP-42 · {{.NIP42Mode}}</span>{{else}}<span class="pill warning">NIP-42 disabled</span>{{end}}{{if .NIP98Enabled}}<span class="pill">NIP-98 REST</span>{{else}}<span class="pill warning">NIP-98 disabled</span>{{end}}</dd>
+      </dl>
+      <pre class="snippet"><code>export ACE_API={{.APIBaseURL}}</code></pre>
+      <p class="muted small">NIP-42 authentication must be signed for the exact WebSocket URL above.</p>
+    </aside>
   </header>
 
   <main>
-    <section id="quickstart">
-      <h2>Connection details</h2>
-      <dl>
-        <dt>REST base URL</dt><dd><code>{{.APIBaseURL}}</code></dd>
-        <dt>WebSocket URL</dt><dd><code>{{.RelayServiceURL}}</code></dd>
-        <dt>OpenAPI document</dt><dd><a href="/docs/openapi.json"><code>{{.DocsURL}}openapi.json</code></a></dd>
-        <dt>Relay pubkey</dt><dd>{{if .RelayPubkey}}<code>{{.RelayPubkey}}</code>{{else}}<span class="muted">not configured</span>{{end}}</dd>
-        <dt>NIP-42 auth</dt><dd>{{if .NIP42Enabled}}<span class="pill">enabled · {{.NIP42Mode}}</span>{{else}}<span class="pill warning">disabled</span>{{end}}</dd>
-        <dt>NIP-98 REST auth</dt><dd>{{if .NIP98Enabled}}<span class="pill">enabled</span>{{else}}<span class="pill warning">disabled</span>{{end}}</dd>
-      </dl>
-      <p class="muted">For shell examples, set <code>ACE_API={{.APIBaseURL}}</code>. NIP-42 authentication is signed for the exact canonical WebSocket URL shown above.</p>
-    </section>
-
     <section id="endpoint-reference">
       <h2>Endpoint reference</h2>
       <p class="muted">{{.EndpointCount}} documented REST operations. Expand an operation for parameters, request bodies, response behavior, and examples. Public GET examples include a live link where a representative unauthenticated request is useful.</p>

@@ -42,50 +42,64 @@ var browserIndexTemplate = template.Must(template.New("browser-index").Parse(`<!
   </style>
 </head>
 <body>
-  <header>
-    <div class="header-layout">
-      <div class="header-copy">
-        <div class="eyebrow">Agentic Commerce Engine Relay</div>
-        <h1>{{.RelayName}}</h1>
-        <p class="lede">{{.RelayDescription}}</p>
-        <div class="actions">
-          <a class="button primary" href="/docs/">API documentation</a>
-          <a class="button" href="/api/v1/health">Service health</a>
-          <a class="button" href="/api/v1/payments/discovery">Payment discovery</a>
-        </div>
+  <nav class="topbar" aria-label="Primary">
+    <div class="topbar-inner">
+      <a class="brand" href="/" aria-label="ACE Conduit Relay home">
+        <img src="/logo.svg" alt="Conduit" width="94" height="28">
+        <span class="brand-divider" aria-hidden="true"></span>
+        <span class="brand-label">Relay</span>
+      </a>
+      <div class="topnav">
+        <a href="/" aria-current="page">Home</a>
+        <a href="/docs/">Docs</a>
+        <a href="/api/v1/health">Health</a>
       </div>
-      <img class="header-logo" src="/logo.svg" alt="Conduit" width="220" height="66">
     </div>
+  </nav>
+
+  <header class="hero">
+    <div class="hero-copy">
+      <div class="eyebrow">Agentic Commerce Engine Relay</div>
+      <h1>{{.RelayName}}</h1>
+      <p class="lede">{{.RelayDescription}}</p>
+      <div class="actions">
+        <a class="button primary" href="/docs/">API documentation</a>
+        <a class="button" href="/api/v1/health">Service health</a>
+        <a class="button" href="/api/v1/payments/discovery">Payment discovery</a>
+      </div>
+    </div>
+    <aside class="hero-card" aria-labelledby="connect-title">
+      <div class="hero-card-head">
+        <h2 id="connect-title">Connect</h2>
+        <span class="status"><span class="status-dot" aria-hidden="true"></span>Online</span>
+      </div>
+      <dl>
+        <dt>WebSocket</dt><dd><code>{{.RelayServiceURL}}</code></dd>
+        <dt>Relay pubkey</dt><dd>{{if .RelayPubkey}}<code>{{.RelayPubkey}}</code>{{else}}<span class="muted">not configured</span>{{end}}</dd>
+        <dt>NIP-11</dt><dd><code>Accept: application/nostr+json</code></dd>
+        <dt>Auth</dt><dd>{{if .NIP42Enabled}}<span class="pill">NIP-42 · {{.NIP42Mode}}</span>{{else}}<span class="pill warning">NIP-42 disabled</span>{{end}}{{if .NIP98Enabled}}<span class="pill">NIP-98 REST</span>{{else}}<span class="pill warning">NIP-98 disabled</span>{{end}}</dd>
+      </dl>
+      <pre class="snippet"><code>nak req -k 30402 -l 5 {{.RelayServiceURL}}</code></pre>
+    </aside>
   </header>
 
   <main>
     <div class="grid">
-      <section>
-        <h2>Connect</h2>
-        <dl>
-          <dt>WebSocket</dt><dd><code>{{.RelayServiceURL}}</code></dd>
-          <dt>Relay pubkey</dt><dd>{{if .RelayPubkey}}<code>{{.RelayPubkey}}</code>{{else}}<span class="muted">not configured</span>{{end}}</dd>
-          <dt>NIP-11 metadata</dt><dd>request this URL with <code>Accept: application/nostr+json</code></dd>
-          <dt>NIP-42 auth</dt><dd>{{if .NIP42Enabled}}<span class="pill">enabled · {{.NIP42Mode}}</span>{{else}}<span class="pill warning">disabled</span>{{end}}</dd>
-          <dt>NIP-98 REST auth</dt><dd>{{if .NIP98Enabled}}<span class="pill">enabled</span>{{else}}<span class="pill warning">disabled</span>{{end}}</dd>
-        </dl>
-      </section>
-
       <section>
         <h2>Documentation</h2>
         <ul>
           {{range .Docs}}<li><a href="{{.Path}}">{{.Label}}</a><br><span class="muted">{{.Description}}</span></li>{{end}}
         </ul>
       </section>
-    </div>
 
-    <section>
-      <h2>REST API quick links</h2>
-      <p class="muted">Public and ruleset-gated endpoints can be opened directly. Subscriber, telemetry, payment-redemption, and mutating endpoints additionally require the NIP-98, signed-event, webhook, or L402 credentials described in the <a href="/docs/#authentication">local API documentation</a>.</p>
-      <ul>
-        {{range .Endpoints}}<li><a href="{{.Path}}"><code>{{.Path}}</code></a> — {{.Description}}</li>{{end}}
-      </ul>
-    </section>
+      <section>
+        <h2>REST API quick links</h2>
+        <p class="muted">Public and ruleset-gated endpoints can be opened directly. Subscriber, telemetry, payment-redemption, and mutating endpoints additionally require the NIP-98, signed-event, webhook, or L402 credentials described in the <a href="/docs/#authentication">local API documentation</a>.</p>
+        <ul>
+          {{range .Endpoints}}<li><a href="{{.Path}}"><code>{{.Path}}</code></a> — {{.Description}}</li>{{end}}
+        </ul>
+      </section>
+    </div>
 
     <section>
       <h2>Accepted Nostr event kinds</h2>
