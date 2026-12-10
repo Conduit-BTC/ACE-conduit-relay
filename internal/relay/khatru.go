@@ -18,34 +18,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-var allowedMarketplaceKinds = map[nostr.Kind]bool{
-	domain.KindProfile:           true,
-	domain.KindContacts:          true,
-	domain.KindDeletion:          true,
-	domain.KindReaction:          true,
-	domain.KindGiftWrap:          true,
-	domain.KindComment:           true,
-	domain.KindReport:            true,
-	domain.KindLabel:             true,
-	domain.KindZapReceipt:        true,
-	domain.KindRelayList:         true,
-	domain.KindDMRelayList:       true,
-	domain.KindBlossomServerList: true,
-	domain.KindCtxVMServer:       true,
-	domain.KindCtxVMToolsList:    true,
-	domain.KindCtxVMEphemeral:    true,
-	domain.KindNIP85UserAssert:   true,
-	domain.KindProductListing:    true,
-	domain.KindProductCollection: true,
-	domain.KindShippingOption:    true,
-	domain.KindEventMarket:       true,
-	domain.KindMerchantBooth:     true,
-	domain.KindCalendarDate:      true,
-	domain.KindCalendarTime:      true,
-	domain.KindCalendarSeries:    true,
-	domain.KindCalendarRSVP:      true,
-}
-
 func NewKhatruRelay(
 	cfg *config.Config,
 	db *pgxpool.Pool,

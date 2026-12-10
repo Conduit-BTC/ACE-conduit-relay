@@ -10,6 +10,7 @@ import (
 )
 
 type Config struct {
+	BindAddress                  string
 	Port                         string
 	RelayServiceURL              string
 	RelayName                    string
@@ -96,6 +97,7 @@ func Load() *Config {
 	}
 
 	return &Config{
+		BindAddress:                  getEnv("RELAY_BIND_ADDR", "0.0.0.0"),
 		Port:                         getEnv("RELAY_PORT", "3334"),
 		RelayServiceURL:              getEnv("RELAY_SERVICE_URL", "ws://localhost:3334"),
 		RelayName:                    getEnv("RELAY_NAME", "ACE Relay (Agentic Commerce Engine Relay)"),

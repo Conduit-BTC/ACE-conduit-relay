@@ -1,0 +1,128 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"github.com/conduit-market/newrelay/internal/config"
+	relaypkg "github.com/conduit-market/newrelay/internal/relay"
+)
+
+func testIndexConfig() *config.Config {
+	return &config.Config{
+		RelayName:        "ACE Relay Test",
+		RelayDescription: "Test commerce relay",
+		RelayServiceURL:  "wss://relay.example",
+		RelayPubkey:      strings.Repeat("ab", 32),
+		NIP42AuthEnabled: true,
+		NIP42AuthMode:    "giftwrap",
+		NIP98AuthEnabled: true,
+		MaxEventTags:     50,
+	}
+}
+
+func TestBrowserIndexHandler(t *testing.T) {
+	cfg := testIndexConfig()
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml")
+	rr := httptest.NewRecorder()
+
+	NewBrowserIndexHandler(cfg).ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+	if ct := rr.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
+		t.Fatalf("expected HTML content type, got %q", ct)
+	}
+	if csp := rr.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'none'") {
+		t.Fatalf("expected restrictive CSP, got %q", csp)
+	}
+
+	body := rr.Body.String()
+	for _, want := range []string{
+		"ACE Relay Test",
+		"REST API quick links",
+		"/api/v1/health",
+		"/api/v1/payments/discovery",
+		"Accepted Nostr event kinds",
+		">30402<",
+		">31925<",
+		"kind: 1</code> social notes are not accepted",
+		"Brainstorm Web-of-Trust minimums",
+		"API_AND_WEBSOCKET_SPEC.md",
+		"ARCHITECTURE_AND_DATA_FLOWS.md",
+		"MONETIZATION_AND_PLACEMENT_RULES.md",
+		"SUPABASE_SECURITY_AND_OPS.md",
+		"enabled · giftwrap",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("expected index page to contain %q", want)
+		}
+	}
+}
+
+func TestBrowserIndexDoesNotInterceptNIP11OrWebSocket(t *testing.T) {
+	cfg := testIndexConfig()
+	store := &relaypkg.PostgresStore{}
+	rl := relaypkg.NewKhatruRelay(cfg, nil, store, nil, nil)
+	rl.Router().Handle("/", NewBrowserIndexHandler(cfg))
+
+	nip11Req := httptest.NewRequest(http.MethodGet, "http://relay.example/", nil)
+	nip11Req.Header.Set("Accept", "application/nostr+json")
+	nip11RR := httptest.NewRecorder()
+	rl.ServeHTTP(nip11RR, nip11Req)
+	if nip11RR.Code != http.StatusOK {
+		t.Fatalf("expected NIP-11 200, got %d", nip11RR.Code)
+	}
+	if ct := nip11RR.Header().Get("Content-Type"); !strings.Contains(ct, "application/nostr+json") {
+		t.Fatalf("expected NIP-11 content type, got %q", ct)
+	}
+	var info map[string]any
+	if err := json.Unmarshal(nip11RR.Body.Bytes(), &info); err != nil {
+		t.Fatalf("NIP-11 response is not JSON: %v", err)
+	}
+	if info["name"] != cfg.RelayName {
+		t.Fatalf("unexpected NIP-11 payload: %+v", info)
+	}
+
+	browserReq := httptest.NewRequest(http.MethodGet, "http://relay.example/", nil)
+	browserReq.Header.Set("Accept", "text/html,application/xhtml+xml")
+	browserRR := httptest.NewRecorder()
+	rl.ServeHTTP(browserRR, browserReq)
+	if browserRR.Code != http.StatusOK || !strings.Contains(browserRR.Body.String(), "Accepted Nostr event kinds") {
+		t.Fatalf("expected browser index HTML, got status=%d body=%q", browserRR.Code, browserRR.Body.String())
+	}
+
+	server := httptest.NewServer(rl)
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, err := nostr.RelayConnect(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nostr.RelayOptions{})
+	if err != nil {
+		t.Fatalf("WebSocket connect failed after installing browser index: %v", err)
+	}
+	client.Close()
+}
+
+func TestAcceptedMarketplaceKindsExposeCommerceAllowlist(t *testing.T) {
+	infos := relaypkg.AcceptedMarketplaceKinds()
+	seen := make(map[int]bool, len(infos))
+	for _, info := range infos {
+		seen[int(info.Kind)] = true
+	}
+	for _, kind := range []int{0, 3, 5, 1059, 1985, 11316, 11317, 25910, 30382, 30402, 30405, 30406, 30409, 30410, 31922, 31923, 31924, 31925} {
+		if !seen[kind] {
+			t.Fatalf("expected kind %d in exported allowlist", kind)
+		}
+	}
+	if seen[1] {
+		t.Fatalf("general social kind 1 must remain outside the commerce allowlist")
+	}
+}
