@@ -40,6 +40,8 @@ func TestDocsHandlerServesSelfHostedAPIReference(t *testing.T) {
 			"observer:me",
 			"href=\"/favicon.ico\"",
 			"href=\"/favicon.svg\"",
+			"src=\"/logo.svg\"",
+			"header-logo",
 			"--primary: #bb00ff",
 			"--bg: #05001d",
 			"theme-color\" content=\"#05001d",

@@ -33,10 +33,14 @@ const sharedPageCSS = `
       font-size: 16px;
       line-height: 1.625;
       color: var(--text);
-      background:
+      background-color: var(--bg);
+      background-image:
         radial-gradient(ellipse 75% 48% at 50% -14%, rgb(187 0 255 / 18%), transparent 68%),
         radial-gradient(ellipse 55% 36% at 88% 0%, rgb(85 33 195 / 18%), transparent 70%),
-        var(--bg);
+        radial-gradient(circle at 1px 1px, rgb(255 255 255 / 5%) 1px, transparent 1.5px),
+        linear-gradient(135deg, rgb(187 0 255 / 7%) 0%, transparent 32%, rgb(85 33 195 / 10%) 78%, transparent 100%);
+      background-size: auto, auto, 28px 28px, auto;
+      background-repeat: no-repeat, no-repeat, repeat, no-repeat;
     }
     ::selection { background: rgb(187 0 255 / 38%); color: #fff; }
     a { color: var(--accent); text-decoration: none; text-underline-offset: 4px; }
@@ -45,6 +49,9 @@ const sharedPageCSS = `
     code { font-family: var(--font-mono); color: var(--accent-soft); background: rgb(187 0 255 / 12%); border: 1px solid rgb(187 0 255 / 22%); border-radius: .35rem; padding: .08rem .32rem; overflow-wrap: anywhere; }
     header, main, footer { width: min(1120px, calc(100% - 2rem)); margin: 0 auto; }
     header { padding: 5rem 0 2.5rem; }
+    .header-layout { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2rem; align-items: center; }
+    .header-copy { min-width: 0; }
+    .header-logo { display: block; width: min(220px, 26vw); height: auto; justify-self: end; filter: drop-shadow(0 14px 30px rgb(187 0 255 / 22%)); }
     main { display: grid; gap: 1.25rem; padding-bottom: 3rem; }
     footer { color: var(--muted); border-top: 1px solid var(--line); padding: 1.5rem 0 2.5rem; font-size: .92rem; }
     h1, h2, h3, h4 { font-family: var(--font-display); font-weight: 600; line-height: 1.2; text-wrap: balance; }
@@ -75,5 +82,6 @@ const sharedPageCSS = `
     td:first-child { white-space: nowrap; }
     .muted { color: var(--muted); }
     .warning { color: var(--orange); }
+    @media (max-width: 760px) { .header-layout { grid-template-columns: 1fr; } .header-logo { display: none; } }
     @media (max-width: 680px) { header { padding-top: 2.5rem; } dl { grid-template-columns: 1fr; } table { display: block; overflow-x: auto; } }
 `

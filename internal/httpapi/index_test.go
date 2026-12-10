@@ -62,6 +62,8 @@ func TestBrowserIndexHandler(t *testing.T) {
 		"href=\"/docs/#authentication\"",
 		"href=\"/favicon.ico\"",
 		"href=\"/favicon.svg\"",
+		"src=\"/logo.svg\"",
+		"header-logo",
 		"Machine-readable OpenAPI document",
 		"enabled · giftwrap",
 		"--primary: #bb00ff",
@@ -86,6 +88,7 @@ func TestBrowserIndexDoesNotInterceptNIP11OrWebSocket(t *testing.T) {
 	rl.Router().Handle("/docs/", NewDocsHandler(cfg))
 	rl.Router().Handle("/favicon.svg", NewFaviconHandler())
 	rl.Router().Handle("/favicon.ico", NewFaviconHandler())
+	rl.Router().Handle("/logo.svg", NewLogoHandler())
 	rl.Router().Handle("/", NewBrowserIndexHandler(cfg))
 
 	nip11Req := httptest.NewRequest(http.MethodGet, "http://relay.example/", nil)
@@ -129,6 +132,13 @@ func TestBrowserIndexDoesNotInterceptNIP11OrWebSocket(t *testing.T) {
 	rl.ServeHTTP(faviconRR, faviconReq)
 	if faviconRR.Code != http.StatusOK || !strings.Contains(faviconRR.Header().Get("Content-Type"), "image/svg+xml") {
 		t.Fatalf("expected favicon through relay mux, got status=%d content-type=%q", faviconRR.Code, faviconRR.Header().Get("Content-Type"))
+	}
+
+	logoReq := httptest.NewRequest(http.MethodGet, "http://relay.example/logo.svg", nil)
+	logoRR := httptest.NewRecorder()
+	rl.ServeHTTP(logoRR, logoReq)
+	if logoRR.Code != http.StatusOK || !strings.Contains(logoRR.Header().Get("Content-Type"), "image/svg+xml") {
+		t.Fatalf("expected logo through relay mux, got status=%d content-type=%q", logoRR.Code, logoRR.Header().Get("Content-Type"))
 	}
 
 	server := httptest.NewServer(rl)

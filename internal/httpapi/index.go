@@ -43,13 +43,18 @@ var browserIndexTemplate = template.Must(template.New("browser-index").Parse(`<!
 </head>
 <body>
   <header>
-    <div class="eyebrow">Agentic Commerce Engine Relay</div>
-    <h1>{{.RelayName}}</h1>
-    <p class="lede">{{.RelayDescription}}</p>
-    <div class="actions">
-      <a class="button primary" href="/docs/">API documentation</a>
-      <a class="button" href="/api/v1/health">Service health</a>
-      <a class="button" href="/api/v1/payments/discovery">Payment discovery</a>
+    <div class="header-layout">
+      <div class="header-copy">
+        <div class="eyebrow">Agentic Commerce Engine Relay</div>
+        <h1>{{.RelayName}}</h1>
+        <p class="lede">{{.RelayDescription}}</p>
+        <div class="actions">
+          <a class="button primary" href="/docs/">API documentation</a>
+          <a class="button" href="/api/v1/health">Service health</a>
+          <a class="button" href="/api/v1/payments/discovery">Payment discovery</a>
+        </div>
+      </div>
+      <img class="header-logo" src="/logo.svg" alt="Conduit" width="220" height="66">
     </div>
   </header>
 

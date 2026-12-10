@@ -75,6 +75,7 @@ func main() {
 	mux.Handle("/docs/", httpapi.NewDocsHandler(cfg))
 	mux.Handle("/favicon.svg", httpapi.NewFaviconHandler())
 	mux.Handle("/favicon.ico", httpapi.NewFaviconHandler())
+	mux.Handle("/logo.svg", httpapi.NewLogoHandler())
 	mux.Handle("/", httpapi.NewBrowserIndexHandler(cfg))
 
 	// Start Brainstorm WoT/NIP-99 sync, predefined category preloader, DB ruleset sync, and ContextVM CEP-6 announcements

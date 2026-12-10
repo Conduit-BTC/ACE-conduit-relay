@@ -67,13 +67,18 @@ var docsTemplate = template.Must(template.New("docs").Funcs(template.FuncMap{
 </head>
 <body>
   <header>
-    <div class="eyebrow">Self-hosted API reference</div>
-    <h1>{{.RelayName}} documentation</h1>
-    <p class="lede">REST, WebSocket, authentication, payment, and event-kind documentation served directly by this relay. No private repository or external documentation service is required.</p>
-    <div class="actions">
-      <a class="button primary" href="/docs/openapi.json">OpenAPI JSON</a>
-      <a class="button" href="/">Relay home</a>
-      <a class="button" href="/api/v1/health">Live health</a>
+    <div class="header-layout">
+      <div class="header-copy">
+        <div class="eyebrow">Self-hosted API reference</div>
+        <h1>{{.RelayName}} documentation</h1>
+        <p class="lede">REST, WebSocket, authentication, payment, and event-kind documentation served directly by this relay. No private repository or external documentation service is required.</p>
+        <div class="actions">
+          <a class="button primary" href="/docs/openapi.json">OpenAPI JSON</a>
+          <a class="button" href="/">Relay home</a>
+          <a class="button" href="/api/v1/health">Live health</a>
+        </div>
+      </div>
+      <img class="header-logo" src="/logo.svg" alt="Conduit" width="220" height="66">
     </div>
   </header>
 
