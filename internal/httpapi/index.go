@@ -34,6 +34,7 @@ var browserIndexTemplate = template.Must(template.New("browser-index").Parse(`<!
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{.RelayName}}</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2371d6ff'/%3E%3Ctext x='32' y='42' font-family='sans-serif' font-size='31' font-weight='700' text-anchor='middle' fill='%23090d14'%3EA%3C/text%3E%3C/svg%3E">
   <style>
     :root { color-scheme: dark; --bg: #090d14; --panel: #111927; --panel2: #151f30; --text: #ecf3ff; --muted: #9fb0c7; --line: #263750; --accent: #71d6ff; --accent2: #a7f3b8; --warn: #ffd479; }
     * { box-sizing: border-box; }
