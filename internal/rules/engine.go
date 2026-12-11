@@ -593,7 +593,15 @@ func (e *Engine) ApplyProductPlacementWithFilters(
 		label = "promoted"
 	}
 
+	catLower := strings.ToLower(strings.TrimSpace(category))
+	fmtLower := strings.ToLower(strings.TrimSpace(productFormat))
+	if fmtLower != "digital" && fmtLower != "physical" {
+		fmtLower = ""
+	}
+
 	// Collect promoted coordinates from both JSON `pinned_coordinates` and active `public.paid_placements`
+	// (applying listing/merchant/country/category/format eligibility BEFORE paid_placements LIMIT so
+	// out-of-filter placements cannot crowd out eligible promoted slots).
 	var targetCoords []string
 	for _, pc := range pl.PromotedSlots.PinnedCoordinates {
 		if strings.TrimSpace(pc) != "" {
@@ -602,15 +610,25 @@ func (e *Engine) ApplyProductPlacementWithFilters(
 	}
 
 	rows, err := db.Query(ctx, `
-		SELECT target_coordinate
-		FROM public.paid_placements
-		WHERE status = 'active'
-		  AND starts_at <= NOW()
-		  AND expires_at > NOW()
-		  AND target_coordinate IS NOT NULL
-		  AND (feed_scope = 'all' OR feed_scope = $1)
-		ORDER BY priority_order ASC, boost_multiplier DESC
-		LIMIT $2`, feedScope, pl.PromotedSlots.MaxSlots*2)
+		SELECT pp.target_coordinate
+		FROM public.paid_placements pp
+		JOIN public.marketplace_listings ml ON ml.coordinate = pp.target_coordinate
+		JOIN public.profiles p ON p.pubkey = ml.pubkey
+		WHERE pp.status = 'active'
+		  AND pp.starts_at <= NOW()
+		  AND pp.expires_at > NOW()
+		  AND pp.target_coordinate IS NOT NULL
+		  AND (pp.feed_scope = 'all' OR pp.feed_scope = $1)
+		  AND ml.status = 'active'
+		  AND ml.visibility <> 'hidden'
+		  AND ml.policy_status = 'allowed'
+		  AND p.policy_status = 'allowed'
+		  AND p.wot_score >= $2
+		  AND ($3 = '' OR '*' = ANY(ml.shippable_countries) OR $3 = ANY(ml.shippable_countries) OR cardinality(ml.shippable_countries) = 0)
+		  AND ($4 = '' OR $4 = ANY(ml.categories))
+		  AND ($5 = '' OR ml.product_format = $5)
+		ORDER BY pp.priority_order ASC, pp.boost_multiplier DESC
+		LIMIT $6`, feedScope, pl.MinWoTForPlacement, country, catLower, fmtLower, pl.PromotedSlots.MaxSlots*2)
 	if err == nil {
 		for rows.Next() {
 			var tc string
@@ -622,12 +640,6 @@ func (e *Engine) ApplyProductPlacementWithFilters(
 	}
 	if len(targetCoords) == 0 {
 		return organicCards
-	}
-
-	catLower := strings.ToLower(strings.TrimSpace(category))
-	fmtLower := strings.ToLower(strings.TrimSpace(productFormat))
-	if fmtLower != "digital" && fmtLower != "physical" {
-		fmtLower = ""
 	}
 
 	// Hydrate only promoted items whose merchant satisfies `min_wot_for_placement`, `policy_status = 'allowed'`,

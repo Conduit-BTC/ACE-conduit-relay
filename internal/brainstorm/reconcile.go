@@ -278,7 +278,13 @@ func (r *Reconciler) ReconcileWoTAssertion(ctx context.Context, ev nostr.Event, 
 	}
 	rawJSON := marshalJSONStr(ev)
 
-	_, err = r.db.Exec(ctx, `
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	_, err = tx.Exec(ctx, `
 		INSERT INTO public.wot_assertions_cache (
 			observer_pubkey, subject_pubkey, wot_rank, wot_score,
 			followers_count, muter_count, reports_count, zap_sats_recd,
@@ -296,7 +302,9 @@ func (r *Reconciler) ReconcileWoTAssertion(ctx context.Context, ev nostr.Event, 
 			raw_event = EXCLUDED.raw_event,
 			fetched_at = NOW(),
 			expires_at = NOW() + INTERVAL '6 hours'
-		WHERE EXCLUDED.assertion_created_at >= public.wot_assertions_cache.assertion_created_at`,
+		WHERE EXCLUDED.assertion_created_at > public.wot_assertions_cache.assertion_created_at
+		   OR (EXCLUDED.assertion_created_at = public.wot_assertions_cache.assertion_created_at
+		       AND (EXCLUDED.raw_event->>'id') <= COALESCE(public.wot_assertions_cache.raw_event->>'id', ''))`,
 		a.ObserverPubkey, a.SubjectPubkey, a.Rank, a.Score,
 		a.Followers, a.Muters, a.Reports, a.ZapSatsRecd,
 		sourceRelay, a.CreatedAt, rawJSON,
@@ -305,9 +313,24 @@ func (r *Reconciler) ReconcileWoTAssertion(ctx context.Context, ev nostr.Event, 
 		return err
 	}
 
-	// Update primary profile WoT columns when assertion belongs to Conduit's ROOT perspective
+	// Project `public.profiles` from the authoritative `(observer_pubkey, subject_pubkey)` winner in
+	// `wot_assertions_cache` inside the same transaction so replaying an older assertion from a different
+	// trusted signer can never overwrite a newer winning assertion, while still repairing interrupted projections.
 	if r.cfg.ConduitRootObserverPubkey == "" || a.ObserverPubkey == r.cfg.ConduitRootObserverPubkey {
-		_, err = r.db.Exec(ctx, `
+		var winRank, winFollowers, winMuters, winReports int
+		var winScore float64
+		var winZaps int64
+		var winRelay string
+		if err := tx.QueryRow(ctx, `
+			SELECT wot_rank, wot_score, followers_count, muter_count, reports_count, zap_sats_recd, source_relay
+			FROM public.wot_assertions_cache
+			WHERE observer_pubkey = $1 AND subject_pubkey = $2`,
+			a.ObserverPubkey, a.SubjectPubkey,
+		).Scan(&winRank, &winScore, &winFollowers, &winMuters, &winReports, &winZaps, &winRelay); err != nil {
+			return err
+		}
+
+		if _, err := tx.Exec(ctx, `
 			INSERT INTO public.profiles (
 				pubkey, wot_observer_pubkey, wot_score, wot_rank,
 				wot_followers_count, wot_muter_count, wot_reports_count,
@@ -323,12 +346,14 @@ func (r *Reconciler) ReconcileWoTAssertion(ctx context.Context, ev nostr.Event, 
 				wot_zap_sats_recd = EXCLUDED.wot_zap_sats_recd,
 				wot_source_relay = EXCLUDED.wot_source_relay,
 				wot_updated_at = NOW()`,
-			a.SubjectPubkey, a.ObserverPubkey, a.Score, a.Rank,
-			a.Followers, a.Muters, a.Reports, a.ZapSatsRecd,
-			sourceRelay, r.cfg.FreeTierListingCap,
-		)
+			a.SubjectPubkey, a.ObserverPubkey, winScore, winRank,
+			winFollowers, winMuters, winReports, winZaps,
+			winRelay, r.cfg.FreeTierListingCap,
+		); err != nil {
+			return err
+		}
 	}
-	return err
+	return tx.Commit(ctx)
 }
 
 func (r *Reconciler) ReconcileShippingOption(ctx context.Context, ev nostr.Event, originRelay string) error {
@@ -429,14 +454,23 @@ func (r *Reconciler) refreshMerchantShippingDerivedState(ctx context.Context, me
 		            SELECT 1
 		            FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
 		            JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
-		            WHERE cardinality(so.countries) = 0
+		            WHERE so.service <> 'pickup' AND cardinality(so.countries) = 0
 		        ) THEN ARRAY['*']::text[]
-		        ELSE COALESCE((
-		            SELECT array_agg(DISTINCT c ORDER BY c)
-		            FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
-		            JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
-		            CROSS JOIN LATERAL unnest(so.countries) AS c
-		        ), ARRAY['__NONE__']::text[])
+		        ELSE COALESCE(
+		            (SELECT array_agg(DISTINCT c ORDER BY c)
+		             FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
+		             JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
+		             CROSS JOIN LATERAL unnest(so.countries) AS c),
+		            CASE
+		                WHEN EXISTS (
+		                    SELECT 1
+		                    FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
+		                    JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
+		                    WHERE so.service = 'pickup'
+		                ) THEN COALESCE((SELECT p.service_areas FROM public.profiles p WHERE p.pubkey = ml.pubkey), '{}'::text[])
+		                ELSE ARRAY['__NONE__']::text[]
+		            END
+		        )
 		    END,
 		    shippable_regions = COALESCE((
 		        SELECT array_agg(DISTINCT rg ORDER BY rg)
@@ -451,12 +485,31 @@ func (r *Reconciler) refreshMerchantShippingDerivedState(ctx context.Context, me
 		        WHERE so.service = 'pickup'
 		    ),
 		    has_valid_fulfillment = (
-		        (ml.location IS NOT NULL AND ml.location <> '')
-		        OR EXISTS (
-		            SELECT 1
-		            FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
-		            JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
+		        (ml.weight_value IS NOT NULL OR COALESCE(btrim(ml.dimensions), '') <> '')
+		        AND (
+		            COALESCE(btrim(ml.location), '') <> ''
+		            OR EXISTS (
+		                SELECT 1
+		                FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
+		                JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
+		            )
 		        )
+		    ),
+		    readiness_score = LEAST(1.0,
+		        0.25 +
+		        (CASE WHEN ml.has_images THEN 0.30 ELSE 0.0 END) +
+		        (CASE WHEN ml.has_valid_variants THEN 0.15 ELSE 0.0 END) +
+		        (CASE WHEN (
+		            (ml.weight_value IS NOT NULL OR COALESCE(btrim(ml.dimensions), '') <> '')
+		            AND (
+		                COALESCE(btrim(ml.location), '') <> ''
+		                OR EXISTS (
+		                    SELECT 1
+		                    FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
+		                    JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
+		                )
+		            )
+		        ) THEN 0.30 ELSE 0.0 END)
 		    )
 		WHERE ml.pubkey = $1
 		  AND ml.product_format = 'physical'
@@ -480,6 +533,7 @@ func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, origi
 	// Resolve shippable countries & pickup support from referenced kind:30406 shipping options
 	var shipCountries, shipRegions []string
 	var supportsPickup bool
+	hasValidFulfillment := pl.HasValidFulfillment
 
 	if pl.ProductFormat == "digital" {
 		shipCountries = []string{"*"}
@@ -489,7 +543,7 @@ func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, origi
 			coords = append(coords, ref.Coordinate)
 		}
 		var matchedOptions int
-		var hasUnrestrictedOption bool
+		var hasUnrestrictedDelivery bool
 		rows, qErr := r.db.Query(ctx, `
 			SELECT service, countries, regions
 			FROM public.shipping_options
@@ -502,9 +556,8 @@ func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, origi
 					matchedOptions++
 					if svc == "pickup" {
 						supportsPickup = true
-					}
-					if len(cs) == 0 {
-						hasUnrestrictedOption = true
+					} else if len(cs) == 0 {
+						hasUnrestrictedDelivery = true
 					}
 					for _, c := range cs {
 						shipCountries = appendUnique(shipCountries, c)
@@ -516,12 +569,33 @@ func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, origi
 			}
 			rows.Close()
 		}
-		if hasUnrestrictedOption {
+		if hasUnrestrictedDelivery {
 			shipCountries = []string{"*"}
 		} else if matchedOptions == 0 {
 			// Distinguish unresolved/deleted shipping_option references from unrestricted worldwide delivery
 			shipCountries = []string{"__NONE__"}
+		} else if len(shipCountries) == 0 && supportsPickup {
+			// Countryless pickup-only option: inherit merchant profile service_areas when set instead of emitting '*'
+			_ = r.db.QueryRow(ctx, `SELECT service_areas FROM public.profiles WHERE pubkey = $1`, pl.Pubkey).Scan(&shipCountries)
 		}
+
+		hasSizeOrWeight := pl.WeightValue != nil || strings.TrimSpace(pl.Dimensions) != ""
+		hasResolvedShippingOrLocation := strings.TrimSpace(pl.Location) != "" || matchedOptions > 0
+		hasValidFulfillment = hasSizeOrWeight && hasResolvedShippingOrLocation
+	}
+
+	readinessScore := 0.25
+	if pl.HasImages {
+		readinessScore += 0.30
+	}
+	if pl.HasValidVariants {
+		readinessScore += 0.15
+	}
+	if hasValidFulfillment {
+		readinessScore += 0.30
+	}
+	if readinessScore > 1.0 {
+		readinessScore = 1.0
 	}
 
 	imgs := pl.Images
@@ -604,7 +678,7 @@ func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, origi
 		imagesJSON, nonNilSlice(pl.ImageURLs), specsJSON, pl.WeightValue, nullableStr(pl.WeightUnit), nullableStr(pl.Dimensions),
 		nullableStr(pl.Location), nullableStr(pl.Geohash), nonNilSlice(pl.Categories), shipRefsJSON,
 		nonNilSlice(shipCountries), nonNilSlice(shipRegions), supportsPickup,
-		pl.HasImages, pl.HasValidVariants, pl.HasValidFulfillment, pl.ReadinessScore,
+		pl.HasImages, pl.HasValidVariants, hasValidFulfillment, readinessScore,
 		policyStatus, policyReason, originRelay, pl.CreatedAt, rawJSON,
 	)
 	return err

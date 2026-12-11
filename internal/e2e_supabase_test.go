@@ -79,6 +79,8 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	relayPK := nostr.GetPublicKey(relaySK)
 	oracleSK := nostr.Generate()
 	oraclePK := nostr.GetPublicKey(oracleSK)
+	oracle2SK := nostr.Generate()
+	oracle2PK := nostr.GetPublicKey(oracle2SK)
 	orgSK := nostr.Generate()
 	orgPK := nostr.GetPublicKey(orgSK)
 	merchSK := nostr.Generate()
@@ -90,7 +92,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	cfg.RelayPrivkey = relaySK.Hex()
 	cfg.RelayPubkey = relayPK.Hex()
 	cfg.ConduitRootObserverPubkey = relayPK.Hex()
-	cfg.BrainstormTrustedSigners = []string{oraclePK.Hex()}
+	cfg.BrainstormTrustedSigners = []string{oraclePK.Hex(), oracle2PK.Hex()}
 	cfg.FreeTierListingCap = 2
 	cfg.ProTierListingCap = 250
 	cfg.MinPublishWoT = 0.05
@@ -116,7 +118,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 		defer pool.Close()
 		cleanCtx, cCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cCancel()
-		testPKs := []string{relayPK.Hex(), oraclePK.Hex(), orgPK.Hex(), merchPK.Hex(), buyerPK.Hex()}
+		testPKs := []string{relayPK.Hex(), oraclePK.Hex(), oracle2PK.Hex(), orgPK.Hex(), merchPK.Hex(), buyerPK.Hex()}
 		_, _ = pool.Exec(cleanCtx, `DELETE FROM public.payment_challenges WHERE payment_hash = ANY($1) OR payer_pubkey = ANY($2)`, createdPaymentHashes, testPKs)
 		_, _ = pool.Exec(cleanCtx, `DELETE FROM public.contextvm_sessions WHERE client_pubkey = ANY($1)`, testPKs)
 		_, _ = pool.Exec(cleanCtx, `DELETE FROM public.wot_assertions_cache WHERE subject_pubkey = ANY($1) OR observer_pubkey = ANY($1)`, testPKs)
@@ -426,7 +428,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 		t.Fatalf("expected SaveEvent retry on stored winner to repair missing marketplace_listings projection")
 	}
 
-	// Verify distinct verbatim NIP-01 addressable `d` tags (`stoneware-mug` vs ` stoneware-mug `) do not overwrite each other
+	// Verify distinct verbatim NIP-01 addressable `d` tags (`stoneware-mug` vs ` stoneware-mug `) can be published, queried, and deleted independently
 	spacedMug := buildProductEvent(merchSK, " stoneware-mug ", "Spaced Stoneware Mug", "31.00", "30406:"+merchPK.Hex()+":us-ca")
 	if err := wsClient.Publish(ctx, spacedMug); err != nil {
 		t.Fatalf("publish whitespace-distinct d-tag listing failed: %v", err)
@@ -436,31 +438,156 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	if distinctMugCount != 2 {
 		t.Fatalf("expected 2 distinct raw addressable events for 'stoneware-mug' and ' stoneware-mug ', got %d", distinctMugCount)
 	}
+	delSpaced := nostr.Event{
+		PubKey:    merchPK,
+		CreatedAt: spacedMug.CreatedAt + 1,
+		Kind:      domain.KindDeletion,
+		Tags:      nostr.Tags{{"a", "30402:" + merchPK.Hex() + ": stoneware-mug "}},
+	}
+	_ = delSpaced.Sign(merchSK)
+	if err := wsClient.Publish(ctx, delSpaced); err != nil {
+		t.Fatalf("delete whitespace-distinct d-tag failed: %v", err)
+	}
+	var baseMugStillStored bool
+	_ = pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM public.nostr_events WHERE pubkey = $1 AND kind = 30402 AND d_tag = 'stoneware-mug')`, merchPK.Hex()).Scan(&baseMugStillStored)
+	if !baseMugStillStored {
+		t.Fatalf("deleting ' stoneware-mug ' must not delete 'stoneware-mug'")
+	}
+
+	// Verify older kind:30382 assertion replay from a 2nd trusted signer does NOT downgrade newer winning WoT score
+	staleAssert := nostr.Event{
+		PubKey:    oracle2PK,
+		CreatedAt: nostr.Now() - 30,
+		Kind:      domain.KindNIP85UserAssert,
+		Tags: nostr.Tags{
+			{"d", merchPK.Hex()},
+			{"observer", relayPK.Hex()},
+			{"rank", "10"},
+			{"score", "0.01"},
+		},
+	}
+	_ = staleAssert.Sign(oracle2SK)
+	if err := store.SaveEvent(ctx, staleAssert); err != nil {
+		t.Fatalf("save stale oracle2 assertion failed: %v", err)
+	}
+	// Replay staleAssert (RowsAffected=0 on nostr_events, current winner for oracle2PK) -> must NOT overwrite 0.82!
+	_ = store.SaveEvent(ctx, staleAssert)
+	var currentMerchWoT float64
+	_ = pool.QueryRow(ctx, `SELECT wot_score FROM public.profiles WHERE pubkey = $1`, merchPK.Hex()).Scan(&currentMerchWoT)
+	if currentMerchWoT < 0.80 {
+		t.Fatalf("stale assertion replay downgraded merchant wot_score to %v (expected >=0.82)", currentMerchWoT)
+	}
+
+	// Verify physical product WITHOUT weight/dimensions stays not shopping-ready after shipping backfill,
+	// AND countryless pickup option does NOT emit '*' wildcard to JP shoppers!
+	noWeightBowl := nostr.Event{
+		PubKey:    merchPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindProductListing,
+		Tags: nostr.Tags{
+			{"d", "unweighed-bowl"},
+			{"title", "Unweighed Bowl"},
+			{"type", "simple", "physical"},
+			{"price", "28.00", "USD"},
+			{"image", "https://blossom.conduit.market/bowl.jpg"},
+			{"shipping_option", "30406:" + merchPK.Hex() + ":us-ca", "0"},
+			{"shipping_option", "30406:" + merchPK.Hex() + ":studio-pickup", "0"},
+			{"t", "ceramics"},
+		},
+	}
+	_ = noWeightBowl.Sign(merchSK)
+	if err := wsClient.Publish(ctx, noWeightBowl); err != nil {
+		t.Fatalf("publish noWeightBowl failed: %v", err)
+	}
+	pickupOptEv := nostr.Event{
+		PubKey:    merchPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "studio-pickup"},
+			{"title", "Austin Studio Pickup"},
+			{"price", "0", "USD"},
+			{"service", "pickup"},
+			{"location", "Austin, TX"},
+		},
+	}
+	_ = pickupOptEv.Sign(merchSK)
+	if err := wsClient.Publish(ctx, pickupOptEv); err != nil {
+		t.Fatalf("publish studio-pickup 30406 failed: %v", err)
+	}
+	var bowlReady bool
+	_ = pool.QueryRow(ctx, `SELECT product_shopping_ready FROM public.marketplace_listings WHERE coordinate = $1`, "30402:"+merchPK.Hex()+":unweighed-bowl").Scan(&bowlReady)
+	if bowlReady {
+		t.Fatalf("physical listing without weight or dimensions must remain product_shopping_ready=false after shipping backfill")
+	}
+	if containsCoord(getJSONMap(t, ts.URL+"/api/v1/feeds/favorites?country=JP&limit=48")["products"], "30402:"+merchPK.Hex()+":unweighed-bowl") {
+		t.Fatalf("countryless pickup option must not override US/CA shipping restriction with worldwide '*' for JP shoppers")
+	}
 
 	// Verify JSON Monetization Ruleset:
-	// (a) Unpaid caller hitting /api/v1/feeds/custom/verified_ready gets freemium_preview with merchant_wot_score redacted
-	previewCustom := getJSONMap(t, ts.URL+"/api/v1/feeds/custom/verified_ready?country=US")
+	// (a) Unpaid caller hitting /api/v1/feeds/custom/verified_ready gets freemium_preview with merchant_wot_score redacted,
+	//     and explicit ?limit=1 is respected even when plan free_max_limit=5!
+	previewCustom := getJSONMap(t, ts.URL+"/api/v1/feeds/custom/verified_ready?country=US&limit=1")
 	if previewCustom["access_grant"] != "freemium_preview" {
 		t.Fatalf("expected freemium_preview grant on unpaid custom feed, got %v", previewCustom["access_grant"])
 	}
-	if prods, ok := previewCustom["products"].([]any); ok && len(prods) > 0 {
-		firstCard := prods[0].(map[string]any)
-		if _, leaked := firstCard["merchant_wot_score"]; leaked {
-			t.Fatalf("expected merchant_wot_score to be redacted in unpaid freemium preview")
+	if prods, ok := previewCustom["products"].([]any); ok {
+		if len(prods) > 1 {
+			t.Fatalf("expected custom feed to respect ?limit=1, got %d items", len(prods))
+		}
+		if len(prods) > 0 {
+			firstCard := prods[0].(map[string]any)
+			if _, leaked := firstCard["merchant_wot_score"]; leaked {
+				t.Fatalf("expected merchant_wot_score to be redacted in unpaid freemium preview")
+			}
 		}
 	}
 
-	// Verify format-filtered custom search + promoted slot format filtering + per-tier subscriber boost SQL
+	// Verify format-filtered custom search + promoted slot format filtering (including paid_placements beyond MaxSlots) + per-tier subscriber boost SQL
+	digGuide := nostr.Event{
+		PubKey:    merchPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindProductListing,
+		Tags: nostr.Tags{
+			{"d", "glaze-ebook"},
+			{"title", "Stoneware Glaze Digital Guide"},
+			{"type", "simple", "digital"},
+			{"price", "12.00", "USD"},
+			{"image", "https://blossom.conduit.market/ebook.jpg"},
+			{"t", "ceramics"},
+		},
+	}
+	_ = digGuide.Sign(merchSK)
+	if err := wsClient.Publish(ctx, digGuide); err != nil {
+		t.Fatalf("publish digital guide failed: %v", err)
+	}
+	// Insert 2 higher-priority physical paid_placements and 1 lower-priority digital paid_placement with MaxSlots=1
+	_, _ = pool.Exec(ctx, `
+		INSERT INTO public.paid_placements (target_coordinate, pubkey, feed_scope, priority_order, status, starts_at, expires_at)
+		VALUES
+		  ($1, $4, 'all', 1, 'active', NOW() - INTERVAL '1 minute', NOW() + INTERVAL '1 hour'),
+		  ($2, $4, 'all', 2, 'active', NOW() - INTERVAL '1 minute', NOW() + INTERVAL '1 hour'),
+		  ($3, $4, 'all', 3, 'active', NOW() - INTERVAL '1 minute', NOW() + INTERVAL '1 hour')`,
+		"30402:"+merchPK.Hex()+":stoneware-mug",
+		"30402:"+merchPK.Hex()+":espresso-cup",
+		"30402:"+merchPK.Hex()+":glaze-ebook",
+		merchPK.Hex(),
+	)
+
 	snapRules, _ := rulesEng.Snapshot()
 	snapRules.Placement.EnableSubscriberPlacementBoost = true
 	snapRules.Placement.PromotedSlots.Enabled = true
-	snapRules.Placement.PromotedSlots.PinnedCoordinates = []string{"30402:" + merchPK.Hex() + ":stoneware-mug"}
+	snapRules.Placement.PromotedSlots.MaxSlots = 1
+	snapRules.Placement.PromotedSlots.PinnedCoordinates = nil
 	rulesBytes, _ := json.Marshal(snapRules)
 	_ = rulesEng.LoadFromJSON(rulesBytes, "test_override")
 
-	digitalCustom := getJSONMap(t, ts.URL+"/api/v1/feeds/custom/verified_ready?q=mug&format=digital&country=US")
+	digitalCustom := getJSONMap(t, ts.URL+"/api/v1/feeds/custom/verified_ready?q=Guide&format=digital&country=US")
 	if containsCoord(digitalCustom["products"], "30402:"+merchPK.Hex()+":stoneware-mug") {
 		t.Fatalf("expected promoted physical stoneware-mug NOT to leak into format=digital custom feed")
+	}
+	if !containsCoord(digitalCustom["products"], "30402:"+merchPK.Hex()+":glaze-ebook") {
+		t.Fatalf("expected eligible digital paid_placement glaze-ebook not to be crowded out by physical placements")
 	}
 	physicalCustom := getJSONMap(t, ts.URL+"/api/v1/feeds/custom/verified_ready?q=Kiln-Side&format=physical&country=US")
 	if !containsCoord(physicalCustom["products"], "30402:"+merchPK.Hex()+":pickup-platter") {

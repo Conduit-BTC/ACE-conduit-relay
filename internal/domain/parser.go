@@ -153,7 +153,7 @@ func ParseWoTAssertion(ev nostr.Event, defaultObserver string) (*ParsedWoTAssert
 		case "d":
 			if !sawD {
 				sawD = true
-				cand := strings.ToLower(strings.TrimSpace(tag[1]))
+				cand := strings.ToLower(tag[1])
 				if nostr.IsValid32ByteHex(cand) {
 					out.SubjectPubkey = cand
 				}

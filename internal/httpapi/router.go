@@ -273,6 +273,9 @@ func (d *Dependencies) handleFavoritesFeed(w http.ResponseWriter, r *http.Reques
 		pol.Delivery.MinWoTScore = minWoT
 		products = d.Rules.ApplyDeliveryRules(products, isPaid, pol)
 	}
+	if limit > 0 && len(products) > limit {
+		products = products[:limit]
+	}
 	merchants := d.queryWeightedMerchants(r.Context(), loc.Country, minWoT, limit)
 	events := d.queryDiscoveryEvents(r.Context(), false, "", limit)
 
@@ -381,6 +384,9 @@ func (d *Dependencies) handleSearchFeed(w http.ResponseWriter, r *http.Request) 
 			pol.Delivery.MinWoTScore = minWoT
 			isPaid, _ := r.Context().Value(paidOrEntitledCtxKey).(bool)
 			prods = d.Rules.ApplyDeliveryRules(prods, isPaid, pol)
+		}
+		if limit > 0 && len(prods) > limit {
+			prods = prods[:limit]
 		}
 		resp["products"] = prods
 	}
@@ -1062,6 +1068,9 @@ func (d *Dependencies) handleCustomRulesetFeed(w http.ResponseWriter, r *http.Re
 		}
 		products = d.Rules.ApplyProductPlacementWithFilters(r2.Context(), d.DB, capKey, products, loc.Country, cat, prodFormat)
 		products = d.Rules.ApplyDeliveryRules(products, isPaid, pol)
+		if limit > 0 && len(products) > limit {
+			products = products[:limit]
+		}
 
 		writeJSON(w2, http.StatusOK, map[string]any{
 			"feed_key":                    feedKey,
