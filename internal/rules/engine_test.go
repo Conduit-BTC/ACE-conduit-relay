@@ -53,4 +53,25 @@ func TestLoadJSONRulesetAndDeliveryRedaction(t *testing.T) {
 	if len(full) != 1 || full[0]["merchant_wot_score"] != 0.82 {
 		t.Fatalf("expected entitled caller to receive unredacted merchant_wot_score, got %+v", full)
 	}
+
+	// 3. FreeMaxLimit=0 with PaidMaxLimit>0 MUST return 0 items for unpaid callers (not PaidMaxLimit!)
+	firehosePol, ok := eng.Capability("feed:firehose")
+	if !ok {
+		t.Fatalf("expected feed:firehose policy")
+	}
+	if unpaidFirehose := eng.ApplyDeliveryRules(sampleCards, false, firehosePol); len(unpaidFirehose) != 0 {
+		t.Fatalf("SECURITY FAILURE: unpaid caller received %d items when free_max_limit=0", len(unpaidFirehose))
+	}
+
+	// 4. RequireShoppingReady=true must reject cards missing unilateral_checkout / merchant_shopping_ready
+	missingReadyCards := []map[string]any{{"coordinate": "30402:pk3:mystery", "merchant_wot_score": 0.90}}
+	if got := eng.ApplyDeliveryRules(missingReadyCards, true, pol); len(got) != 0 {
+		t.Fatalf("expected card missing shopping-readiness fields to be filtered out, got %+v", got)
+	}
+
+	// 5. Snapshot must return an isolated deep copy
+	snap.Tiers["pro"] = TierSpec{PriceSats: 1}
+	if currentPro, _ := eng.Tier("pro"); currentPro.PriceSats == 1 {
+		t.Fatalf("mutating Snapshot() leaked into Engine internal state")
+	}
 }

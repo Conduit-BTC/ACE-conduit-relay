@@ -124,4 +124,83 @@ func TestCEP6AnnouncementsAndCEP8ExplicitGating(t *testing.T) {
 	if errObj == nil || int(errObj["code"].(float64)) != -32002 {
 		t.Fatalf("expected CEP-8 explicit_gating -32002 Payment Required error, got %s", decResp)
 	}
+
+	// Paid upgrade_merchant_subscription with mismatched target pubkey MUST fail with -32602 BEFORE burning L402 direct_payment token
+	upBundle, err := l402.MintChallenge(context.Background(), "contextvm_cep8", "tool:upgrade_merchant_subscription", 21000, clientPK.Hex(), "", "")
+	if err != nil {
+		t.Fatalf("mint upgrade challenge failed: %v", err)
+	}
+	upToken := upBundle.MacaroonB64 + ":" + ln.preimageHex
+	otherPK := nostr.GetPublicKey(nostr.Generate()).Hex()
+
+	captured = nil
+	badUpJSON, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "upgrade_merchant_subscription",
+			"arguments": map[string]any{"pubkey": otherPK},
+		},
+	})
+	badUpEnc, _ := nip44.Encrypt(string(badUpJSON), convKey)
+	badUpEv := nostr.Event{
+		PubKey:    clientPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindCtxVMEphemeral,
+		Tags: nostr.Tags{
+			{"p", serverPK.Hex()},
+			{"direct_payment", "l402", upToken},
+		},
+		Content: badUpEnc,
+	}
+	_ = badUpEv.Sign(clientSK)
+	srv.HandleIncomingEvent(context.Background(), badUpEv)
+	if len(captured) != 1 {
+		t.Fatalf("expected error response on mismatched upgrade pubkey, got %d", len(captured))
+	}
+	badDec, _ := nip44.Decrypt(captured[0].Content, convKey)
+	var badRPC map[string]any
+	_ = json.Unmarshal([]byte(badDec), &badRPC)
+	badErr, _ := badRPC["error"].(map[string]any)
+	if badErr == nil || int(badErr["code"].(float64)) != -32602 {
+		t.Fatalf("expected -32602 Invalid params before payment consumption, got %s", badDec)
+	}
+
+	// Because argument validation ran BEFORE L402 consumption, upToken MUST still succeed for clientPK!
+	captured = nil
+	goodUpJSON, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "upgrade_merchant_subscription",
+			"arguments": map[string]any{"pubkey": clientPK.Hex()},
+		},
+	})
+	goodUpEnc, _ := nip44.Encrypt(string(goodUpJSON), convKey)
+	goodUpEv := nostr.Event{
+		PubKey:    clientPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindCtxVMEphemeral,
+		Tags: nostr.Tags{
+			{"p", serverPK.Hex()},
+			{"direct_payment", "l402", upToken},
+		},
+		Content: goodUpEnc,
+	}
+	_ = goodUpEv.Sign(clientSK)
+	srv.HandleIncomingEvent(context.Background(), goodUpEv)
+	if len(captured) != 1 {
+		t.Fatalf("expected upgrade success response, got %d", len(captured))
+	}
+	goodDec, _ := nip44.Decrypt(captured[0].Content, convKey)
+	if _, hasErr := func() (any, bool) {
+		var m map[string]any
+		_ = json.Unmarshal([]byte(goodDec), &m)
+		v, ok := m["error"]
+		return v, ok
+	}(); hasErr {
+		t.Fatalf("expected unburned L402 token to succeed for rightful clientPK, got %s", goodDec)
+	}
 }

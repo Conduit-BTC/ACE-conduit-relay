@@ -106,11 +106,13 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect Supabase pooler failed: %v", err)
 	}
-	defer pool.Close()
 
-	// Clean up test actors at the end of the run so the live database stays spotless
+	// Clean up test actors BEFORE closing the pool (`defer` runs before `t.Cleanup`, so closing
+	// the pool inside `t.Cleanup` after deleting test rows ensures cleanup queries actually execute).
 	var createdPaymentHashes []string
+	var extraEventIDs []string
 	t.Cleanup(func() {
+		defer pool.Close()
 		cleanCtx, cCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cCancel()
 		testPKs := []string{relayPK.Hex(), oraclePK.Hex(), orgPK.Hex(), merchPK.Hex(), buyerPK.Hex()}
@@ -118,7 +120,8 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 		_, _ = pool.Exec(cleanCtx, `DELETE FROM public.contextvm_sessions WHERE client_pubkey = ANY($1)`, testPKs)
 		_, _ = pool.Exec(cleanCtx, `DELETE FROM public.wot_assertions_cache WHERE subject_pubkey = ANY($1) OR observer_pubkey = ANY($1)`, testPKs)
 		_, _ = pool.Exec(cleanCtx, `DELETE FROM public.entity_tags WHERE author_pubkey = ANY($1) OR target_pubkey = ANY($1)`, testPKs)
-		_, _ = pool.Exec(cleanCtx, `DELETE FROM public.nostr_events WHERE pubkey = ANY($1)`, testPKs)
+		_, _ = pool.Exec(cleanCtx, `DELETE FROM public.event_deletions WHERE pubkey = ANY($1)`, testPKs)
+		_, _ = pool.Exec(cleanCtx, `DELETE FROM public.nostr_events WHERE pubkey = ANY($1) OR id = ANY($2)`, testPKs, extraEventIDs)
 		_, _ = pool.Exec(cleanCtx, `DELETE FROM public.profiles WHERE pubkey = ANY($1)`, testPKs)
 	})
 
@@ -332,9 +335,32 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	}
 	replayResp.Body.Close()
 
-	// Now 3rd product succeeds under Pro tier!
-	if err := wsClient.Publish(ctx, teapot); err != nil {
+	// Now 3rd product succeeds under Pro tier (even when referencing an out-of-order 30406 shipping option)!
+	teapotOutOrder := buildProductEvent(merchSK, "woodfired-teapot", "Wood-Fired Teapot", "95.00", "30406:"+merchPK.Hex()+":de-express")
+	if err := wsClient.Publish(ctx, teapotOutOrder); err != nil {
 		t.Fatalf("expected 3rd product to succeed after Pro upgrade, got %v", err)
+	}
+	// Publish the referenced kind:30406 shipping option AFTER the product -> backfill MUST populate DE geo-fulfillment!
+	deShipEv := nostr.Event{
+		PubKey:    merchPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "de-express"},
+			{"title", "Germany Express"},
+			{"price", "18.00", "USD"},
+			{"service", "express"},
+			{"country", "DE"},
+		},
+		Content: "DHL Express DE",
+	}
+	_ = deShipEv.Sign(merchSK)
+	if err := wsClient.Publish(ctx, deShipEv); err != nil {
+		t.Fatalf("publish out-of-order DE kind:30406 failed: %v", err)
+	}
+	favDE := getJSONMap(t, ts.URL+"/api/v1/feeds/favorites?country=DE&limit=48")
+	if !containsCoord(favDE["products"], "30402:"+merchPK.Hex()+":woodfired-teapot") {
+		t.Fatalf("expected out-of-order kind:30406 backfill to make woodfired-teapot discoverable for DE shoppers")
 	}
 
 	// Verify JSON Monetization Ruleset:
@@ -388,7 +414,35 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	}
 	downgradeResp.Body.Close()
 
-	// (d) Verify Supabase trigger `trg_sync_profile_entitlement`: revoking in `subscriber_entitlements`
+	// (d) Verify renewal duration stacking: renewing Pro while active MUST extend subscription_expires_at (~60d),
+	//     NOT clobber it back down to 30d when trg_sync_profile_entitlement fires!
+	var expBeforeRenewal time.Time
+	if err := pool.QueryRow(ctx, `SELECT subscription_expires_at FROM public.profiles WHERE pubkey = $1`, merchPK.Hex()).Scan(&expBeforeRenewal); err != nil {
+		t.Fatalf("read initial subscription_expires_at failed: %v", err)
+	}
+	renewChal, err := l402Svc.MintChallenge(ctx, "l402", "subscription_pro", 21000, merchPK.Hex(), "", "")
+	if err != nil {
+		t.Fatalf("mint renewChal failed: %v", err)
+	}
+	createdPaymentHashes = append(createdPaymentHashes, renewChal.PaymentHash)
+	renewReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/subscriptions/upgrade", bytes.NewReader(upBody))
+	renewReq.Header.Set("Content-Type", "application/json")
+	renewReq.Header.Set("Authorization", "L402 "+renewChal.MacaroonB64+":"+lnMock.Preimage())
+	renewResp, err := http.DefaultClient.Do(renewReq)
+	if err != nil || renewResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on Pro renewal, got %v %v", renewResp, err)
+	}
+	renewResp.Body.Close()
+
+	var expAfterRenewal time.Time
+	if err := pool.QueryRow(ctx, `SELECT subscription_expires_at FROM public.profiles WHERE pubkey = $1`, merchPK.Hex()).Scan(&expAfterRenewal); err != nil {
+		t.Fatalf("read renewed subscription_expires_at failed: %v", err)
+	}
+	if expAfterRenewal.Sub(expBeforeRenewal) < 29*24*time.Hour {
+		t.Fatalf("expected Pro renewal to stack +30d onto existing expiry (%v), got %v", expBeforeRenewal, expAfterRenewal)
+	}
+
+	// (e) Verify Supabase trigger `trg_sync_profile_entitlement`: revoking in `subscriber_entitlements`
 	// immediately resets `profiles.subscription_tier` to 'free', and re-activating restores 'pro'!
 	_, err = pool.Exec(ctx, `UPDATE public.subscriber_entitlements SET status = 'revoked' WHERE pubkey = $1`, merchPK.Hex())
 	if err != nil {
@@ -505,9 +559,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	if err := wsClient.Publish(ctx, gwEv); err != nil {
 		t.Fatalf("publish kind:1059 gift wrap failed: %v", err)
 	}
-	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), `DELETE FROM public.nostr_events WHERE id = $1`, gwEv.ID.Hex())
-	})
+	extraEventIDs = append(extraEventIDs, gwEv.ID.Hex())
 
 	// Unauthenticated REQ for kind:1059 MUST fail with CLOSED
 	gwFilter := nostr.Filter{Kinds: []nostr.Kind{domain.KindGiftWrap}, Tags: nostr.TagMap{"p": []string{buyerPK.Hex()}}}
@@ -523,27 +575,18 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	}
 
 	// Authenticate via NIP-42 as buyerPK and verify kind:1059 is now delivered!
-	authChallengeReady := make(chan struct{}, 1)
-	buyerWS, err := nostr.RelayConnect(ctx, wsURL, nostr.RelayOptions{
-		AuthHandler: func(_ context.Context, _ *nostr.Relay, authEv *nostr.Event) error {
-			err := authEv.Sign(buyerSK)
-			select {
-			case authChallengeReady <- struct{}{}:
-			default:
-			}
-			return err
-		},
-	})
+	buyerWS, err := nostr.RelayConnect(ctx, wsURL, nostr.RelayOptions{})
 	if err != nil {
 		t.Fatalf("buyerWS connect failed: %v", err)
 	}
 	defer buyerWS.Close()
 
-	// Trigger challenge first, authenticate, then subscribe
+	// Trigger challenge first, authenticate once deterministically, then subscribe
 	firstTry, _ := buyerWS.Subscribe(ctx, gwFilter, nostr.SubscriptionOptions{})
 	if firstTry != nil {
 		<-firstTry.ClosedReason
 	}
+	time.Sleep(50 * time.Millisecond)
 	if err := buyerWS.Auth(ctx, func(_ context.Context, authEv *nostr.Event) error {
 		return authEv.Sign(buyerSK)
 	}); err != nil {

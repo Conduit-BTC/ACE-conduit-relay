@@ -413,6 +413,17 @@ func (s *Server) handleToolCall(
 		}
 		spec.PriceSats = tSpec.PriceSats
 	}
+	// Validate tool arguments & caller authorization BEFORE minting or consuming any Lightning payment
+	if argErr := s.validateToolArgs(ctx, ev.PubKey.Hex(), toolName, args); argErr != nil {
+		s.sendResponse(ev.PubKey, ev.ID.Hex(), encrypted, extraTags, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      rpcReq.ID,
+			"error":   map[string]any{"code": -32602, "message": argErr.Error()},
+		})
+		return
+	}
+
+	var settledPaymentHash string
 	if spec.PriceSats > 0 {
 		capability := "tool:" + spec.Name
 		invHash := hashInvocation(toolName, args)
@@ -430,17 +441,19 @@ func (s *Server) handleToolCall(
 		// 1. Check CEP-8 direct_payment bearer L402 optimization tag: ["direct_payment", "l402", "<mac>:<preimage>"]
 		if !paid {
 			if dp := ev.Tags.Find("direct_payment"); len(dp) >= 3 && strings.EqualFold(dp[1], "l402") && s.l402 != nil {
-				if _, boundPK, err := s.l402.VerifyAndConsumeL402Token(ctx, dp[2], capability, spec.PriceSats); err == nil {
-					if boundPK == "" || boundPK == ev.PubKey.Hex() {
-						paid = true
-					}
+				if pHash, _, err := s.l402.VerifyAndConsumeL402TokenForActor(ctx, dp[2], capability, spec.PriceSats, ev.PubKey.Hex()); err == nil {
+					paid = true
+					settledPaymentHash = pHash
 				}
 			}
 		}
 
-		// 2. Check existing explicit_gating authorization for (client_pubkey, invocation_hash)
+		// 2. Check existing explicit_gating authorization for (client_pubkey, capability, amount, invocation_hash)
 		if !paid && mode == "explicit_gating" {
-			paid = s.consumeExplicitGrantIfSettled(ctx, ev.PubKey.Hex(), invHash)
+			if pHash, ok := s.consumeExplicitGrantIfSettled(ctx, ev.PubKey.Hex(), capability, spec.PriceSats, invHash); ok {
+				paid = true
+				settledPaymentHash = pHash
+			}
 		}
 
 		if !paid {
@@ -535,7 +548,7 @@ func (s *Server) handleToolCall(
 		}
 	}
 
-	resultObj, err := s.executeTool(ctx, ev.PubKey.Hex(), toolName, args)
+	resultObj, err := s.executeTool(ctx, ev.PubKey.Hex(), toolName, args, settledPaymentHash)
 	if err != nil {
 		s.sendResponse(ev.PubKey, ev.ID.Hex(), encrypted, extraTags, map[string]any{
 			"jsonrpc": "2.0",
@@ -596,7 +609,7 @@ func (s *Server) awaitTransparentPaymentAndFulfill(
 					"method": "notifications/payment_accepted",
 					"params": map[string]any{"payment_hash": paymentHash, "pmi": "bitcoin-lightning-bolt11"},
 				})
-				resObj, execErr := s.executeTool(pollCtx, ev.PubKey.Hex(), toolName, args)
+				resObj, execErr := s.executeTool(pollCtx, ev.PubKey.Hex(), toolName, args, paymentHash)
 				if execErr == nil {
 					textOut, _ := json.Marshal(resObj)
 					s.sendResponse(ev.PubKey, ev.ID.Hex(), encrypted, nil, map[string]any{
@@ -606,6 +619,12 @@ func (s *Server) awaitTransparentPaymentAndFulfill(
 							"content": []map[string]any{{"type": "text", "text": string(textOut)}},
 						},
 					})
+				} else {
+					s.sendResponse(ev.PubKey, ev.ID.Hex(), encrypted, nil, map[string]any{
+						"jsonrpc": "2.0",
+						"id":      rpcReq.ID,
+						"error":   map[string]any{"code": -32000, "message": execErr.Error()},
+					})
 				}
 				return
 			}
@@ -613,7 +632,34 @@ func (s *Server) awaitTransparentPaymentAndFulfill(
 	}
 }
 
-func (s *Server) executeTool(ctx context.Context, callerPubkey string, toolName string, args map[string]any) (any, error) {
+func (s *Server) validateToolArgs(ctx context.Context, callerPubkey string, toolName string, args map[string]any) error {
+	switch toolName {
+	case "get_merchant_profile":
+		pk, _ := args["pubkey"].(string)
+		if !nostr.IsValid32ByteHex(strings.ToLower(strings.TrimSpace(pk))) {
+			return fmt.Errorf("valid 64-char hex pubkey required")
+		}
+	case "upgrade_merchant_subscription":
+		pk, _ := args["pubkey"].(string)
+		pk = strings.ToLower(strings.TrimSpace(pk))
+		if !nostr.IsValid32ByteHex(pk) {
+			return fmt.Errorf("valid 64-char hex pubkey required")
+		}
+		if callerPubkey != "" && pk != callerPubkey {
+			if s.db == nil {
+				return fmt.Errorf("caller pubkey must match upgraded merchant pubkey")
+			}
+			var callerRole string
+			_ = s.db.QueryRow(ctx, `SELECT role FROM public.profiles WHERE pubkey = $1`, callerPubkey).Scan(&callerRole)
+			if callerRole != "admin" {
+				return fmt.Errorf("caller pubkey must match upgraded merchant pubkey")
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Server) executeTool(ctx context.Context, callerPubkey string, toolName string, args map[string]any, paymentHash string) (any, error) {
 	switch toolName {
 	case "search_marketplace":
 		q, _ := args["query"].(string)
@@ -685,7 +731,7 @@ func (s *Server) executeTool(ctx context.Context, callerPubkey string, toolName 
 		if tierName == "" {
 			tierName = "pro"
 		}
-		tierSpec, err := s.rules.GrantSubscriptionEntitlement(ctx, s.db, pk, tierName, "contextvm_cep8", "")
+		tierSpec, err := s.rules.GrantSubscriptionEntitlement(ctx, s.db, pk, tierName, "contextvm_cep8", paymentHash)
 		if err != nil {
 			return nil, err
 		}
@@ -707,7 +753,8 @@ func (s *Server) executeTool(ctx context.Context, callerPubkey string, toolName 
 			SELECT pubkey, COALESCE(display_name, name, ''), wot_score, wot_rank, merchant_shopping_ready
 			FROM public.profiles
 			WHERE policy_status = 'allowed' AND wot_score >= $1
-			ORDER BY wot_score DESC LIMIT $2`, minWoT, limit)
+			ORDER BY wot_score DESC, merchant_shopping_ready DESC, updated_at DESC
+			LIMIT $2`, minWoT, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -757,30 +804,41 @@ func (s *Server) negotiateSessionMode(ctx context.Context, clientPK string, tags
 	return mode, changed, nil
 }
 
-func (s *Server) consumeExplicitGrantIfSettled(ctx context.Context, clientPK, invHash string) bool {
+func (s *Server) consumeExplicitGrantIfSettled(ctx context.Context, clientPK, capability string, minAmountSats int64, invHash string) (string, bool) {
 	if s.db == nil {
-		return false
+		return "", false
 	}
 	var paymentHash, status string
 	err := s.db.QueryRow(ctx, `
 		SELECT payment_hash, status
 		FROM public.payment_challenges
-		WHERE payer_pubkey = $1 AND invocation_hash = $2 AND status IN ('pending', 'settled')
-		ORDER BY created_at DESC LIMIT 1`, clientPK, invHash).Scan(&paymentHash, &status)
+		WHERE payer_pubkey = $1
+		  AND invocation_hash = $2
+		  AND capability = $3
+		  AND amount_sats >= $4
+		  AND expires_at > NOW()
+		  AND status IN ('pending', 'settled')
+		ORDER BY created_at DESC LIMIT 1`, clientPK, invHash, capability, minAmountSats).Scan(&paymentHash, &status)
 	if err != nil {
-		return false
+		return "", false
 	}
 	if status == "pending" && s.l402 != nil {
 		st, err := s.l402.CheckOrPollSettlement(ctx, paymentHash)
 		if err != nil || !st.Settled {
-			return false
+			return "", false
 		}
 	}
 	tag, err := s.db.Exec(ctx, `
 		UPDATE public.payment_challenges
 		SET status = 'consumed', consumed_at = NOW()
-		WHERE payment_hash = $1 AND status = 'settled'`, paymentHash)
-	return err == nil && tag.RowsAffected() == 1
+		WHERE payment_hash = $1
+		  AND capability = $2
+		  AND amount_sats >= $3
+		  AND status = 'settled'`, paymentHash, capability, minAmountSats)
+	if err != nil || tag.RowsAffected() != 1 {
+		return "", false
+	}
+	return paymentHash, true
 }
 
 func (s *Server) sendResponse(recipient nostr.PubKey, requestEventID string, encrypt bool, extraTags nostr.Tags, payload map[string]any) {

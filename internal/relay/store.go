@@ -24,6 +24,13 @@ func NewPostgresStore(db *pgxpool.Pool, reconciler *brainstorm.Reconciler) *Post
 }
 
 func (s *PostgresStore) SaveEvent(ctx context.Context, ev nostr.Event) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	if s.reconciler != nil && s.reconciler.IsEventTombstoned(ctx, ev) {
+		return nil
+	}
+
 	dTag, tagVals := domain.ExtractIndexedTagValues(ev.Tags)
 	tagsJSONBytes, _ := json.Marshal(ev.Tags)
 	tagsJSON := string(tagsJSONBytes)

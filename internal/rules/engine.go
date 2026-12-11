@@ -282,7 +282,32 @@ func (e *Engine) SyncFromSupabase(ctx context.Context, db *pgxpool.Pool) error {
 func (e *Engine) Snapshot() (MonetizationRuleset, string) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return e.current, e.source
+	return cloneRuleset(e.current), e.source
+}
+
+func cloneRuleset(in MonetizationRuleset) MonetizationRuleset {
+	out := in
+	if in.Tiers != nil {
+		out.Tiers = make(map[string]TierSpec, len(in.Tiers))
+		for k, v := range in.Tiers {
+			v.EntitledCapabilities = slices.Clone(v.EntitledCapabilities)
+			out.Tiers[k] = v
+		}
+	}
+	if in.Capabilities != nil {
+		out.Capabilities = make(map[string]CapabilityPolicy, len(in.Capabilities))
+		for k, v := range in.Capabilities {
+			v.AllowedTiers = slices.Clone(v.AllowedTiers)
+			v.Delivery.RedactFieldsWhenUnpaid = slices.Clone(v.Delivery.RedactFieldsWhenUnpaid)
+			if v.QueryFilter != nil {
+				qf := *v.QueryFilter
+				v.QueryFilter = &qf
+			}
+			out.Capabilities[k] = v
+		}
+	}
+	out.Placement.PromotedSlots.PinnedCoordinates = slices.Clone(in.Placement.PromotedSlots.PinnedCoordinates)
+	return out
 }
 
 func (e *Engine) Capability(key string) (CapabilityPolicy, bool) {
@@ -314,15 +339,17 @@ func (e *Engine) IsSubscriberEntitled(ctx context.Context, db *pgxpool.Pool, pub
 	}
 	capPol, hasCap := e.Capability(capabilityKey)
 
-	// 1. Check explicit `public.subscriber_entitlements` ledger first
+	// 1. Check explicit `public.subscriber_entitlements` ledger first (enforcing profile moderation status)
 	rows, err := db.Query(ctx, `
-		SELECT tier, entitled_capabilities
-		FROM public.subscriber_entitlements
-		WHERE pubkey = $1
-		  AND status = 'active'
-		  AND starts_at <= NOW()
-		  AND expires_at > NOW()
-		ORDER BY expires_at DESC`, pubkey)
+		SELECT se.tier, se.entitled_capabilities
+		FROM public.subscriber_entitlements se
+		JOIN public.profiles p ON p.pubkey = se.pubkey
+		WHERE se.pubkey = $1
+		  AND p.policy_status = 'allowed'
+		  AND se.status = 'active'
+		  AND se.starts_at <= NOW()
+		  AND se.expires_at > NOW()
+		ORDER BY se.expires_at DESC`, pubkey)
 	if err == nil {
 		defer rows.Close()
 		for rows.Next() {
@@ -399,16 +426,26 @@ func (e *Engine) GrantSubscriptionEntitlement(
 		return tierSpec, nil
 	}
 
-	_, err := db.Exec(ctx, `
-		INSERT INTO public.profiles (pubkey, role, subscription_tier, active_listing_cap, subscription_expires_at)
-		VALUES ($1, 'merchant', $2, $3, NOW() + ($4 || ' days')::interval)
-		ON CONFLICT (pubkey) DO UPDATE SET
-			role = CASE WHEN public.profiles.role = 'admin' THEN 'admin' ELSE 'merchant' END,
-			subscription_tier = $2,
-			active_listing_cap = GREATEST(public.profiles.active_listing_cap, $3),
-			subscription_expires_at = GREATEST(COALESCE(public.profiles.subscription_expires_at, NOW()), NOW()) + ($4 || ' days')::interval`,
-		pubkey, tierName, tierSpec.ActiveListingCap, fmt.Sprintf("%d", tierSpec.DurationDays))
+	tx, err := db.Begin(ctx)
 	if err != nil {
+		return tierSpec, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	freeCap := 10
+	if e.cfg != nil && e.cfg.FreeTierListingCap > 0 {
+		freeCap = e.cfg.FreeTierListingCap
+	}
+
+	// Ensure profile row exists and promote buyer -> merchant (preserving admin).
+	// `subscription_tier`, `active_listing_cap`, and `subscription_expires_at` are synchronized
+	// authoritatively by `trg_sync_profile_entitlement` upon inserting into `subscriber_entitlements`.
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO public.profiles (pubkey, role, active_listing_cap)
+		VALUES ($1, 'merchant', $2)
+		ON CONFLICT (pubkey) DO UPDATE SET
+			role = CASE WHEN public.profiles.role = 'admin' THEN 'admin' ELSE 'merchant' END`,
+		pubkey, freeCap); err != nil {
 		return tierSpec, err
 	}
 
@@ -416,38 +453,73 @@ func (e *Engine) GrantSubscriptionEntitlement(
 	if strings.TrimSpace(paymentHash) != "" {
 		h := strings.ToLower(strings.TrimSpace(paymentHash))
 		payHashPtr = &h
+
+		var alreadyGranted bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM public.subscriber_entitlements WHERE payment_hash = $1
+			)`, h).Scan(&alreadyGranted); err == nil && alreadyGranted {
+			return tierSpec, tx.Commit(ctx)
+		}
 	}
 	caps := tierSpec.EntitledCapabilities
 	if caps == nil {
 		caps = []string{}
 	}
 
-	_, err = db.Exec(ctx, `
+	// Stack renewal duration onto any active unexpired entitlement for the same (pubkey, tier)
+	// so early renewals never lose remaining paid days when `trg_sync_profile_entitlement` fires.
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO public.subscriber_entitlements (
 			pubkey, tier, status, active_listing_cap, entitled_capabilities,
 			placement_boost, payment_hash, source, starts_at, expires_at
 		) VALUES (
 			$1, $2, 'active', $3, $4,
-			$5, $6, $7, NOW(), NOW() + ($8 || ' days')::interval
+			$5, $6, $7, NOW(),
+			GREATEST(
+				COALESCE((
+					SELECT MAX(se.expires_at)
+					FROM public.subscriber_entitlements se
+					WHERE se.pubkey = $1
+					  AND se.tier = $2
+					  AND se.status = 'active'
+					  AND se.expires_at > NOW()
+				), NOW()),
+				NOW()
+			) + ($8 || ' days')::interval
 		)`,
 		pubkey, tierName, tierSpec.ActiveListingCap, caps,
-		tierSpec.PlacementBoostMultiplier, payHashPtr, source, fmt.Sprintf("%d", tierSpec.DurationDays))
-	return tierSpec, err
+		tierSpec.PlacementBoostMultiplier, payHashPtr, source, fmt.Sprintf("%d", tierSpec.DurationDays)); err != nil {
+		return tierSpec, err
+	}
+
+	return tierSpec, tx.Commit(ctx)
 }
 
 // ApplyDeliveryRules filters, caps, and optionally redacts fields from feed items based on the active JSON ruleset.
 func (e *Engine) ApplyDeliveryRules(cards []map[string]any, isPaidOrEntitled bool, pol CapabilityPolicy) []map[string]any {
-	maxItems := pol.Delivery.FreeMaxLimit
-	if isPaidOrEntitled || maxItems <= 0 {
-		if pol.Delivery.PaidMaxLimit > 0 {
-			maxItems = pol.Delivery.PaidMaxLimit
+	hasExplicitLimits := pol.Delivery.FreeMaxLimit > 0 || pol.Delivery.PaidMaxLimit > 0
+	var maxItems int
+	if isPaidOrEntitled {
+		maxItems = pol.Delivery.PaidMaxLimit
+		if maxItems <= 0 {
+			maxItems = pol.Delivery.FreeMaxLimit
 		}
+	} else {
+		maxItems = pol.Delivery.FreeMaxLimit
+	}
+	if hasExplicitLimits && maxItems <= 0 {
+		return []map[string]any{}
 	}
 
 	out := make([]map[string]any, 0, len(cards))
 	for _, c := range cards {
 		if pol.Delivery.RequireShoppingReady {
-			if ready, ok := c["unilateral_checkout"].(bool); ok && !ready {
+			ready, ok := c["unilateral_checkout"].(bool)
+			if !ok {
+				ready, ok = c["merchant_shopping_ready"].(bool)
+			}
+			if !ok || !ready {
 				continue
 			}
 		}

@@ -138,4 +138,52 @@ func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
 	if err := clientOff.Publish(ctx, profEv); err != nil {
 		t.Fatalf("expected write without NIP-42 AUTH to succeed when NIP42_AUTH_ENABLED=false, got %v", err)
 	}
+
+	// 3. Cross-author kind:5 `a`-tag deletion and malformed kind:0 JSON must be rejected before storage
+	victimPK := nostr.GetPublicKey(nostr.Generate())
+	crossDel := nostr.Event{
+		PubKey:    userPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindDeletion,
+		Tags:      nostr.Tags{{"a", "30402:" + victimPK.Hex() + ":mug"}},
+	}
+	_ = crossDel.Sign(userSK)
+	if err := clientOff.Publish(ctx, crossDel); err == nil {
+		t.Fatalf("SECURITY FAILURE: cross-author kind:5 a-tag deletion was accepted")
+	}
+
+	badProf := nostr.Event{
+		PubKey:    userPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindProfile,
+		Content:   `{not-valid-json`,
+	}
+	_ = badProf.Sign(userSK)
+	if err := clientOff.Publish(ctx, badProf); err == nil {
+		t.Fatalf("expected malformed kind:0 JSON to be rejected")
+	}
+
+	// 4. RejectConnection must ignore spoofed X-Forwarded-For when TRUSTED_PROXY_CIDRS is empty
+	cfgRate := &config.Config{
+		RelayName:             "ACE Rate Test",
+		WSConnRateLimitPerMin: 10, // min 10, burst 20
+	}
+	rlRate := NewKhatruRelay(cfgRate, nil, memStore, nil, nil)
+	blocked := false
+	for i := 0; i < 30; i++ {
+		r := httptest.NewRequest("GET", "http://relay.example/", nil)
+		r.RemoteAddr = "203.0.113.9:40000"
+		r.Header.Set("X-Forwarded-For", "198.51.100."+strings.Repeat("1", 1))
+		if i > 0 {
+			// Rotating spoofed XFF on every connection attempt must NOT bypass RejectConnection!
+			r.Header.Set("X-Forwarded-For", "198.51.100."+string(rune('0'+(i%10))))
+		}
+		if rlRate.RejectConnection(r) {
+			blocked = true
+			break
+		}
+	}
+	if !blocked {
+		t.Fatalf("SECURITY FAILURE: rotating spoofed X-Forwarded-For bypassed WebSocket RejectConnection rate limiter")
+	}
 }

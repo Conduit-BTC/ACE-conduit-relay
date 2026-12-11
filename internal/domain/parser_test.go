@@ -120,3 +120,111 @@ func TestParseThreeLayerEventMarkets(t *testing.T) {
 		t.Fatalf("expected second SKU to inherit base price (nil override)")
 	}
 }
+
+func TestParserHardening_FirstDTagDuplicateBoothSKUAndNumericBounds(t *testing.T) {
+	sk := nostr.Generate()
+	pk := nostr.GetPublicKey(sk)
+
+	// 1. Multiple "d" tags must pick the FIRST "d" tag identically across ExtractIndexedTagValues and ParseProductListing
+	multiDEv := nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Now(),
+		Kind:      KindProductListing,
+		Tags: nostr.Tags{
+			{"d", " existing-d "},
+			{"d", "sneaky-second-d"},
+			{"title", "Mug"},
+			{"price", "10", "SAT"},
+			{"visibility", "hidden"},
+			{"status", "active"},
+		},
+	}
+	_ = multiDEv.Sign(sk)
+	idxD, _ := ExtractIndexedTagValues(multiDEv.Tags)
+	parsed, err := ParseProductListing(multiDEv)
+	if err != nil {
+		t.Fatalf("unexpected ParseProductListing error: %v", err)
+	}
+	if idxD != "existing-d" || parsed.DTag != "existing-d" {
+		t.Fatalf("d-tag mismatch: indexed=%q parsed=%q", idxD, parsed.DTag)
+	}
+	if parsed.Status != "hidden" {
+		t.Fatalf("expected visibility=hidden to force status=hidden regardless of tag order, got %q", parsed.Status)
+	}
+
+	// 2. NaN and +Inf prices must be rejected
+	for _, badPrice := range []string{"NaN", "+Inf", "Inf", "-1", "1e50"} {
+		badEv := nostr.Event{
+			PubKey:    pk,
+			CreatedAt: nostr.Now(),
+			Kind:      KindProductListing,
+			Tags: nostr.Tags{
+				{"d", "bad"},
+				{"title", "Bad Price"},
+				{"price", badPrice, "SAT"},
+			},
+		}
+		_ = badEv.Sign(sk)
+		if _, err := ParseProductListing(badEv); err == nil {
+			t.Fatalf("expected price %q to be rejected", badPrice)
+		}
+	}
+
+	// 3. Duplicate SKU rows in kind:30410 booth must invalidate the duplicated SKU offer per spec
+	termsHash := ComputeEventTermsHash(1795651200, 1795654800, "Hall", "direct", "optional", 0)
+	dupBoothEv := nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Now(),
+		Kind:      KindMerchantBooth,
+		Tags: nostr.Tags{
+			{"d", "mkt:occ"},
+			{"market", "30409:" + pk.Hex() + ":mkt"},
+			{"occurrence", "31923:" + pk.Hex() + ":occ"},
+			{"terms_hash", termsHash},
+			{"item", "30402:" + pk.Hex() + ":dup-sku", "10", "20.00", "USD"},
+			{"item", "30402:" + pk.Hex() + ":dup-sku", "5", "15.00", "USD"},
+			{"item", "30402:" + pk.Hex() + ":clean-sku", "3"},
+		},
+	}
+	_ = dupBoothEv.Sign(sk)
+	booth, err := ParseMerchantBooth(dupBoothEv)
+	if err != nil {
+		t.Fatalf("unexpected ParseMerchantBooth error: %v", err)
+	}
+	if len(booth.Offers) != 1 || booth.Offers[0].ProductCoordinate != "30402:"+pk.Hex()+":clean-sku" {
+		t.Fatalf("expected duplicate SKU offer to be excluded and clean SKU retained, got %+v", booth.Offers)
+	}
+
+	// 4. Out-of-bounds collection rate_bps and invalid shipping duration unit must be rejected upfront
+	badMktEv := nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Now(),
+		Kind:      KindEventMarket,
+		Tags: nostr.Tags{
+			{"d", "mkt"},
+			{"title", "Bad BPS Market"},
+			{"schedule", "31923:" + pk.Hex() + ":occ"},
+			{"collection", "split", "optional", "50000", "500% invalid"},
+		},
+	}
+	_ = badMktEv.Sign(sk)
+	if _, err := ParseEventMarket(badMktEv); err == nil {
+		t.Fatalf("expected rate_bps > 10000 to be rejected")
+	}
+
+	badShipEv := nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Now(),
+		Kind:      KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "ship"},
+			{"title", "Bad Unit"},
+			{"price", "5", "USD"},
+			{"duration", "2", "5", "YEARS"},
+		},
+	}
+	_ = badShipEv.Sign(sk)
+	if _, err := ParseShippingOption(badShipEv); err == nil {
+		t.Fatalf("expected invalid shipping duration unit to be rejected")
+	}
+}

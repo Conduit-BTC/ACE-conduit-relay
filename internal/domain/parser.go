@@ -5,12 +5,18 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip19"
+)
+
+const (
+	maxNumeric18_8 = 9_999_999_999.0
+	maxNumeric12_4 = 99_999_999.0
 )
 
 // ComputeEventTermsHash implements the PR #15 Redesign deterministic terms verification:
@@ -31,18 +37,27 @@ func ComputeEventTermsHash(startTS, endTS int64, location, collectionMode, colle
 // ExtractIndexedTagValues builds 'key:value' tokens for single-letter indexable NIP-01 tags ('a', 'd', 'e', 'p', 't', 'g', 'k').
 func ExtractIndexedTagValues(tags nostr.Tags) (dTag string, indexed []string) {
 	seen := make(map[string]struct{})
+	var sawD bool
+	addToken := func(tok string) {
+		if _, ok := seen[tok]; !ok {
+			seen[tok] = struct{}{}
+			indexed = append(indexed, tok)
+		}
+	}
 	for _, t := range tags {
 		if len(t) < 2 {
 			continue
 		}
-		if t[0] == "d" && dTag == "" {
-			dTag = t[1]
+		if t[0] == "d" && !sawD {
+			sawD = true
+			dTag = strings.TrimSpace(t[1])
 		}
 		if len(t[0]) == 1 {
-			tok := t[0] + ":" + t[1]
-			if _, ok := seen[tok]; !ok {
-				seen[tok] = struct{}{}
-				indexed = append(indexed, tok)
+			addToken(t[0] + ":" + t[1])
+			if t[0] == "d" {
+				if trimmed := strings.TrimSpace(t[1]); trimmed != t[1] {
+					addToken("d:" + trimmed)
+				}
 			}
 		}
 	}
@@ -65,21 +80,21 @@ func ParseProfile(ev nostr.Event) (*ParsedProfile, error) {
 
 	pkHex := ev.PubKey.Hex()
 	p := &ParsedProfile{
-		Pubkey:            pkHex,
-		Npub:              nip19.EncodeNpub(ev.PubKey),
-		Name:              strField(raw, "name"),
-		DisplayName:       strField(raw, "display_name"),
-		About:             strField(raw, "about"),
-		Picture:           strField(raw, "picture"),
-		Banner:            strField(raw, "banner"),
-		Website:           strField(raw, "website"),
-		NIP05:             strField(raw, "nip05"),
-		LUD16:             strField(raw, "lud16"),
-		PaymentPreference: "manual",
-		ReturnPolicy:      strField(raw, "return_policy"),
+		Pubkey:             pkHex,
+		Npub:               nip19.EncodeNpub(ev.PubKey),
+		Name:               strField(raw, "name"),
+		DisplayName:        strField(raw, "display_name"),
+		About:              strField(raw, "about"),
+		Picture:            strField(raw, "picture"),
+		Banner:             strField(raw, "banner"),
+		Website:            strField(raw, "website"),
+		NIP05:              strField(raw, "nip05"),
+		LUD16:              strField(raw, "lud16"),
+		PaymentPreference:  "manual",
+		ReturnPolicy:       strField(raw, "return_policy"),
 		CancellationPolicy: strField(raw, "cancellation_policy"),
-		FulfillmentTerms:  strField(raw, "fulfillment_terms"),
-		CreatedAt:         int64(ev.CreatedAt),
+		FulfillmentTerms:   strField(raw, "fulfillment_terms"),
+		CreatedAt:          int64(ev.CreatedAt),
 	}
 	if hrs, ok := raw["opening_hours"].(map[string]any); ok {
 		p.OpeningHours = hrs
@@ -99,7 +114,7 @@ func ParseProfile(ev nostr.Event) (*ParsedProfile, error) {
 				p.LinkedSocialPubkey = strings.ToLower(tag[1])
 			}
 		case "t":
-			p.MerchantCategories = appendUniqueStr(p.MerchantCategories, strings.ToLower(tag[1]))
+			p.MerchantCategories = appendUniqueStr(p.MerchantCategories, strings.ToLower(strings.TrimSpace(tag[1])))
 		case "service_area":
 			for _, code := range tag[1:] {
 				p.ServiceAreas = appendUniqueStr(p.ServiceAreas, strings.ToUpper(strings.TrimSpace(code)))
@@ -135,22 +150,27 @@ func ParseWoTAssertion(ev nostr.Event, defaultObserver string) (*ParsedWoTAssert
 		out.ObserverPubkey = ev.PubKey.Hex()
 	}
 
-	var explicitScore bool
+	var explicitScore, sawD bool
 	for _, tag := range ev.Tags {
 		if len(tag) < 2 {
 			continue
 		}
 		switch tag[0] {
 		case "d":
-			if nostr.IsValid32ByteHex(tag[1]) {
-				out.SubjectPubkey = strings.ToLower(tag[1])
+			if !sawD {
+				sawD = true
+				cand := strings.ToLower(strings.TrimSpace(tag[1]))
+				if nostr.IsValid32ByteHex(cand) {
+					out.SubjectPubkey = cand
+				}
 			}
 		case "observer", "P":
-			if nostr.IsValid32ByteHex(tag[1]) {
-				out.ObserverPubkey = strings.ToLower(tag[1])
+			cand := strings.ToLower(strings.TrimSpace(tag[1]))
+			if nostr.IsValid32ByteHex(cand) {
+				out.ObserverPubkey = cand
 			}
 		case "rank":
-			if r, err := strconv.Atoi(tag[1]); err == nil {
+			if r, err := strconv.Atoi(strings.TrimSpace(tag[1])); err == nil {
 				if r < 0 {
 					r = 0
 				}
@@ -160,18 +180,26 @@ func ParseWoTAssertion(ev nostr.Event, defaultObserver string) (*ParsedWoTAssert
 				out.Rank = r
 			}
 		case "score":
-			if s, err := strconv.ParseFloat(tag[1], 64); err == nil {
+			if s, err := strconv.ParseFloat(strings.TrimSpace(tag[1]), 64); err == nil && !math.IsNaN(s) && !math.IsInf(s, 0) {
 				explicitScore = true
 				out.Score = clamp01(s)
 			}
 		case "followers":
-			out.Followers, _ = strconv.Atoi(tag[1])
+			if v, err := strconv.Atoi(strings.TrimSpace(tag[1])); err == nil && v >= 0 {
+				out.Followers = v
+			}
 		case "muters", "muter_cnt":
-			out.Muters, _ = strconv.Atoi(tag[1])
+			if v, err := strconv.Atoi(strings.TrimSpace(tag[1])); err == nil && v >= 0 {
+				out.Muters = v
+			}
 		case "reports", "reports_cnt_recd":
-			out.Reports, _ = strconv.Atoi(tag[1])
+			if v, err := strconv.Atoi(strings.TrimSpace(tag[1])); err == nil && v >= 0 {
+				out.Reports = v
+			}
 		case "zap_amt_recd":
-			out.ZapSatsRecd, _ = strconv.ParseInt(tag[1], 10, 64)
+			if v, err := strconv.ParseInt(strings.TrimSpace(tag[1]), 10, 64); err == nil && v >= 0 {
+				out.ZapSatsRecd = v
+			}
 		}
 	}
 	if out.SubjectPubkey == "" {
@@ -199,25 +227,28 @@ func ParseShippingOption(ev nostr.Event) (*ParsedShippingOption, error) {
 		CreatedAt:         int64(ev.CreatedAt),
 	}
 
-	var hasPrice bool
+	var hasPrice, sawD bool
 	for _, tag := range ev.Tags {
 		if len(tag) < 2 {
 			continue
 		}
 		switch tag[0] {
 		case "d":
-			out.DTag = strings.TrimSpace(tag[1])
+			if !sawD {
+				sawD = true
+				out.DTag = strings.TrimSpace(tag[1])
+			}
 		case "title":
 			out.Title = strings.TrimSpace(tag[1])
 		case "price":
-			v, err := strconv.ParseFloat(tag[1], 64)
-			if err != nil || v < 0 {
+			v, err := parseFiniteNonNegFloat(tag[1], maxNumeric18_8)
+			if err != nil {
 				return nil, fmt.Errorf("invalid shipping price")
 			}
 			hasPrice = true
 			out.BasePriceAmount = v
-			if len(tag) >= 3 && tag[2] != "" {
-				out.BasePriceCurrency = strings.ToUpper(tag[2])
+			if len(tag) >= 3 && strings.TrimSpace(tag[2]) != "" {
+				out.BasePriceCurrency = strings.ToUpper(strings.TrimSpace(tag[2]))
 			}
 		case "service":
 			svc := strings.ToLower(strings.TrimSpace(tag[1]))
@@ -240,13 +271,15 @@ func ParseShippingOption(ev nostr.Event) (*ParsedShippingOption, error) {
 			}
 		case "duration":
 			if len(tag) >= 4 {
-				minV, err1 := strconv.Atoi(tag[1])
-				maxV, err2 := strconv.Atoi(tag[2])
-				if err1 == nil && err2 == nil {
-					out.DurationMin = &minV
-					out.DurationMax = &maxV
-					out.DurationUnit = strings.ToUpper(tag[3])
+				minV, err1 := strconv.Atoi(strings.TrimSpace(tag[1]))
+				maxV, err2 := strconv.Atoi(strings.TrimSpace(tag[2]))
+				unit := strings.ToUpper(strings.TrimSpace(tag[3]))
+				if err1 != nil || err2 != nil || minV < 0 || maxV < minV || (unit != "H" && unit != "D" && unit != "W") {
+					return nil, fmt.Errorf("invalid shipping duration (expected non-negative min <= max and unit H|D|W)")
 				}
+				out.DurationMin = &minV
+				out.DurationMax = &maxV
+				out.DurationUnit = unit
 			}
 		case "location":
 			out.PickupLocation = tag[1]
@@ -283,61 +316,58 @@ func ParseProductListing(ev nostr.Event) (*ParsedProductListing, error) {
 		CreatedAt:        int64(ev.CreatedAt),
 	}
 
-	var hasPrice bool
+	var hasPrice, sawD bool
 	for idx, tag := range ev.Tags {
 		if len(tag) < 2 {
 			continue
 		}
 		switch tag[0] {
 		case "d":
-			out.DTag = strings.TrimSpace(tag[1])
+			if !sawD {
+				sawD = true
+				out.DTag = strings.TrimSpace(tag[1])
+			}
 		case "title":
 			out.Title = strings.TrimSpace(tag[1])
 		case "summary":
 			out.Summary = tag[1]
 		case "price":
-			amt, err := strconv.ParseFloat(tag[1], 64)
-			if err != nil || amt < 0 {
+			amt, err := parseFiniteNonNegFloat(tag[1], maxNumeric18_8)
+			if err != nil {
 				return nil, fmt.Errorf("invalid product price amount")
 			}
 			hasPrice = true
 			out.PriceAmount = amt
-			if len(tag) >= 3 && tag[2] != "" {
-				out.PriceCurrency = strings.ToUpper(tag[2])
+			if len(tag) >= 3 && strings.TrimSpace(tag[2]) != "" {
+				out.PriceCurrency = strings.ToUpper(strings.TrimSpace(tag[2]))
 			}
 			if len(tag) >= 4 {
 				out.PriceFrequency = tag[3]
 			}
 		case "type":
-			t := strings.ToLower(tag[1])
+			t := strings.ToLower(strings.TrimSpace(tag[1]))
 			if t == "simple" || t == "variable" || t == "variation" {
 				out.ProductType = t
 			}
 			if len(tag) >= 3 {
-				f := strings.ToLower(tag[2])
+				f := strings.ToLower(strings.TrimSpace(tag[2]))
 				if f == "digital" || f == "physical" {
 					out.ProductFormat = f
 				}
 			}
 		case "visibility":
-			v := strings.ToLower(tag[1])
+			v := strings.ToLower(strings.TrimSpace(tag[1]))
 			if v == "hidden" || v == "on-sale" || v == "pre-order" {
 				out.Visibility = v
-				if v == "hidden" {
-					out.Status = "hidden"
-				}
 			}
 		case "status":
-			s := strings.ToLower(tag[1])
+			s := strings.ToLower(strings.TrimSpace(tag[1]))
 			if s == "active" || s == "sold" || s == "draft" || s == "hidden" {
 				out.Status = s
 			}
 		case "stock", "quantity":
-			if sq, err := strconv.Atoi(tag[1]); err == nil && sq >= 0 {
+			if sq, err := strconv.Atoi(strings.TrimSpace(tag[1])); err == nil && sq >= 0 {
 				out.Stock = &sq
-				if sq == 0 {
-					out.Status = "sold"
-				}
 			}
 		case "image":
 			img := ProductImage{URL: tag[1], Order: idx}
@@ -345,7 +375,7 @@ func ParseProductListing(ev nostr.Event) (*ParsedProductListing, error) {
 				img.Dimensions = tag[2]
 			}
 			if len(tag) >= 4 {
-				if ord, err := strconv.Atoi(tag[3]); err == nil {
+				if ord, err := strconv.Atoi(strings.TrimSpace(tag[3])); err == nil {
 					img.Order = ord
 				}
 			}
@@ -355,7 +385,7 @@ func ParseProductListing(ev nostr.Event) (*ParsedProductListing, error) {
 				out.Specs[tag[1]] = tag[2]
 			}
 		case "weight":
-			if w, err := strconv.ParseFloat(tag[1], 64); err == nil {
+			if w, err := parseFiniteNonNegFloat(tag[1], maxNumeric12_4); err == nil {
 				out.WeightValue = &w
 				if len(tag) >= 3 {
 					out.WeightUnit = tag[2]
@@ -370,11 +400,17 @@ func ParseProductListing(ev nostr.Event) (*ParsedProductListing, error) {
 		case "t":
 			out.Categories = appendUniqueStr(out.Categories, strings.ToLower(strings.TrimSpace(tag[1])))
 		case "shipping_option":
-			ref := ShippingRef{Coordinate: tag[1]}
-			if len(tag) >= 3 {
-				ref.ExtraCost, _ = strconv.ParseFloat(tag[2], 64)
+			ref := ShippingRef{Coordinate: strings.TrimSpace(tag[1])}
+			if len(tag) >= 3 && strings.TrimSpace(tag[2]) != "" {
+				ec, err := parseFiniteNonNegFloat(tag[2], maxNumeric18_8)
+				if err != nil {
+					return nil, fmt.Errorf("invalid shipping_option extra_cost")
+				}
+				ref.ExtraCost = ec
 			}
-			out.ShippingRefs = append(out.ShippingRefs, ref)
+			if ref.Coordinate != "" {
+				out.ShippingRefs = append(out.ShippingRefs, ref)
+			}
 		case "a":
 			// Distinguish parent product (30402:), collection (30405:), vs legacy PR #15 offer rows
 			if len(tag) >= 4 && tag[3] == "offer" {
@@ -386,6 +422,12 @@ func ParseProductListing(ev nostr.Event) (*ParsedProductListing, error) {
 				out.CollectionCoordinates = appendUniqueStr(out.CollectionCoordinates, tag[1])
 			}
 		}
+	}
+
+	if out.Visibility == "hidden" {
+		out.Status = "hidden"
+	} else if out.Stock != nil && *out.Stock == 0 && out.Status == "active" {
+		out.Status = "sold"
 	}
 
 	if out.DTag == "" || out.Title == "" || !hasPrice {
@@ -444,13 +486,17 @@ func ParseCalendarOccurrence(ev nostr.Event) (*ParsedCalendarOccurrence, error) 
 		CreatedAt:       int64(ev.CreatedAt),
 	}
 
+	var sawD bool
 	for _, tag := range ev.Tags {
 		if len(tag) < 2 {
 			continue
 		}
 		switch tag[0] {
 		case "d":
-			out.DTag = strings.TrimSpace(tag[1])
+			if !sawD {
+				sawD = true
+				out.DTag = strings.TrimSpace(tag[1])
+			}
 		case "title", "name":
 			if out.Title == "" {
 				out.Title = strings.TrimSpace(tag[1])
@@ -510,13 +556,17 @@ func ParseEventMarket(ev nostr.Event) (*ParsedEventMarket, error) {
 	}
 
 	seenMerchants := make(map[string]struct{})
+	var sawD bool
 	for _, tag := range ev.Tags {
 		if len(tag) < 2 {
 			continue
 		}
 		switch tag[0] {
 		case "d":
-			out.DTag = strings.TrimSpace(tag[1])
+			if !sawD {
+				sawD = true
+				out.DTag = strings.TrimSpace(tag[1])
+			}
 		case "title":
 			out.Title = strings.TrimSpace(tag[1])
 		case "status":
@@ -536,16 +586,25 @@ func ParseEventMarket(ev nostr.Event) (*ParsedEventMarket, error) {
 			// PR #15 Redesign: ["collection", "<direct|split|custodial>", "<optional|required>", "<rate_bps>", "<terms>"]
 			// Legacy PR #15:   ["collection", "<optional|required>", "<rate_bps>", "<terms>"]
 			if len(tag) >= 5 && (tag[1] == "direct" || tag[1] == "split" || tag[1] == "custodial") {
-				out.CollectionMode = tag[1]
-				if tag[2] == "optional" || tag[2] == "required" {
-					out.CollectionPolicy = tag[2]
+				if tag[2] != "optional" && tag[2] != "required" {
+					return nil, fmt.Errorf("invalid collection policy %q", tag[2])
 				}
-				out.CollectionRateBPS, _ = strconv.Atoi(tag[3])
+				bps, err := strconv.Atoi(strings.TrimSpace(tag[3]))
+				if err != nil || bps < 0 || bps > 10000 {
+					return nil, fmt.Errorf("invalid collection rate_bps (must be 0..10000)")
+				}
+				out.CollectionMode = tag[1]
+				out.CollectionPolicy = tag[2]
+				out.CollectionRateBPS = bps
 				out.CollectionTerms = tag[4]
 			} else if len(tag) >= 4 && (tag[1] == "optional" || tag[1] == "required") {
+				bps, err := strconv.Atoi(strings.TrimSpace(tag[2]))
+				if err != nil || bps < 0 || bps > 10000 {
+					return nil, fmt.Errorf("invalid collection rate_bps (must be 0..10000)")
+				}
 				out.CollectionMode = "custodial"
 				out.CollectionPolicy = tag[1]
-				out.CollectionRateBPS, _ = strconv.Atoi(tag[2])
+				out.CollectionRateBPS = bps
 				out.CollectionTerms = tag[3]
 			}
 		case "merchant":
@@ -587,8 +646,10 @@ func ParseMerchantBooth(ev nostr.Event) (*ParsedMerchantBooth, error) {
 		CreatedAt:      int64(ev.CreatedAt),
 	}
 
-	seenProducts := make(map[string]struct{})
+	itemCounts := make(map[string]int)
+	var candidateOffers []ParsedBoothOffer
 	expectedPrefix := "30402:" + pk + ":"
+	var sawD bool
 
 	for _, tag := range ev.Tags {
 		if len(tag) < 2 {
@@ -596,7 +657,10 @@ func ParseMerchantBooth(ev nostr.Event) (*ParsedMerchantBooth, error) {
 		}
 		switch tag[0] {
 		case "d":
-			out.DTag = strings.TrimSpace(tag[1])
+			if !sawD {
+				sawD = true
+				out.DTag = strings.TrimSpace(tag[1])
+			}
 		case "market":
 			if strings.HasPrefix(tag[1], "30409:") {
 				out.MarketCoordinate = tag[1]
@@ -623,9 +687,15 @@ func ParseMerchantBooth(ev nostr.Event) (*ParsedMerchantBooth, error) {
 			}
 		case "collection":
 			if len(tag) >= 5 && (tag[1] == "direct" || tag[1] == "split" || tag[1] == "custodial") {
+				if tag[2] != "optional" && tag[2] != "required" {
+					return nil, fmt.Errorf("invalid booth collection policy %q", tag[2])
+				}
+				bps, err := strconv.Atoi(strings.TrimSpace(tag[3]))
+				if err != nil || bps < 0 || bps > 10000 {
+					return nil, fmt.Errorf("invalid booth collection rate_bps (must be 0..10000)")
+				}
 				out.CollectionMode = tag[1]
 				out.CollectionPolicy = tag[2]
-				bps, _ := strconv.Atoi(tag[3])
 				out.CollectionRateBPS = &bps
 				out.CollectionTerms = tag[4]
 			}
@@ -635,15 +705,15 @@ func ParseMerchantBooth(ev nostr.Event) (*ParsedMerchantBooth, error) {
 				continue
 			}
 			prodCoord := tag[1]
-			if _, dup := seenProducts[prodCoord]; dup {
+			itemCounts[prodCoord]++
+			if itemCounts[prodCoord] > 1 {
 				// Duplicate SKU rows make the affected offer unusable per spec
 				continue
 			}
-			seenProducts[prodCoord] = struct{}{}
 
 			offer := ParsedBoothOffer{ProductCoordinate: prodCoord}
 			if tag[2] != "" {
-				q, err := strconv.Atoi(tag[2])
+				q, err := strconv.Atoi(strings.TrimSpace(tag[2]))
 				if err != nil || q < 0 {
 					continue
 				}
@@ -655,8 +725,8 @@ func ParseMerchantBooth(ev nostr.Event) (*ParsedMerchantBooth, error) {
 				if len(tag) < 5 || strings.TrimSpace(tag[4]) == "" {
 					continue
 				}
-				amt, err := strconv.ParseFloat(tag[3], 64)
-				if err != nil || amt < 0 {
+				amt, err := parseFiniteNonNegFloat(tag[3], maxNumeric18_8)
+				if err != nil {
 					continue
 				}
 				offer.OverridePriceAmount = &amt
@@ -665,7 +735,13 @@ func ParseMerchantBooth(ev nostr.Event) (*ParsedMerchantBooth, error) {
 					offer.OverridePriceFrequency = tag[5]
 				}
 			}
-			out.Offers = append(out.Offers, offer)
+			candidateOffers = append(candidateOffers, offer)
+		}
+	}
+
+	for _, off := range candidateOffers {
+		if itemCounts[off.ProductCoordinate] == 1 {
+			out.Offers = append(out.Offers, off)
 		}
 	}
 
@@ -695,8 +771,16 @@ func appendUniqueStr(slice []string, val string) []string {
 	return append(slice, val)
 }
 
+func parseFiniteNonNegFloat(raw string, maxVal float64) (float64, error) {
+	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || (maxVal > 0 && v > maxVal) {
+		return 0, fmt.Errorf("invalid numeric value %q", raw)
+	}
+	return v, nil
+}
+
 func clamp01(v float64) float64 {
-	if v < 0 {
+	if math.IsNaN(v) || v < 0 {
 		return 0
 	}
 	if v > 1 {

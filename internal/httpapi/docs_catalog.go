@@ -350,9 +350,11 @@ func docsCatalog() []docsGroup {
 					Access:      "Ruleset capability placement:boost",
 					RequestBody: "JSON object {\"coordinate\":\"30402:<merchant-pubkey>:<product-d>\",\"feed_scope\":\"favorites\"}. feed_scope is optional and defaults to all.",
 					Responses: []docsResponse{
-						{Status: "200", Description: "Placement recorded"},
+						{Status: "201", Description: "Placement recorded"},
+						{Status: "400", Description: "Invalid product coordinate or request body"},
 						{Status: "402", Description: "L402 payment required"},
 						{Status: "403", Description: "Promoted placements disabled or merchant below WoT floor"},
+						{Status: "404", Description: "Active allowed product listing not found"},
 					},
 					Example:  "curl -i -X POST \"$ACE_API/placements/boost\" \\\n  -H 'Content-Type: application/json' \\\n  --data '{\"coordinate\":\"30402:<merchant-pubkey>:<product-d>\",\"feed_scope\":\"favorites\"}'",
 					Security: []string{"L402"},
@@ -369,7 +371,9 @@ func docsCatalog() []docsGroup {
 					},
 					Responses: []docsResponse{
 						{Status: "200", Description: "Payment status"},
-						{Status: "502", Description: "Malformed/unknown relay payment hash or upstream Lightning lookup failure; the error text distinguishes the cause"},
+						{Status: "400", Description: "Malformed paymentHash (expected 64-hex)"},
+						{Status: "404", Description: "Unknown payment challenge"},
+						{Status: "502", Description: "Upstream Lightning backend lookup failure"},
 						{Status: "503", Description: "Lightning payment rail unavailable"},
 					},
 					Example: "curl \"$ACE_API/payments/status/<64-hex-payment-hash>\"",
