@@ -49,12 +49,12 @@ type docsGroup struct {
 
 func docsCatalog(cfg *config.Config) []docsGroup {
 	requireUpgradeNIP98 := cfg != nil && cfg.NIP98AuthEnabled && cfg.NIP98RequireOnUpgrade
-	upgradeAuthDesc := "L402; optional X-Nostr-Auth NIP-98 ownership proof (currently optional on this deployment)"
-	upgradeSecuritySets := [][]string{{"L402"}, {"L402", "NIP98Header"}}
+	upgradeAuthDesc := "Unauthenticated or NIP-98 on initial 402 challenge; L402 (plus optional X-Nostr-Auth NIP-98) on redemption"
+	upgradeSecuritySets := [][]string{{}, {"NIP98"}, {"L402"}, {"L402", "NIP98Header"}}
 	upgradeExample := "curl -i -X POST \"$ACE_API/subscriptions/upgrade\" \\\n  -H 'Content-Type: application/json' \\\n  --data '{\"pubkey\":\"<64-hex-pubkey>\",\"tier\":\"pro\"}'\n\n# After paying the BOLT11 invoice, retry with:\n# Authorization: L402 <macaroon>:<hex-preimage>"
 	if requireUpgradeNIP98 {
-		upgradeAuthDesc = "NIP-98 required on initial 402 challenge; L402 + fresh X-Nostr-Auth NIP-98 required on redemption (enforced on this deployment)"
-		upgradeSecuritySets = [][]string{{"L402", "NIP98Header"}}
+		upgradeAuthDesc = "Pro challenge requires NIP-98; Pro redemption requires L402 + fresh X-Nostr-Auth NIP-98 (other tiers accept unsigned challenge + L402 redemption)"
+		upgradeSecuritySets = [][]string{{"NIP98"}, {"NIP98Header"}, {"L402", "NIP98Header"}, {}, {"L402"}}
 		upgradeExample = "# 1. Request invoice challenge with single-use NIP-98 signature:\ncurl -i -X POST \"$ACE_API/subscriptions/upgrade\" \\\n  -H 'Authorization: Nostr <base64-kind-27235-for-challenge>' \\\n  -H 'Content-Type: application/json' \\\n  --data '{\"pubkey\":\"<64-hex-pubkey>\",\"tier\":\"pro\"}'\n\n# 2. After paying the BOLT11 invoice, sign a fresh single-use kind:27235 event and retry with:\n# Authorization: L402 <macaroon>:<hex-preimage>\n# X-Nostr-Auth: Nostr <fresh-base64-kind-27235-for-redemption>"
 	}
 
@@ -363,20 +363,18 @@ func docsCatalog(cfg *config.Config) []docsGroup {
 						{Name: "pubkey", In: "query", Type: "string", Description: "Optional 64-hex target merchant pubkey alternative to JSON body pubkey"},
 						{Name: "tier", In: "query", Type: "string", Description: "Optional subscription tier alternative to JSON body tier (defaults to pro)"},
 					},
-					RequestBody: "{\"pubkey\": \"<64-hex merchant pubkey>\", \"tier\": \"pro\"} (pubkey is required in the JSON body unless supplied via ?pubkey= or NIP-98)",
+					RequestBody: "{\"pubkey\": \"<64-hex merchant pubkey>\", \"tier\": \"pro\"}. Target pubkey must be supplied via JSON body pubkey, ?pubkey= query parameter, NIP-98 signature, or macaroon caveat; tier precedence is JSON body tier -> ?tier= query parameter -> server default pro.",
 					RequestBodySchema: map[string]any{
-						"type":     "object",
-						"required": []string{"pubkey"},
+						"type": "object",
 						"properties": map[string]any{
 							"pubkey": map[string]any{
 								"type":        "string",
 								"pattern":     "^[0-9a-fA-F]{64}$",
-								"description": "64-character hex Nostr pubkey receiving the subscription entitlement",
+								"description": "64-character hex Nostr pubkey receiving the subscription entitlement (required unless supplied via ?pubkey=, NIP-98, or macaroon caveat)",
 							},
 							"tier": map[string]any{
 								"type":        "string",
-								"default":     "pro",
-								"description": "Purchasable tier key from the active monetization ruleset (e.g. pro, enterprise)",
+								"description": "Optional purchasable tier key from the active monetization ruleset (e.g. pro, enterprise). Overrides ?tier= when set; server defaults to pro when neither is provided.",
 							},
 						},
 					},
