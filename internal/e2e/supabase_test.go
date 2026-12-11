@@ -427,6 +427,55 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 		t.Fatalf("expected SaveEvent retry on stored winner to repair missing marketplace_listings projection")
 	}
 
+	// Verify local WebSocket replacements preserve upstream origin_relay attribution on both
+	// addressable (30402) and replaceable (0) rows in public.nostr_events.
+	importedMug := buildProductEvent(merchSK, "origin-attrib-mug", "Imported Mug v1", "22.00", "30406:"+merchPK.Hex()+":us-ca")
+	importedMug.CreatedAt = nostr.Now() - 10
+	_ = importedMug.Sign(merchSK)
+	if err := reconcile.SaveRawAndReconcile(ctx, pool, reconciler, importedMug, "wss://search.brainstorm.world"); err != nil {
+		t.Fatalf("import origin-attrib-mug failed: %v", err)
+	}
+	localMugV2 := buildProductEvent(merchSK, "origin-attrib-mug", "Imported Mug v2", "24.00", "30406:"+merchPK.Hex()+":us-ca")
+	localMugV2.CreatedAt = importedMug.CreatedAt + 5
+	_ = localMugV2.Sign(merchSK)
+	if err := store.SaveEvent(ctx, localMugV2); err != nil {
+		t.Fatalf("local replace origin-attrib-mug failed: %v", err)
+	}
+	var storedAddrID, storedAddrOrigin string
+	if err := pool.QueryRow(ctx, `SELECT id, origin_relay FROM public.nostr_events WHERE pubkey = $1 AND kind = 30402 AND d_tag = 'origin-attrib-mug'`, merchPK.Hex()).Scan(&storedAddrID, &storedAddrOrigin); err != nil {
+		t.Fatalf("query origin-attrib-mug failed: %v", err)
+	}
+	if storedAddrID != localMugV2.ID.Hex() || storedAddrOrigin != "wss://search.brainstorm.world" {
+		t.Fatalf("expected addressable local replacement to keep upstream origin_relay, got id=%s origin=%q", storedAddrID, storedAddrOrigin)
+	}
+	importedProf := nostr.Event{
+		PubKey:    buyerPK,
+		CreatedAt: nostr.Now() - 10,
+		Kind:      domain.KindProfile,
+		Content:   `{"name":"buyer-v1"}`,
+	}
+	_ = importedProf.Sign(buyerSK)
+	if err := reconcile.SaveRawAndReconcile(ctx, pool, reconciler, importedProf, "wss://search.brainstorm.world"); err != nil {
+		t.Fatalf("import buyer profile failed: %v", err)
+	}
+	localProfV2 := nostr.Event{
+		PubKey:    buyerPK,
+		CreatedAt: importedProf.CreatedAt + 5,
+		Kind:      domain.KindProfile,
+		Content:   `{"name":"buyer-v2"}`,
+	}
+	_ = localProfV2.Sign(buyerSK)
+	if err := store.SaveEvent(ctx, localProfV2); err != nil {
+		t.Fatalf("local replace buyer profile failed: %v", err)
+	}
+	var storedRepID, storedRepOrigin string
+	if err := pool.QueryRow(ctx, `SELECT id, origin_relay FROM public.nostr_events WHERE pubkey = $1 AND kind = 0`, buyerPK.Hex()).Scan(&storedRepID, &storedRepOrigin); err != nil {
+		t.Fatalf("query buyer kind:0 failed: %v", err)
+	}
+	if storedRepID != localProfV2.ID.Hex() || storedRepOrigin != "wss://search.brainstorm.world" {
+		t.Fatalf("expected replaceable local replacement to keep upstream origin_relay, got id=%s origin=%q", storedRepID, storedRepOrigin)
+	}
+
 	// Verify distinct verbatim NIP-01 addressable `d` tags (`stoneware-mug` vs ` stoneware-mug `) can be published, queried, and deleted independently
 	spacedMug := buildProductEvent(merchSK, " stoneware-mug ", "Spaced Stoneware Mug", "31.00", "30406:"+merchPK.Hex()+":us-ca")
 	if err := wsClient.Publish(ctx, spacedMug); err != nil {

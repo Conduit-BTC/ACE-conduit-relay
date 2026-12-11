@@ -38,7 +38,8 @@ func SaveRawAndReconcile(ctx context.Context, db *pgxpool.Pool, r *Reconciler, e
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 				ON CONFLICT (kind, pubkey, d_tag) WHERE (kind >= 30000 AND kind < 40000)
 				DO UPDATE SET id = EXCLUDED.id, created_at = EXCLUDED.created_at, tags = EXCLUDED.tags,
-				              tag_values = EXCLUDED.tag_values, content = EXCLUDED.content, sig = EXCLUDED.sig, origin_relay = EXCLUDED.origin_relay
+				              tag_values = EXCLUDED.tag_values, content = EXCLUDED.content, sig = EXCLUDED.sig,
+				              origin_relay = CASE WHEN EXCLUDED.origin_relay = 'conduit' THEN public.nostr_events.origin_relay ELSE EXCLUDED.origin_relay END
 				WHERE EXCLUDED.created_at > public.nostr_events.created_at
 				   OR (EXCLUDED.created_at = public.nostr_events.created_at AND EXCLUDED.id < public.nostr_events.id)`,
 				ev.ID.Hex(), ev.PubKey.Hex(), int64(ev.CreatedAt), int(ev.Kind), dTag, tagsJSON, nonNilSlice(tagVals), ev.Content, sigHex, originRelay)
@@ -49,7 +50,8 @@ func SaveRawAndReconcile(ctx context.Context, db *pgxpool.Pool, r *Reconciler, e
 				VALUES ($1, $2, $3, $4, '', $5, $6, $7, $8, $9)
 				ON CONFLICT (kind, pubkey) WHERE (kind IN (0, 3) OR (kind >= 10000 AND kind < 20000))
 				DO UPDATE SET id = EXCLUDED.id, created_at = EXCLUDED.created_at, tags = EXCLUDED.tags,
-				              tag_values = EXCLUDED.tag_values, content = EXCLUDED.content, sig = EXCLUDED.sig, origin_relay = EXCLUDED.origin_relay
+				              tag_values = EXCLUDED.tag_values, content = EXCLUDED.content, sig = EXCLUDED.sig,
+				              origin_relay = CASE WHEN EXCLUDED.origin_relay = 'conduit' THEN public.nostr_events.origin_relay ELSE EXCLUDED.origin_relay END
 				WHERE EXCLUDED.created_at > public.nostr_events.created_at
 				   OR (EXCLUDED.created_at = public.nostr_events.created_at AND EXCLUDED.id < public.nostr_events.id)`,
 				ev.ID.Hex(), ev.PubKey.Hex(), int64(ev.CreatedAt), int(ev.Kind), tagsJSON, nonNilSlice(tagVals), ev.Content, sigHex, originRelay)
