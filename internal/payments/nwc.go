@@ -11,7 +11,7 @@ import (
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip04"
 	"fiatjaf.com/nostr/nip44"
-	"github.com/conduit-market/newrelay/internal/domain"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
 )
 
 // NWCProvider implements NIP-47 Nostr Wallet Connect (`make_invoice` and `lookup_invoice`)

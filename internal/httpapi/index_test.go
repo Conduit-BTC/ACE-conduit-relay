@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
-	"github.com/conduit-market/newrelay/internal/config"
-	relaypkg "github.com/conduit-market/newrelay/internal/relay"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
+	relaypkg "github.com/Conduit-BTC/ACE-conduit-relay/internal/relay"
 )
 
 func testIndexConfig() *config.Config {

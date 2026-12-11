@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/conduit-market/newrelay/internal/config"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )

@@ -4,7 +4,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/conduit-market/newrelay/internal/config"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
 )
 
 type docsParam struct {

@@ -14,10 +14,10 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
-	"github.com/conduit-market/newrelay/internal/config"
-	"github.com/conduit-market/newrelay/internal/payments"
-	relaypkg "github.com/conduit-market/newrelay/internal/relay"
-	"github.com/conduit-market/newrelay/internal/rules"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/payments"
+	relaypkg "github.com/Conduit-BTC/ACE-conduit-relay/internal/relay"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/rules"
 )
 
 type stubRouterLightning struct {

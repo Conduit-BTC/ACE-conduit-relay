@@ -6,9 +6,9 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/conduit-market/newrelay/internal/config"
-	"github.com/conduit-market/newrelay/internal/relay"
-	"github.com/conduit-market/newrelay/internal/security"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/relay"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/security"
 )
 
 type docsPageData struct {

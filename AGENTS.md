@@ -4,7 +4,7 @@
 - **Compile all packages**: `go build ./...`
 - **Static analysis**: `go vet ./...`
 - **Unit & race tests**: `go test -v -race ./...`
-- **Live Supabase + Brainstorm E2E suite**: `CONDUIT_LIVE_SUPABASE_TEST=1 go test -v -race ./internal -run TestLiveSupabaseFullStack`
+- **Live Supabase + Brainstorm E2E suite**: `CONDUIT_LIVE_SUPABASE_TEST=1 go test -v -race ./internal/e2e -run TestLiveSupabaseFullStack`
 - **Build binary**: `make build` (outputs `bin/conduit-relay`)
 
 ## Supabase Workflow

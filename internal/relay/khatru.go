@@ -12,11 +12,11 @@ import (
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/khatru"
 	"fiatjaf.com/nostr/khatru/policies"
-	"github.com/conduit-market/newrelay/internal/brainstorm"
-	"github.com/conduit-market/newrelay/internal/config"
-	"github.com/conduit-market/newrelay/internal/contextvm"
-	"github.com/conduit-market/newrelay/internal/domain"
-	"github.com/conduit-market/newrelay/internal/security"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/brainstorm"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/contextvm"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/security"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 

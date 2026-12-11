@@ -1,4 +1,4 @@
-package internal_test
+package e2e_test
 
 import (
 	"bytes"
@@ -18,15 +18,16 @@ import (
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip44"
-	"github.com/conduit-market/newrelay/internal/brainstorm"
-	"github.com/conduit-market/newrelay/internal/config"
-	"github.com/conduit-market/newrelay/internal/contextvm"
-	"github.com/conduit-market/newrelay/internal/db"
-	"github.com/conduit-market/newrelay/internal/domain"
-	"github.com/conduit-market/newrelay/internal/httpapi"
-	"github.com/conduit-market/newrelay/internal/payments"
-	"github.com/conduit-market/newrelay/internal/relay"
-	"github.com/conduit-market/newrelay/internal/rules"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/brainstorm"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/contextvm"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/db"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/httpapi"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/payments"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/reconcile"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/relay"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/rules"
 	"github.com/joho/godotenv"
 )
 
@@ -70,7 +71,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	if os.Getenv("CONDUIT_LIVE_SUPABASE_TEST") != "1" {
 		t.Skip("skipping live Supabase E2E test; set CONDUIT_LIVE_SUPABASE_TEST=1 to run")
 	}
-	_ = godotenv.Load("../.env")
+	_ = godotenv.Load("../../.env")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -101,7 +102,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	cfg.NIP42AuthMode = "giftwrap"
 	cfg.NIP98AuthEnabled = true
 	cfg.PaymentRateLimitPerMin = 60
-	cfg.MonetizationRulesPath = "../config/monetization_rules.json"
+	cfg.MonetizationRulesPath = "../../config/monetization_rules.json"
 	cfg.ContextVMEnabled = true
 	cfg.ContextVMAnnounceRelays = nil
 
@@ -128,7 +129,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 		_, _ = pool.Exec(cleanCtx, `DELETE FROM public.profiles WHERE pubkey = ANY($1)`, testPKs)
 	})
 
-	reconciler := brainstorm.NewReconciler(cfg, pool)
+	reconciler := reconcile.NewReconciler(cfg, pool)
 	bsSvc := brainstorm.NewService(cfg, pool, reconciler)
 	store := relay.NewPostgresStore(pool, reconciler)
 	lnMock := &liveTestLightning{}
@@ -147,9 +148,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 		CtxVM: ctxVM,
 		Rules: rulesEng,
 	})
-	khatruRelay.Router().Handle("/api/", apiRouter)
-
-	ts := httptest.NewServer(khatruRelay)
+	ts := httptest.NewServer(httpapi.WrapRelayMux(khatruRelay, apiRouter))
 	defer ts.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
@@ -426,6 +425,55 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	_ = pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM public.marketplace_listings WHERE coordinate = $1)`, "30402:"+merchPK.Hex()+":espresso-cup").Scan(&repairedExists)
 	if !repairedExists {
 		t.Fatalf("expected SaveEvent retry on stored winner to repair missing marketplace_listings projection")
+	}
+
+	// Verify local WebSocket replacements preserve upstream origin_relay attribution on both
+	// addressable (30402) and replaceable (0) rows in public.nostr_events.
+	importedMug := buildProductEvent(merchSK, "origin-attrib-mug", "Imported Mug v1", "22.00", "30406:"+merchPK.Hex()+":us-ca")
+	importedMug.CreatedAt = nostr.Now() - 10
+	_ = importedMug.Sign(merchSK)
+	if err := reconcile.SaveRawAndReconcile(ctx, pool, reconciler, importedMug, "wss://search.brainstorm.world"); err != nil {
+		t.Fatalf("import origin-attrib-mug failed: %v", err)
+	}
+	localMugV2 := buildProductEvent(merchSK, "origin-attrib-mug", "Imported Mug v2", "24.00", "30406:"+merchPK.Hex()+":us-ca")
+	localMugV2.CreatedAt = importedMug.CreatedAt + 5
+	_ = localMugV2.Sign(merchSK)
+	if err := store.SaveEvent(ctx, localMugV2); err != nil {
+		t.Fatalf("local replace origin-attrib-mug failed: %v", err)
+	}
+	var storedAddrID, storedAddrOrigin string
+	if err := pool.QueryRow(ctx, `SELECT id, origin_relay FROM public.nostr_events WHERE pubkey = $1 AND kind = 30402 AND d_tag = 'origin-attrib-mug'`, merchPK.Hex()).Scan(&storedAddrID, &storedAddrOrigin); err != nil {
+		t.Fatalf("query origin-attrib-mug failed: %v", err)
+	}
+	if storedAddrID != localMugV2.ID.Hex() || storedAddrOrigin != "wss://search.brainstorm.world" {
+		t.Fatalf("expected addressable local replacement to keep upstream origin_relay, got id=%s origin=%q", storedAddrID, storedAddrOrigin)
+	}
+	importedProf := nostr.Event{
+		PubKey:    buyerPK,
+		CreatedAt: nostr.Now() - 10,
+		Kind:      domain.KindProfile,
+		Content:   `{"name":"buyer-v1"}`,
+	}
+	_ = importedProf.Sign(buyerSK)
+	if err := reconcile.SaveRawAndReconcile(ctx, pool, reconciler, importedProf, "wss://search.brainstorm.world"); err != nil {
+		t.Fatalf("import buyer profile failed: %v", err)
+	}
+	localProfV2 := nostr.Event{
+		PubKey:    buyerPK,
+		CreatedAt: importedProf.CreatedAt + 5,
+		Kind:      domain.KindProfile,
+		Content:   `{"name":"buyer-v2"}`,
+	}
+	_ = localProfV2.Sign(buyerSK)
+	if err := store.SaveEvent(ctx, localProfV2); err != nil {
+		t.Fatalf("local replace buyer profile failed: %v", err)
+	}
+	var storedRepID, storedRepOrigin string
+	if err := pool.QueryRow(ctx, `SELECT id, origin_relay FROM public.nostr_events WHERE pubkey = $1 AND kind = 0`, buyerPK.Hex()).Scan(&storedRepID, &storedRepOrigin); err != nil {
+		t.Fatalf("query buyer kind:0 failed: %v", err)
+	}
+	if storedRepID != localProfV2.ID.Hex() || storedRepOrigin != "wss://search.brainstorm.world" {
+		t.Fatalf("expected replaceable local replacement to keep upstream origin_relay, got id=%s origin=%q", storedRepID, storedRepOrigin)
 	}
 
 	// Verify distinct verbatim NIP-01 addressable `d` tags (`stoneware-mug` vs ` stoneware-mug `) can be published, queried, and deleted independently

@@ -8,18 +8,16 @@ import (
 	"strings"
 
 	"fiatjaf.com/nostr"
-	"github.com/conduit-market/newrelay/internal/brainstorm"
-	"github.com/conduit-market/newrelay/internal/domain"
-	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/reconcile"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type PostgresStore struct {
 	db         *pgxpool.Pool
-	reconciler *brainstorm.Reconciler
+	reconciler *reconcile.Reconciler
 }
 
-func NewPostgresStore(db *pgxpool.Pool, reconciler *brainstorm.Reconciler) *PostgresStore {
+func NewPostgresStore(db *pgxpool.Pool, reconciler *reconcile.Reconciler) *PostgresStore {
 	return &PostgresStore{db: db, reconciler: reconciler}
 }
 
@@ -27,86 +25,7 @@ func (s *PostgresStore) SaveEvent(ctx context.Context, ev nostr.Event) error {
 	if s == nil || s.db == nil {
 		return nil
 	}
-	if s.reconciler != nil && s.reconciler.IsEventTombstoned(ctx, ev) {
-		return nil
-	}
-
-	dTag, tagVals := domain.ExtractIndexedTagValues(ev.Tags)
-	tagsJSONBytes, _ := json.Marshal(ev.Tags)
-	tagsJSON := string(tagsJSONBytes)
-	sigHex := nostr.HexEncodeToString(ev.Sig[:])
-
-	var cmdTag pgconn.CommandTag
-	var err error
-	switch {
-	case ev.Kind >= 30000 && ev.Kind < 40000:
-		cmdTag, err = s.db.Exec(ctx, `
-			INSERT INTO public.nostr_events (id, pubkey, created_at, kind, d_tag, tags, tag_values, content, sig, origin_relay)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'conduit')
-			ON CONFLICT (kind, pubkey, d_tag) WHERE (kind >= 30000 AND kind < 40000)
-			DO UPDATE SET id = EXCLUDED.id, created_at = EXCLUDED.created_at, tags = EXCLUDED.tags,
-			              tag_values = EXCLUDED.tag_values, content = EXCLUDED.content, sig = EXCLUDED.sig
-			WHERE EXCLUDED.created_at > public.nostr_events.created_at
-			   OR (EXCLUDED.created_at = public.nostr_events.created_at AND EXCLUDED.id < public.nostr_events.id)`,
-			ev.ID.Hex(), ev.PubKey.Hex(), int64(ev.CreatedAt), int(ev.Kind), dTag, tagsJSON, ensureSlice(tagVals), ev.Content, sigHex)
-
-	case ev.Kind == 0 || ev.Kind == 3 || (ev.Kind >= 10000 && ev.Kind < 20000):
-		cmdTag, err = s.db.Exec(ctx, `
-			INSERT INTO public.nostr_events (id, pubkey, created_at, kind, d_tag, tags, tag_values, content, sig, origin_relay)
-			VALUES ($1, $2, $3, $4, '', $5, $6, $7, $8, 'conduit')
-			ON CONFLICT (kind, pubkey) WHERE (kind IN (0, 3) OR (kind >= 10000 AND kind < 20000))
-			DO UPDATE SET id = EXCLUDED.id, created_at = EXCLUDED.created_at, tags = EXCLUDED.tags,
-			              tag_values = EXCLUDED.tag_values, content = EXCLUDED.content, sig = EXCLUDED.sig
-			WHERE EXCLUDED.created_at > public.nostr_events.created_at
-			   OR (EXCLUDED.created_at = public.nostr_events.created_at AND EXCLUDED.id < public.nostr_events.id)`,
-			ev.ID.Hex(), ev.PubKey.Hex(), int64(ev.CreatedAt), int(ev.Kind), tagsJSON, ensureSlice(tagVals), ev.Content, sigHex)
-
-	default:
-		cmdTag, err = s.db.Exec(ctx, `
-			INSERT INTO public.nostr_events (id, pubkey, created_at, kind, d_tag, tags, tag_values, content, sig, origin_relay)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'conduit')
-			ON CONFLICT (id) DO NOTHING`,
-			ev.ID.Hex(), ev.PubKey.Hex(), int64(ev.CreatedAt), int(ev.Kind), dTag, tagsJSON, ensureSlice(tagVals), ev.Content, sigHex)
-	}
-	if err != nil {
-		return err
-	}
-	// Only reconcile into domain/social tables when a new/newer event won storage OR when retrying
-	// an idempotent replaceable/addressable winner whose previous projection attempt may have failed
-	// (prevents duplicate-replay inflation on reactions/comments/zaps and blocks stale older revisions).
-	if cmdTag.RowsAffected() == 0 && ev.Kind != domain.KindDeletion {
-		if !s.isCurrentStoredWinner(ctx, ev, dTag) {
-			return nil
-		}
-	}
-
-	if s.reconciler != nil {
-		return s.reconciler.IngestEvent(ctx, ev, "conduit")
-	}
-	return nil
-}
-
-func (s *PostgresStore) isCurrentStoredWinner(ctx context.Context, ev nostr.Event, dTag string) bool {
-	switch {
-	case ev.Kind >= 30000 && ev.Kind < 40000:
-		var storedID string
-		err := s.db.QueryRow(ctx, `
-			SELECT id FROM public.nostr_events
-			WHERE kind = $1 AND pubkey = $2 AND d_tag = $3`,
-			int(ev.Kind), ev.PubKey.Hex(), dTag).Scan(&storedID)
-		return err == nil && storedID == ev.ID.Hex()
-	case ev.Kind == 0 || ev.Kind == 3 || (ev.Kind >= 10000 && ev.Kind < 20000):
-		var storedID string
-		err := s.db.QueryRow(ctx, `
-			SELECT id FROM public.nostr_events
-			WHERE kind = $1 AND pubkey = $2`,
-			int(ev.Kind), ev.PubKey.Hex()).Scan(&storedID)
-		return err == nil && storedID == ev.ID.Hex()
-	case ev.Kind == domain.KindLabel:
-		return true
-	default:
-		return false
-	}
+	return reconcile.SaveRawAndReconcile(ctx, s.db, s.reconciler, ev, "conduit")
 }
 
 func (s *PostgresStore) DeleteByID(ctx context.Context, id nostr.ID) error {
@@ -227,11 +146,4 @@ func buildFilterSQL(selectClause string, filter nostr.Filter, includeOrderAndLim
 		q += " ORDER BY created_at DESC LIMIT " + nextArg(limit)
 	}
 	return q, args
-}
-
-func ensureSlice(s []string) []string {
-	if s == nil {
-		return []string{}
-	}
-	return s
 }

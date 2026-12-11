@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/conduit-market/newrelay/internal/config"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
 )
 
 func TestDocsHandlerServesSelfHostedAPIReference(t *testing.T) {

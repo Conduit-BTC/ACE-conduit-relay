@@ -4,7 +4,7 @@ import (
 	_ "embed"
 	"net/http"
 
-	"github.com/conduit-market/newrelay/internal/security"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/security"
 )
 
 //go:embed logo.svg

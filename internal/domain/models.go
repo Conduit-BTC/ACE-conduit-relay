@@ -17,13 +17,10 @@ const (
 	KindBlossomServerList nostr.Kind = 10063
 	KindCtxVMServer       nostr.Kind = 11316
 	KindCtxVMToolsList    nostr.Kind = 11317
-	KindNIP42Auth         nostr.Kind = 22242
-	KindNIP47Info         nostr.Kind = 13194
 	KindNIP47Request      nostr.Kind = 23194
 	KindNIP47Response     nostr.Kind = 23195
 	KindCtxVMEphemeral    nostr.Kind = 25910
 	KindNIP98HTTPAuth     nostr.Kind = 27235
-	KindAppSpecificData   nostr.Kind = 30078
 	KindNIP85UserAssert   nostr.Kind = 30382
 	KindProductListing    nostr.Kind = 30402
 	KindProductCollection nostr.Kind = 30405

@@ -11,7 +11,8 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
-	"github.com/conduit-market/newrelay/internal/config"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/db"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -571,7 +572,7 @@ func (e *Engine) ApplyProductPlacement(
 // category or `product_format` (`digital` | `physical`) filter on scoped/custom feeds.
 func (e *Engine) ApplyProductPlacementWithFilters(
 	ctx context.Context,
-	db *pgxpool.Pool,
+	dbPool *pgxpool.Pool,
 	feedScope string,
 	organicCards []map[string]any,
 	country string,
@@ -584,7 +585,7 @@ func (e *Engine) ApplyProductPlacementWithFilters(
 			c["placement"] = "organic"
 		}
 	}
-	if !pl.PromotedSlots.Enabled || pl.PromotedSlots.MaxSlots <= 0 || db == nil {
+	if !pl.PromotedSlots.Enabled || pl.PromotedSlots.MaxSlots <= 0 || dbPool == nil {
 		return organicCards
 	}
 
@@ -609,7 +610,7 @@ func (e *Engine) ApplyProductPlacementWithFilters(
 		}
 	}
 
-	rows, err := db.Query(ctx, `
+	rows, err := dbPool.Query(ctx, `
 		SELECT pp.target_coordinate
 		FROM public.paid_placements pp
 		JOIN public.marketplace_listings ml ON ml.coordinate = pp.target_coordinate
@@ -619,12 +620,7 @@ func (e *Engine) ApplyProductPlacementWithFilters(
 		  AND pp.expires_at > NOW()
 		  AND pp.target_coordinate IS NOT NULL
 		  AND (pp.feed_scope = 'all' OR pp.feed_scope = $1)
-		  AND ml.status = 'active'
-		  AND ml.visibility <> 'hidden'
-		  AND ml.policy_status = 'allowed'
-		  AND p.policy_status = 'allowed'
-		  AND p.wot_score >= $2
-		  AND ($3 = '' OR '*' = ANY(ml.shippable_countries) OR $3 = ANY(ml.shippable_countries) OR cardinality(ml.shippable_countries) = 0)
+		  AND `+db.EligibleListingWhereSQL("$2", "$3")+`
 		  AND ($4 = '' OR $4 = ANY(ml.categories))
 		  AND ($5 = '' OR ml.product_format = $5)
 		ORDER BY pp.priority_order ASC, pp.boost_multiplier DESC
@@ -644,7 +640,7 @@ func (e *Engine) ApplyProductPlacementWithFilters(
 
 	// Hydrate only promoted items whose merchant satisfies `min_wot_for_placement`, `policy_status = 'allowed'`,
 	// and any active shopper country / category / product_format constraints.
-	pRows, pErr := db.Query(ctx, `
+	pRows, pErr := dbPool.Query(ctx, `
 		SELECT ml.coordinate, ml.event_id, ml.pubkey, ml.d_tag, ml.title, ml.summary,
 		       ml.price_amount, ml.price_currency, ml.image_urls,
 		       ml.product_shopping_ready, p.merchant_shopping_ready,
@@ -652,12 +648,7 @@ func (e *Engine) ApplyProductPlacementWithFilters(
 		FROM public.marketplace_listings ml
 		JOIN public.profiles p ON p.pubkey = ml.pubkey
 		WHERE ml.coordinate = ANY($1::text[])
-		  AND ml.status = 'active'
-		  AND ml.visibility <> 'hidden'
-		  AND ml.policy_status = 'allowed'
-		  AND p.policy_status = 'allowed'
-		  AND p.wot_score >= $2
-		  AND ($3 = '' OR '*' = ANY(ml.shippable_countries) OR $3 = ANY(ml.shippable_countries) OR cardinality(ml.shippable_countries) = 0)
+		  AND `+db.EligibleListingWhereSQL("$2", "$3")+`
 		  AND ($5 = '' OR $5 = ANY(ml.categories))
 		  AND ($6 = '' OR ml.product_format = $6)
 		ORDER BY array_position($1::text[], ml.coordinate) ASC

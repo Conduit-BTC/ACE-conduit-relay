@@ -1,0 +1,15 @@
+.git
+.gitignore
+.github
+.env
+.env.*
+!.env.example
+bin/
+conduit-relay
+ace-relay
+docs/
+supabase/
+*.test
+*.out
+.DS_Store
+*.md
