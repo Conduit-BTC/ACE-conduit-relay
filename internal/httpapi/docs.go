@@ -232,7 +232,7 @@ func docsData(cfg *config.Config) docsPageData {
 		mode = "giftwrap"
 	}
 	httpBase := config.RelayHTTPBaseURL(cfg.RelayServiceURL)
-	groups := docsCatalog()
+	groups := docsCatalog(cfg)
 	endpointCount := 0
 	for _, group := range groups {
 		endpointCount += len(group.Endpoints)
@@ -286,7 +286,7 @@ func NewDocsHandler(cfg *config.Config) http.Handler {
 func buildOpenAPIDocument(cfg *config.Config) map[string]any {
 	httpBase := config.RelayHTTPBaseURL(cfg.RelayServiceURL)
 	paths := make(map[string]any)
-	for _, group := range docsCatalog() {
+	for _, group := range docsCatalog(cfg) {
 		for _, endpoint := range group.Endpoints {
 			apiPath := strings.TrimPrefix(endpoint.Path, "/api/v1")
 			if apiPath == "" {
@@ -306,7 +306,7 @@ func buildOpenAPIDocument(cfg *config.Config) map[string]any {
 						schemaType = "string"
 					}
 					schema := map[string]any{"type": schemaType}
-					if len(p.Enum) > 0 {
+					if p.Enum != nil && len(p.Enum) > 0 {
 						schema["enum"] = p.Enum
 					}
 					params = append(params, map[string]any{
@@ -320,13 +320,19 @@ func buildOpenAPIDocument(cfg *config.Config) map[string]any {
 				operation["parameters"] = params
 			}
 			if endpoint.RequestBody != "" {
+				schema := endpoint.RequestBodySchema
+				if schema == nil {
+					schema = map[string]any{"type": "object"}
+				}
+				mediaType := map[string]any{"schema": schema}
+				if endpoint.RequestBodyExample != nil {
+					mediaType["example"] = endpoint.RequestBodyExample
+				}
 				operation["requestBody"] = map[string]any{
-					"required":    true,
+					"required":    !endpoint.RequestBodyOptional,
 					"description": endpoint.RequestBody,
 					"content": map[string]any{
-						"application/json": map[string]any{
-							"schema": map[string]any{"type": "object"},
-						},
+						"application/json": mediaType,
 					},
 				}
 			}
@@ -345,7 +351,17 @@ func buildOpenAPIDocument(cfg *config.Config) map[string]any {
 				responses["200"] = map[string]any{"description": "JSON response"}
 			}
 			operation["responses"] = responses
-			if len(endpoint.Security) > 0 {
+			if len(endpoint.SecuritySets) > 0 {
+				securityRequirements := make([]map[string][]string, 0, len(endpoint.SecuritySets))
+				for _, set := range endpoint.SecuritySets {
+					req := make(map[string][]string, len(set))
+					for _, scheme := range set {
+						req[scheme] = []string{}
+					}
+					securityRequirements = append(securityRequirements, req)
+				}
+				operation["security"] = securityRequirements
+			} else if len(endpoint.Security) > 0 {
 				securityRequirements := make([]map[string][]string, 0, len(endpoint.Security))
 				for _, scheme := range endpoint.Security {
 					securityRequirements = append(securityRequirements, map[string][]string{scheme: {}})
@@ -379,7 +395,13 @@ func buildOpenAPIDocument(cfg *config.Config) map[string]any {
 					"type":        "apiKey",
 					"in":          "header",
 					"name":        "Authorization",
-					"description": "Nostr <base64-kind-27235>; X-Nostr-Auth is also accepted. Signed events are single-use.",
+					"description": "Nostr <base64-kind-27235> for endpoints where Authorization is not carrying an L402 token. Signed events are single-use.",
+				},
+				"NIP98Header": map[string]any{
+					"type":        "apiKey",
+					"in":          "header",
+					"name":        "X-Nostr-Auth",
+					"description": "Nostr <base64-kind-27235> co-existing alongside Authorization: L402 <macaroon>:<preimage>. Each HTTP request requires a fresh single-use signature.",
 				},
 				"L402": map[string]any{
 					"type":        "apiKey",
