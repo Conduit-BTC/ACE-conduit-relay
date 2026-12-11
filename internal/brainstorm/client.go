@@ -12,10 +12,11 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
-	"github.com/conduit-market/newrelay/internal/config"
-	"github.com/conduit-market/newrelay/internal/domain"
-	"github.com/conduit-market/newrelay/internal/security"
-	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/db"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/reconcile"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/security"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -50,12 +51,12 @@ type relayHealth struct {
 type Service struct {
 	cfg        *config.Config
 	db         *pgxpool.Pool
-	reconciler *Reconciler
+	reconciler *reconcile.Reconciler
 	mu         sync.RWMutex
 	breaker    map[string]*relayHealth
 }
 
-func NewService(cfg *config.Config, db *pgxpool.Pool, reconciler *Reconciler) *Service {
+func NewService(cfg *config.Config, db *pgxpool.Pool, reconciler *reconcile.Reconciler) *Service {
 	return &Service{
 		cfg:        cfg,
 		db:         db,
@@ -63,8 +64,6 @@ func NewService(cfg *config.Config, db *pgxpool.Pool, reconciler *Reconciler) *S
 		breaker:    make(map[string]*relayHealth),
 	}
 }
-
-func (s *Service) Reconciler() *Reconciler { return s.reconciler }
 
 // BuildBrainstormNIP50Query formats a NIP-50 search string using Brainstorm's SearchOverTrust grammar:
 // `<query> observer:<64-hex> sort:rank` (see NosFabrica/vespa-relay & search.brainstorm.world).
@@ -408,92 +407,7 @@ func (s *Service) queryBrainstormLive(ctx context.Context, req SearchRequest) ([
 }
 
 func (s *Service) persistRawAndReconcile(ctx context.Context, ev nostr.Event, originRelay string) error {
-	if s.reconciler != nil {
-		if ev.Kind == domain.KindNIP85UserAssert && !s.reconciler.IsTrustedAssertionSigner(ev) {
-			return fmt.Errorf("untrusted NIP-85 assertion signer %s", ev.PubKey.Hex())
-		}
-		if s.reconciler.IsEventTombstoned(ctx, ev) {
-			return nil
-		}
-	}
-
-	if s.db != nil {
-		dTag, tagVals := domain.ExtractIndexedTagValues(ev.Tags)
-		tagsJSON := marshalJSONStr(ev.Tags)
-		sigHex := nostr.HexEncodeToString(ev.Sig[:])
-
-		var cmdTag pgconn.CommandTag
-		var dbErr error
-		if ev.Kind >= 30000 && ev.Kind < 40000 {
-			cmdTag, dbErr = s.db.Exec(ctx, `
-				INSERT INTO public.nostr_events (id, pubkey, created_at, kind, d_tag, tags, tag_values, content, sig, origin_relay)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-				ON CONFLICT (kind, pubkey, d_tag) WHERE (kind >= 30000 AND kind < 40000)
-				DO UPDATE SET id = EXCLUDED.id, created_at = EXCLUDED.created_at, tags = EXCLUDED.tags,
-				              tag_values = EXCLUDED.tag_values, content = EXCLUDED.content, sig = EXCLUDED.sig, origin_relay = EXCLUDED.origin_relay
-				WHERE EXCLUDED.created_at > public.nostr_events.created_at
-				   OR (EXCLUDED.created_at = public.nostr_events.created_at AND EXCLUDED.id < public.nostr_events.id)`,
-				ev.ID.Hex(), ev.PubKey.Hex(), int64(ev.CreatedAt), int(ev.Kind), dTag, tagsJSON, nonNilSlice(tagVals), ev.Content, sigHex, originRelay)
-		} else if ev.Kind == 0 || ev.Kind == 3 || (ev.Kind >= 10000 && ev.Kind < 20000) {
-			cmdTag, dbErr = s.db.Exec(ctx, `
-				INSERT INTO public.nostr_events (id, pubkey, created_at, kind, d_tag, tags, tag_values, content, sig, origin_relay)
-				VALUES ($1, $2, $3, $4, '', $5, $6, $7, $8, $9)
-				ON CONFLICT (kind, pubkey) WHERE (kind IN (0, 3) OR (kind >= 10000 AND kind < 20000))
-				DO UPDATE SET id = EXCLUDED.id, created_at = EXCLUDED.created_at, tags = EXCLUDED.tags,
-				              tag_values = EXCLUDED.tag_values, content = EXCLUDED.content, sig = EXCLUDED.sig, origin_relay = EXCLUDED.origin_relay
-				WHERE EXCLUDED.created_at > public.nostr_events.created_at
-				   OR (EXCLUDED.created_at = public.nostr_events.created_at AND EXCLUDED.id < public.nostr_events.id)`,
-				ev.ID.Hex(), ev.PubKey.Hex(), int64(ev.CreatedAt), int(ev.Kind), tagsJSON, nonNilSlice(tagVals), ev.Content, sigHex, originRelay)
-		} else {
-			cmdTag, dbErr = s.db.Exec(ctx, `
-				INSERT INTO public.nostr_events (id, pubkey, created_at, kind, d_tag, tags, tag_values, content, sig, origin_relay)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-				ON CONFLICT (id) DO NOTHING`,
-				ev.ID.Hex(), ev.PubKey.Hex(), int64(ev.CreatedAt), int(ev.Kind), dTag, tagsJSON, nonNilSlice(tagVals), ev.Content, sigHex, originRelay)
-		}
-		if dbErr != nil {
-			return dbErr
-		}
-		if cmdTag.RowsAffected() == 0 && ev.Kind != domain.KindDeletion {
-			if !s.isCurrentStoredWinner(ctx, ev, dTag) {
-				return nil
-			}
-		}
-	}
-	if s.reconciler != nil {
-		return s.reconciler.IngestEvent(ctx, ev, originRelay)
-	}
-	return nil
-}
-
-// isCurrentStoredWinner determines whether an unchanged raw `nostr_events` write (`RowsAffected() == 0`)
-// should still run idempotent domain reconciliation — repairing any unfinished projection from an
-// earlier interrupted attempt while still blocking stale older revisions and non-idempotent counter replays.
-func (s *Service) isCurrentStoredWinner(ctx context.Context, ev nostr.Event, dTag string) bool {
-	if s.db == nil {
-		return false
-	}
-	switch {
-	case ev.Kind >= 30000 && ev.Kind < 40000:
-		var storedID string
-		err := s.db.QueryRow(ctx, `
-			SELECT id FROM public.nostr_events
-			WHERE kind = $1 AND pubkey = $2 AND d_tag = $3`,
-			int(ev.Kind), ev.PubKey.Hex(), dTag).Scan(&storedID)
-		return err == nil && storedID == ev.ID.Hex()
-	case ev.Kind == 0 || ev.Kind == 3 || (ev.Kind >= 10000 && ev.Kind < 20000):
-		var storedID string
-		err := s.db.QueryRow(ctx, `
-			SELECT id FROM public.nostr_events
-			WHERE kind = $1 AND pubkey = $2`,
-			int(ev.Kind), ev.PubKey.Hex()).Scan(&storedID)
-		return err == nil && storedID == ev.ID.Hex()
-	case ev.Kind == domain.KindLabel:
-		return true
-	default:
-		// Reactions, comments, and zaps increment aggregate counters in `social_signals` and must not replay
-		return false
-	}
+	return reconcile.SaveRawAndReconcile(ctx, s.db, s.reconciler, ev, originRelay)
 }
 
 func (s *Service) saveCacheAndBuildResult(ctx context.Context, qHash string, req SearchRequest, events []nostr.Event, sourceRelay string) *SearchResult {
@@ -622,15 +536,10 @@ func (s *Service) localPostgresFallback(ctx context.Context, req SearchRequest) 
 			SELECT ml.coordinate, ml.event_id, ml.pubkey, ml.raw_event
 			FROM public.marketplace_listings ml
 			JOIN public.profiles p ON p.pubkey = ml.pubkey
-			WHERE ml.status = 'active'
-			  AND ml.visibility <> 'hidden'
-			  AND ml.policy_status = 'allowed'
-			  AND p.policy_status = 'allowed'
-			  AND p.wot_score >= $1
+			WHERE `+db.EligibleListingWhereSQL("$1", "$5")+`
 			  AND ($2 = '' OR ml.search_tsv @@ websearch_to_tsquery('english', $2) OR ml.title ILIKE '%' || $7 || '%' ESCAPE '\')
 			  AND ($3 = '' OR $3 = ANY(ml.categories))
 			  AND ($4 = '' OR ml.pubkey = $4)
-			  AND ($5 = '' OR '*' = ANY(ml.shippable_countries) OR $5 = ANY(ml.shippable_countries) OR cardinality(ml.shippable_countries) = 0)
 			  AND ($8 = '' OR ml.product_format = $8)
 			ORDER BY
 			  (p.merchant_shopping_ready AND ml.product_shopping_ready) DESC,
@@ -824,4 +733,28 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func nonNilSlice(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+func appendUnique(slice []string, val string) []string {
+	for _, existing := range slice {
+		if existing == val {
+			return slice
+		}
+	}
+	return append(slice, val)
+}
+
+func marshalJSONStr(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil || len(b) == 0 {
+		return "{}"
+	}
+	return string(b)
 }

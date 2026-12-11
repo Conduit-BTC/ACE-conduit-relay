@@ -11,14 +11,15 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/conduit-market/newrelay/internal/brainstorm"
-	"github.com/conduit-market/newrelay/internal/config"
-	"github.com/conduit-market/newrelay/internal/contextvm"
-	"github.com/conduit-market/newrelay/internal/db"
-	"github.com/conduit-market/newrelay/internal/httpapi"
-	"github.com/conduit-market/newrelay/internal/payments"
-	"github.com/conduit-market/newrelay/internal/relay"
-	"github.com/conduit-market/newrelay/internal/rules"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/brainstorm"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/contextvm"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/db"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/httpapi"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/payments"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/reconcile"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/relay"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/rules"
 )
 
 func main() {
@@ -39,7 +40,7 @@ func main() {
 	}
 	defer pool.Close()
 
-	reconciler := brainstorm.NewReconciler(cfg, pool)
+	reconciler := reconcile.NewReconciler(cfg, pool)
 	bsService := brainstorm.NewService(cfg, pool, reconciler)
 	store := relay.NewPostgresStore(pool, reconciler)
 	rulesEngine := rules.NewEngine(cfg)
@@ -71,7 +72,6 @@ func main() {
 		Rules: rulesEngine,
 	})
 	mux := khatruRelay.Router()
-	mux.Handle("/api/", apiRouter)
 	mux.Handle("/docs/", httpapi.NewDocsHandler(cfg))
 	mux.Handle("/favicon.svg", httpapi.NewFaviconHandler())
 	mux.Handle("/favicon.ico", httpapi.NewFaviconHandler())

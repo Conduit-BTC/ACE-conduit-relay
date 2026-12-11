@@ -4,7 +4,7 @@ import (
 	"sort"
 
 	"fiatjaf.com/nostr"
-	"github.com/conduit-market/newrelay/internal/domain"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
 )
 
 type MarketplaceKindInfo struct {

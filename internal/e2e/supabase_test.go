@@ -1,4 +1,4 @@
-package internal_test
+package e2e_test
 
 import (
 	"bytes"
@@ -18,15 +18,16 @@ import (
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip44"
-	"github.com/conduit-market/newrelay/internal/brainstorm"
-	"github.com/conduit-market/newrelay/internal/config"
-	"github.com/conduit-market/newrelay/internal/contextvm"
-	"github.com/conduit-market/newrelay/internal/db"
-	"github.com/conduit-market/newrelay/internal/domain"
-	"github.com/conduit-market/newrelay/internal/httpapi"
-	"github.com/conduit-market/newrelay/internal/payments"
-	"github.com/conduit-market/newrelay/internal/relay"
-	"github.com/conduit-market/newrelay/internal/rules"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/brainstorm"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/contextvm"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/db"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/httpapi"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/payments"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/reconcile"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/relay"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/rules"
 	"github.com/joho/godotenv"
 )
 
@@ -70,7 +71,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	if os.Getenv("CONDUIT_LIVE_SUPABASE_TEST") != "1" {
 		t.Skip("skipping live Supabase E2E test; set CONDUIT_LIVE_SUPABASE_TEST=1 to run")
 	}
-	_ = godotenv.Load("../.env")
+	_ = godotenv.Load("../../.env")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -101,7 +102,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	cfg.NIP42AuthMode = "giftwrap"
 	cfg.NIP98AuthEnabled = true
 	cfg.PaymentRateLimitPerMin = 60
-	cfg.MonetizationRulesPath = "../config/monetization_rules.json"
+	cfg.MonetizationRulesPath = "../../config/monetization_rules.json"
 	cfg.ContextVMEnabled = true
 	cfg.ContextVMAnnounceRelays = nil
 
@@ -128,7 +129,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 		_, _ = pool.Exec(cleanCtx, `DELETE FROM public.profiles WHERE pubkey = ANY($1)`, testPKs)
 	})
 
-	reconciler := brainstorm.NewReconciler(cfg, pool)
+	reconciler := reconcile.NewReconciler(cfg, pool)
 	bsSvc := brainstorm.NewService(cfg, pool, reconciler)
 	store := relay.NewPostgresStore(pool, reconciler)
 	lnMock := &liveTestLightning{}
@@ -147,9 +148,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 		CtxVM: ctxVM,
 		Rules: rulesEng,
 	})
-	khatruRelay.Router().Handle("/api/", apiRouter)
-
-	ts := httptest.NewServer(khatruRelay)
+	ts := httptest.NewServer(httpapi.WrapRelayMux(khatruRelay, apiRouter))
 	defer ts.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")

@@ -17,9 +17,9 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
-	"github.com/conduit-market/newrelay/internal/config"
-	"github.com/conduit-market/newrelay/internal/domain"
-	"github.com/conduit-market/newrelay/internal/security"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/security"
 )
 
 type ctxKey string

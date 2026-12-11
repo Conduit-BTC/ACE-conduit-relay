@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
-	"github.com/conduit-market/newrelay/internal/auth"
-	"github.com/conduit-market/newrelay/internal/config"
-	"github.com/conduit-market/newrelay/internal/security"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/auth"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/security"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"gopkg.in/macaroon.v2"
 )

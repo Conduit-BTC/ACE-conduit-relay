@@ -4,22 +4,25 @@
 
 ```text
 ACE-conduit-relay/
+├── .github/workflows/ci.yml         # CI build, vet, race tests & Docker build check
 ├── cmd/conduit-relay/main.go        # HTTP/WS server entrypoint, background workers & graceful shutdown
 ├── config/monetization_rules.json   # Configurable JSON ruleset for tiers, paid feeds, redaction & placement
 ├── internal/
 │   ├── auth/                        # NIP-98 HTTP Auth (single-use anti-replay, SHA-256 payload, X-Nostr-Auth)
-│   ├── brainstorm/                  # Brainstorm NIP-50/85 sync, circuit breaker, reconciliation & 4-tier cache
+│   ├── brainstorm/                  # Brainstorm NIP-50/85 sync, circuit breaker & 4-tier cache
 │   ├── config/                      # Environment loader (.env toggles for NIP-42, NIP-98, LNBits/NWC, limits)
 │   ├── contextvm/                   # CEP-6 discovery (11316/11317) & CEP-8 paid MCP over Nostr (25910 NIP-44)
-│   ├── db/                          # Supabase Supavisor (:6543) pgxpool in QueryExecModeSimpleProtocol
+│   ├── db/                          # Supabase Supavisor (:6543) pgxpool & shared SQL eligibility predicates
 │   ├── domain/                      # Updated NIP-99 (30402/30406) & PR #15 3-Layer Event Markets parsers
-│   ├── httpapi/                     # Chi REST router (/api/v1/*), ruleset gates & geo-IP location resolver
+│   ├── e2e/                         # Opt-in live Supabase + Brainstorm full-stack E2E suite
+│   ├── httpapi/                     # Chi REST router (/api/v1/*), ruleset gates, feeds, payments & geo-IP resolver
 │   ├── payments/                    # LNBits + NWC (NIP-47) providers & atomic single-use L402 Macaroon service
+│   ├── reconcile/                   # Shared raw event persistence & domain projection reconcilers
 │   ├── relay/                       # Khatru WebSocket hooks, NIP-42 modes, kind allowlist & Postgres EventStore
 │   ├── rules/                       # Hot-reloadable JSON Monetization, Entitlement & Placement Ruleset Engine
 │   └── security/                    # Trusted-proxy CIDR IP extractor, token-bucket limiters, PoW & ReplayGuard
 └── supabase/
-    ├── migrations/                  # 5 ordered PostgreSQL 17 migrations (tables, indexes, triggers, RLS)
+    ├── migrations/                  # 6 ordered PostgreSQL 17 migrations (tables, indexes, triggers, RLS)
     └── seed.sql                     # Predefined Brainstorm category feeds
 ```
 

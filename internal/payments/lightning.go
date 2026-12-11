@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/conduit-market/newrelay/internal/config"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
 )
 
 type InvoiceResult struct {

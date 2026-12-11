@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
-	"github.com/conduit-market/newrelay/internal/config"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
 )
 
 type mockLightning struct {

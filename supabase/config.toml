@@ -1,4 +1,4 @@
-project_id = "conduit-newrelay"
+project_id = "ace-conduit-relay"
 
 [api]
 enabled = true

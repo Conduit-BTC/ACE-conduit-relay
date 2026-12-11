@@ -28,7 +28,7 @@
 supabase login
 supabase link --project-ref <YOUR_PROJECT_REF>
 
-# Push all 5 ordered SQL migrations and seed predefined Brainstorm category feeds
+# Push all 6 ordered SQL migrations and seed predefined Brainstorm category feeds
 supabase db push --linked
 supabase db query --linked -f supabase/seed.sql
 

@@ -1,4 +1,4 @@
-module github.com/conduit-market/newrelay
+module github.com/Conduit-BTC/ACE-conduit-relay
 
 go 1.27.1
 
