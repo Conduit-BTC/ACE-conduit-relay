@@ -180,7 +180,7 @@ func TestDocsOpenAPIDocument(t *testing.T) {
 		}
 	}
 
-	// Verify NIP98_REQUIRE_ON_UPGRADE=true models combined L402 + NIP98Header (X-Nostr-Auth) security
+	// Verify NIP98_REQUIRE_ON_UPGRADE=true models both NIP-98 challenge and combined L402 + NIP98Header redemption
 	cfgStrictUpgrade := testIndexConfig()
 	cfgStrictUpgrade.NIP98RequireOnUpgrade = true
 	strictRR := httptest.NewRecorder()
@@ -191,12 +191,19 @@ func TestDocsOpenAPIDocument(t *testing.T) {
 	}
 	strictUpgrade := strictDoc["paths"].(map[string]any)["/subscriptions/upgrade"].(map[string]any)["post"].(map[string]any)
 	strictSec := strictUpgrade["security"].([]any)
-	if len(strictSec) != 1 {
-		t.Fatalf("expected single combined security requirement when NIP98_REQUIRE_ON_UPGRADE=true, got %+v", strictSec)
+	if len(strictSec) != 3 {
+		t.Fatalf("expected NIP98, NIP98Header, and L402+NIP98Header security alternatives when NIP98_REQUIRE_ON_UPGRADE=true, got %+v", strictSec)
 	}
-	secObj := strictSec[0].(map[string]any)
+	secObj := strictSec[2].(map[string]any)
 	if secObj["L402"] == nil || secObj["NIP98Header"] == nil {
 		t.Fatalf("expected combined L402 + NIP98Header security requirement, got %+v", secObj)
+	}
+	if upSchema["required"] != nil {
+		t.Fatalf("expected upgrade body schema not to reject valid tier-only bodies when pubkey is in query/NIP-98, got %+v", upSchema["required"])
+	}
+	tierProp := upProps["tier"].(map[string]any)
+	if tierProp["default"] != nil {
+		t.Fatalf("expected upgrade body tier property not to set default that overrides ?tier= query param")
 	}
 
 	if strings.Contains(rr.Body.String(), "github.com") || strings.Contains(rr.Body.String(), ":3334") {

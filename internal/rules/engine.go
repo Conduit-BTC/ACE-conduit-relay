@@ -564,6 +564,20 @@ func (e *Engine) ApplyProductPlacement(
 	organicCards []map[string]any,
 	country string,
 ) []map[string]any {
+	return e.ApplyProductPlacementWithFilters(ctx, db, feedScope, organicCards, country, "", "")
+}
+
+// ApplyProductPlacementWithFilters additionally constrains promoted slots to match any active
+// category or `product_format` (`digital` | `physical`) filter on scoped/custom feeds.
+func (e *Engine) ApplyProductPlacementWithFilters(
+	ctx context.Context,
+	db *pgxpool.Pool,
+	feedScope string,
+	organicCards []map[string]any,
+	country string,
+	category string,
+	productFormat string,
+) []map[string]any {
 	pl := e.Placement()
 	for _, c := range organicCards {
 		if _, ok := c["placement"]; !ok {
@@ -610,7 +624,14 @@ func (e *Engine) ApplyProductPlacement(
 		return organicCards
 	}
 
-	// Hydrate only promoted items whose merchant satisfies `min_wot_for_placement` & `policy_status = 'allowed'`
+	catLower := strings.ToLower(strings.TrimSpace(category))
+	fmtLower := strings.ToLower(strings.TrimSpace(productFormat))
+	if fmtLower != "digital" && fmtLower != "physical" {
+		fmtLower = ""
+	}
+
+	// Hydrate only promoted items whose merchant satisfies `min_wot_for_placement`, `policy_status = 'allowed'`,
+	// and any active shopper country / category / product_format constraints.
 	pRows, pErr := db.Query(ctx, `
 		SELECT ml.coordinate, ml.event_id, ml.pubkey, ml.d_tag, ml.title, ml.summary,
 		       ml.price_amount, ml.price_currency, ml.image_urls,
@@ -625,8 +646,10 @@ func (e *Engine) ApplyProductPlacement(
 		  AND p.policy_status = 'allowed'
 		  AND p.wot_score >= $2
 		  AND ($3 = '' OR '*' = ANY(ml.shippable_countries) OR $3 = ANY(ml.shippable_countries) OR cardinality(ml.shippable_countries) = 0)
+		  AND ($5 = '' OR $5 = ANY(ml.categories))
+		  AND ($6 = '' OR ml.product_format = $6)
 		ORDER BY array_position($1::text[], ml.coordinate) ASC
-		LIMIT $4`, targetCoords, pl.MinWoTForPlacement, country, pl.PromotedSlots.MaxSlots)
+		LIMIT $4`, targetCoords, pl.MinWoTForPlacement, country, pl.PromotedSlots.MaxSlots, catLower, fmtLower)
 	if pErr != nil {
 		return organicCards
 	}

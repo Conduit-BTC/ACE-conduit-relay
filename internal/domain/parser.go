@@ -35,29 +35,23 @@ func ComputeEventTermsHash(startTS, endTS int64, location, collectionMode, colle
 }
 
 // ExtractIndexedTagValues builds 'key:value' tokens for single-letter indexable NIP-01 tags ('a', 'd', 'e', 'p', 't', 'g', 'k').
+// Per NIP-01, the first `d` tag value is preserved verbatim as the addressable event's identifier.
 func ExtractIndexedTagValues(tags nostr.Tags) (dTag string, indexed []string) {
 	seen := make(map[string]struct{})
 	var sawD bool
-	addToken := func(tok string) {
-		if _, ok := seen[tok]; !ok {
-			seen[tok] = struct{}{}
-			indexed = append(indexed, tok)
-		}
-	}
 	for _, t := range tags {
 		if len(t) < 2 {
 			continue
 		}
 		if t[0] == "d" && !sawD {
 			sawD = true
-			dTag = strings.TrimSpace(t[1])
+			dTag = t[1]
 		}
 		if len(t[0]) == 1 {
-			addToken(t[0] + ":" + t[1])
-			if t[0] == "d" {
-				if trimmed := strings.TrimSpace(t[1]); trimmed != t[1] {
-					addToken("d:" + trimmed)
-				}
+			tok := t[0] + ":" + t[1]
+			if _, ok := seen[tok]; !ok {
+				seen[tok] = struct{}{}
+				indexed = append(indexed, tok)
 			}
 		}
 	}
@@ -236,7 +230,7 @@ func ParseShippingOption(ev nostr.Event) (*ParsedShippingOption, error) {
 		case "d":
 			if !sawD {
 				sawD = true
-				out.DTag = strings.TrimSpace(tag[1])
+				out.DTag = tag[1]
 			}
 		case "title":
 			out.Title = strings.TrimSpace(tag[1])
@@ -290,7 +284,7 @@ func ParseShippingOption(ev nostr.Event) (*ParsedShippingOption, error) {
 		}
 	}
 
-	if out.DTag == "" || out.Title == "" || !hasPrice {
+	if strings.TrimSpace(out.DTag) == "" || out.Title == "" || !hasPrice {
 		return nil, fmt.Errorf("kind:30406 requires d, title, and price tags")
 	}
 	out.Coordinate = fmt.Sprintf("30406:%s:%s", pk, out.DTag)
@@ -325,7 +319,7 @@ func ParseProductListing(ev nostr.Event) (*ParsedProductListing, error) {
 		case "d":
 			if !sawD {
 				sawD = true
-				out.DTag = strings.TrimSpace(tag[1])
+				out.DTag = tag[1]
 			}
 		case "title":
 			out.Title = strings.TrimSpace(tag[1])
@@ -400,7 +394,7 @@ func ParseProductListing(ev nostr.Event) (*ParsedProductListing, error) {
 		case "t":
 			out.Categories = appendUniqueStr(out.Categories, strings.ToLower(strings.TrimSpace(tag[1])))
 		case "shipping_option":
-			ref := ShippingRef{Coordinate: strings.TrimSpace(tag[1])}
+			ref := ShippingRef{Coordinate: tag[1]}
 			if len(tag) >= 3 && strings.TrimSpace(tag[2]) != "" {
 				ec, err := parseFiniteNonNegFloat(tag[2], maxNumeric18_8)
 				if err != nil {
@@ -408,7 +402,7 @@ func ParseProductListing(ev nostr.Event) (*ParsedProductListing, error) {
 				}
 				ref.ExtraCost = ec
 			}
-			if ref.Coordinate != "" {
+			if strings.TrimSpace(ref.Coordinate) != "" {
 				out.ShippingRefs = append(out.ShippingRefs, ref)
 			}
 		case "a":
@@ -430,7 +424,7 @@ func ParseProductListing(ev nostr.Event) (*ParsedProductListing, error) {
 		out.Status = "sold"
 	}
 
-	if out.DTag == "" || out.Title == "" || !hasPrice {
+	if strings.TrimSpace(out.DTag) == "" || out.Title == "" || !hasPrice {
 		return nil, fmt.Errorf("kind:30402 requires d, title, and price tags")
 	}
 
@@ -495,7 +489,7 @@ func ParseCalendarOccurrence(ev nostr.Event) (*ParsedCalendarOccurrence, error) 
 		case "d":
 			if !sawD {
 				sawD = true
-				out.DTag = strings.TrimSpace(tag[1])
+				out.DTag = tag[1]
 			}
 		case "title", "name":
 			if out.Title == "" {
@@ -528,7 +522,7 @@ func ParseCalendarOccurrence(ev nostr.Event) (*ParsedCalendarOccurrence, error) 
 		}
 	}
 
-	if out.DTag == "" || out.Title == "" {
+	if strings.TrimSpace(out.DTag) == "" || out.Title == "" {
 		return nil, fmt.Errorf("calendar event requires d and title/name")
 	}
 	if ev.Kind == KindCalendarTime && (out.StartTS == nil || out.EndTS == nil || *out.EndTS <= *out.StartTS) {
@@ -565,7 +559,7 @@ func ParseEventMarket(ev nostr.Event) (*ParsedEventMarket, error) {
 		case "d":
 			if !sawD {
 				sawD = true
-				out.DTag = strings.TrimSpace(tag[1])
+				out.DTag = tag[1]
 			}
 		case "title":
 			out.Title = strings.TrimSpace(tag[1])
@@ -626,7 +620,7 @@ func ParseEventMarket(ev nostr.Event) (*ParsedEventMarket, error) {
 		}
 	}
 
-	if out.DTag == "" || out.Title == "" || out.ScheduleCoordinate == "" {
+	if strings.TrimSpace(out.DTag) == "" || out.Title == "" || out.ScheduleCoordinate == "" {
 		return nil, fmt.Errorf("kind:30409 requires d, title, and schedule reference")
 	}
 	out.Coordinate = fmt.Sprintf("30409:%s:%s", pk, out.DTag)
@@ -659,7 +653,7 @@ func ParseMerchantBooth(ev nostr.Event) (*ParsedMerchantBooth, error) {
 		case "d":
 			if !sawD {
 				sawD = true
-				out.DTag = strings.TrimSpace(tag[1])
+				out.DTag = tag[1]
 			}
 		case "market":
 			if strings.HasPrefix(tag[1], "30409:") {
@@ -745,7 +739,7 @@ func ParseMerchantBooth(ev nostr.Event) (*ParsedMerchantBooth, error) {
 		}
 	}
 
-	if out.DTag == "" || out.MarketCoordinate == "" || out.OccurrenceCoordinate == "" || out.TermsHash == "" {
+	if strings.TrimSpace(out.DTag) == "" || out.MarketCoordinate == "" || out.OccurrenceCoordinate == "" || out.TermsHash == "" {
 		return nil, fmt.Errorf("kind:30410 requires d, market, occurrence, and 64-hex terms_hash")
 	}
 	out.Coordinate = fmt.Sprintf("30410:%s:%s", pk, out.DTag)

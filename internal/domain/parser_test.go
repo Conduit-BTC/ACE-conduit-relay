@@ -125,7 +125,8 @@ func TestParserHardening_FirstDTagDuplicateBoothSKUAndNumericBounds(t *testing.T
 	sk := nostr.Generate()
 	pk := nostr.GetPublicKey(sk)
 
-	// 1. Multiple "d" tags must pick the FIRST "d" tag identically across ExtractIndexedTagValues and ParseProductListing
+	// 1. Multiple "d" tags must pick the FIRST "d" tag verbatim across ExtractIndexedTagValues and ParseProductListing,
+	//    and " existing-d " must remain distinct from "existing-d" per NIP-01 addressable identity
 	multiDEv := nostr.Event{
 		PubKey:    pk,
 		CreatedAt: nostr.Now(),
@@ -145,8 +146,15 @@ func TestParserHardening_FirstDTagDuplicateBoothSKUAndNumericBounds(t *testing.T
 	if err != nil {
 		t.Fatalf("unexpected ParseProductListing error: %v", err)
 	}
-	if idxD != "existing-d" || parsed.DTag != "existing-d" {
-		t.Fatalf("d-tag mismatch: indexed=%q parsed=%q", idxD, parsed.DTag)
+	if idxD != " existing-d " || parsed.DTag != " existing-d " {
+		t.Fatalf("expected verbatim first d-tag \" existing-d \", got indexed=%q parsed=%q", idxD, parsed.DTag)
+	}
+	cleanDEv := multiDEv
+	cleanDEv.Tags = nostr.Tags{{"d", "existing-d"}, {"title", "Mug"}, {"price", "10", "SAT"}}
+	_ = cleanDEv.Sign(sk)
+	parsedClean, err := ParseProductListing(cleanDEv)
+	if err != nil || parsedClean.Coordinate == parsed.Coordinate {
+		t.Fatalf("expected whitespace-distinct d-tags to produce distinct coordinates: %q vs %q", parsed.Coordinate, parsedClean.Coordinate)
 	}
 	if parsed.Status != "hidden" {
 		t.Fatalf("expected visibility=hidden to force status=hidden regardless of tag order, got %q", parsed.Status)

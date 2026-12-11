@@ -26,6 +26,7 @@ import (
 	"github.com/conduit-market/newrelay/internal/httpapi"
 	"github.com/conduit-market/newrelay/internal/payments"
 	"github.com/conduit-market/newrelay/internal/relay"
+	"github.com/conduit-market/newrelay/internal/rules"
 	"github.com/joho/godotenv"
 )
 
@@ -130,7 +131,9 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	store := relay.NewPostgresStore(pool, reconciler)
 	lnMock := &liveTestLightning{}
 	l402Svc := payments.NewL402Service(cfg, pool, lnMock)
+	rulesEng := rules.NewEngine(cfg)
 	ctxVM := contextvm.NewServer(cfg, pool, bsSvc, l402Svc)
+	ctxVM.SetRulesEngine(rulesEng)
 	khatruRelay := relay.NewKhatruRelay(cfg, pool, store, bsSvc, ctxVM)
 
 	apiRouter := httpapi.NewRouter(httpapi.Dependencies{
@@ -140,6 +143,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 		BS:    bsSvc,
 		L402:  l402Svc,
 		CtxVM: ctxVM,
+		Rules: rulesEng,
 	})
 	khatruRelay.Router().Handle("/api/", apiRouter)
 
@@ -335,11 +339,40 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	}
 	replayResp.Body.Close()
 
-	// Now 3rd product succeeds under Pro tier (even when referencing an out-of-order 30406 shipping option)!
+	// Publish a pickup-only physical listing (no shipping_option refs) BEFORE out-of-order 30406 backfill
+	// to verify refreshMerchantShippingDerivedState handles empty/non-array shipping_option_refs cleanly!
+	pickupPlatter := nostr.Event{
+		PubKey:    merchPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindProductListing,
+		Tags: nostr.Tags{
+			{"d", "pickup-platter"},
+			{"title", "Kiln-Side Pickup Platter"},
+			{"type", "simple", "physical"},
+			{"price", "60.00", "USD"},
+			{"stock", "4"},
+			{"image", "https://blossom.conduit.market/platter.jpg", "1024x1024", "0"},
+			{"weight", "900", "g"},
+			{"location", "Austin Studio"},
+			{"t", "ceramics"},
+		},
+		Content: "Local pickup platter",
+	}
+	_ = pickupPlatter.Sign(merchSK)
+	if err := wsClient.Publish(ctx, pickupPlatter); err != nil {
+		t.Fatalf("publish pickup-only listing failed: %v", err)
+	}
+
+	// Now out-of-order product succeeds under Pro tier (even when referencing a not-yet-published 30406 shipping option)!
 	teapotOutOrder := buildProductEvent(merchSK, "woodfired-teapot", "Wood-Fired Teapot", "95.00", "30406:"+merchPK.Hex()+":de-express")
 	if err := wsClient.Publish(ctx, teapotOutOrder); err != nil {
-		t.Fatalf("expected 3rd product to succeed after Pro upgrade, got %v", err)
+		t.Fatalf("expected product to succeed after Pro upgrade, got %v", err)
 	}
+	// Before de-express arrives, unresolved shipping_option must NOT make woodfired-teapot appear to JP shoppers!
+	if containsCoord(getJSONMap(t, ts.URL+"/api/v1/feeds/favorites?country=JP&limit=48")["products"], "30402:"+merchPK.Hex()+":woodfired-teapot") {
+		t.Fatalf("unresolved shipping_option reference must not broaden visibility to JP")
+	}
+
 	// Publish the referenced kind:30406 shipping option AFTER the product -> backfill MUST populate DE geo-fulfillment!
 	deShipEv := nostr.Event{
 		PubKey:    merchPK,
@@ -363,6 +396,47 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 		t.Fatalf("expected out-of-order kind:30406 backfill to make woodfired-teapot discoverable for DE shoppers")
 	}
 
+	// Deleting de-express via NIP-09 MUST remove DE shipping coverage WITHOUT broadening visibility to JP!
+	delDeShip := nostr.Event{
+		PubKey:    merchPK,
+		CreatedAt: deShipEv.CreatedAt + 1,
+		Kind:      domain.KindDeletion,
+		Tags:      nostr.Tags{{"e", deShipEv.ID.Hex()}},
+	}
+	_ = delDeShip.Sign(merchSK)
+	if err := wsClient.Publish(ctx, delDeShip); err != nil {
+		t.Fatalf("delete de-express kind:30406 failed: %v", err)
+	}
+	if containsCoord(getJSONMap(t, ts.URL+"/api/v1/feeds/favorites?country=JP&limit=48")["products"], "30402:"+merchPK.Hex()+":woodfired-teapot") {
+		t.Fatalf("SECURITY/LOGIC FAILURE: deleting DE shipping option broadened woodfired-teapot visibility to JP")
+	}
+	if containsCoord(getJSONMap(t, ts.URL+"/api/v1/feeds/favorites?country=DE&limit=48")["products"], "30402:"+merchPK.Hex()+":woodfired-teapot") {
+		t.Fatalf("expected deleted DE shipping option to stop matching DE shoppers")
+	}
+
+	// Verify unfinished reconciliation recovery: if a winning raw nostr_events row exists without its marketplace_listings
+	// projection, re-saving the same winning event MUST repair the missing marketplace_listings row!
+	_, _ = pool.Exec(ctx, `DELETE FROM public.marketplace_listings WHERE coordinate = $1`, "30402:"+merchPK.Hex()+":espresso-cup")
+	if err := store.SaveEvent(ctx, mug2); err != nil {
+		t.Fatalf("re-save mug2 winner failed: %v", err)
+	}
+	var repairedExists bool
+	_ = pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM public.marketplace_listings WHERE coordinate = $1)`, "30402:"+merchPK.Hex()+":espresso-cup").Scan(&repairedExists)
+	if !repairedExists {
+		t.Fatalf("expected SaveEvent retry on stored winner to repair missing marketplace_listings projection")
+	}
+
+	// Verify distinct verbatim NIP-01 addressable `d` tags (`stoneware-mug` vs ` stoneware-mug `) do not overwrite each other
+	spacedMug := buildProductEvent(merchSK, " stoneware-mug ", "Spaced Stoneware Mug", "31.00", "30406:"+merchPK.Hex()+":us-ca")
+	if err := wsClient.Publish(ctx, spacedMug); err != nil {
+		t.Fatalf("publish whitespace-distinct d-tag listing failed: %v", err)
+	}
+	var distinctMugCount int
+	_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.nostr_events WHERE pubkey = $1 AND kind = 30402 AND d_tag IN ('stoneware-mug', ' stoneware-mug ')`, merchPK.Hex()).Scan(&distinctMugCount)
+	if distinctMugCount != 2 {
+		t.Fatalf("expected 2 distinct raw addressable events for 'stoneware-mug' and ' stoneware-mug ', got %d", distinctMugCount)
+	}
+
 	// Verify JSON Monetization Ruleset:
 	// (a) Unpaid caller hitting /api/v1/feeds/custom/verified_ready gets freemium_preview with merchant_wot_score redacted
 	previewCustom := getJSONMap(t, ts.URL+"/api/v1/feeds/custom/verified_ready?country=US")
@@ -375,6 +449,28 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 			t.Fatalf("expected merchant_wot_score to be redacted in unpaid freemium preview")
 		}
 	}
+
+	// Verify format-filtered custom search + promoted slot format filtering + per-tier subscriber boost SQL
+	snapRules, _ := rulesEng.Snapshot()
+	snapRules.Placement.EnableSubscriberPlacementBoost = true
+	snapRules.Placement.PromotedSlots.Enabled = true
+	snapRules.Placement.PromotedSlots.PinnedCoordinates = []string{"30402:" + merchPK.Hex() + ":stoneware-mug"}
+	rulesBytes, _ := json.Marshal(snapRules)
+	_ = rulesEng.LoadFromJSON(rulesBytes, "test_override")
+
+	digitalCustom := getJSONMap(t, ts.URL+"/api/v1/feeds/custom/verified_ready?q=mug&format=digital&country=US")
+	if containsCoord(digitalCustom["products"], "30402:"+merchPK.Hex()+":stoneware-mug") {
+		t.Fatalf("expected promoted physical stoneware-mug NOT to leak into format=digital custom feed")
+	}
+	physicalCustom := getJSONMap(t, ts.URL+"/api/v1/feeds/custom/verified_ready?q=Kiln-Side&format=physical&country=US")
+	if !containsCoord(physicalCustom["products"], "30402:"+merchPK.Hex()+":pickup-platter") {
+		t.Fatalf("expected format=physical custom search to find local pickup-platter")
+	}
+	favBoosted := getJSONMap(t, ts.URL+"/api/v1/feeds/favorites?country=US&limit=48")
+	if !containsCoord(favBoosted["products"], "30402:"+merchPK.Hex()+":stoneware-mug") {
+		t.Fatalf("expected subscriber-boosted queryWeightedProducts to succeed under SimpleProtocol")
+	}
+	_ = rulesEng.LoadFromFile(cfg.MonetizationRulesPath)
 
 	// (b) Active Pro subscriber (merchPK) authenticating via NIP-98 bypasses per-call L402 on /pro/wot/export & /feeds/custom/verified_ready!
 	wotSubURL := ts.URL + "/api/v1/pro/wot/export?limit=10"

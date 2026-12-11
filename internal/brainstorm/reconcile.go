@@ -149,7 +149,8 @@ func (r *Reconciler) ReconcileDeletion(ctx context.Context, ev nostr.Event) erro
 			if kErr != nil || kindNum < 30000 || kindNum >= 40000 {
 				continue
 			}
-			dPart := strings.TrimSpace(parts[2])
+			// Preserve the addressable `d` identifier verbatim per NIP-01 so `mug` and ` mug ` remain distinct
+			dPart := parts[2]
 			coord := fmt.Sprintf("%d:%s:%s", kindNum, pk, dPart)
 
 			_, _ = r.db.Exec(ctx, `
@@ -418,27 +419,50 @@ func (r *Reconciler) refreshMerchantShippingDerivedState(ctx context.Context, me
 
 	_, _ = r.db.Exec(ctx, `
 		UPDATE public.marketplace_listings ml
-		SET shippable_countries = COALESCE((
-		        SELECT array_agg(DISTINCT c ORDER BY c)
-		        FROM jsonb_array_elements(ml.shipping_option_refs) AS ref
-		        JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
-		        CROSS JOIN LATERAL unnest(so.countries) AS c
-		    ), '{}'::text[]),
+		SET shippable_countries = CASE
+		        WHEN NOT EXISTS (
+		            SELECT 1
+		            FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
+		            JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
+		        ) THEN ARRAY['__NONE__']::text[]
+		        WHEN EXISTS (
+		            SELECT 1
+		            FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
+		            JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
+		            WHERE cardinality(so.countries) = 0
+		        ) THEN ARRAY['*']::text[]
+		        ELSE COALESCE((
+		            SELECT array_agg(DISTINCT c ORDER BY c)
+		            FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
+		            JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
+		            CROSS JOIN LATERAL unnest(so.countries) AS c
+		        ), ARRAY['__NONE__']::text[])
+		    END,
 		    shippable_regions = COALESCE((
 		        SELECT array_agg(DISTINCT rg ORDER BY rg)
-		        FROM jsonb_array_elements(ml.shipping_option_refs) AS ref
+		        FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
 		        JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
 		        CROSS JOIN LATERAL unnest(so.regions) AS rg
 		    ), '{}'::text[]),
 		    supports_pickup = EXISTS (
 		        SELECT 1
-		        FROM jsonb_array_elements(ml.shipping_option_refs) AS ref
+		        FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
 		        JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
 		        WHERE so.service = 'pickup'
+		    ),
+		    has_valid_fulfillment = (
+		        (ml.location IS NOT NULL AND ml.location <> '')
+		        OR EXISTS (
+		            SELECT 1
+		            FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
+		            JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
+		        )
 		    )
 		WHERE ml.pubkey = $1
 		  AND ml.product_format = 'physical'
-		  AND jsonb_array_length(ml.shipping_option_refs) > 0`, merchantPubkey)
+		  AND CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array'
+		           THEN jsonb_array_length(ml.shipping_option_refs) > 0
+		           ELSE FALSE END`, merchantPubkey)
 }
 
 func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, originRelay string) error {
@@ -464,6 +488,8 @@ func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, origi
 		for _, ref := range pl.ShippingRefs {
 			coords = append(coords, ref.Coordinate)
 		}
+		var matchedOptions int
+		var hasUnrestrictedOption bool
 		rows, qErr := r.db.Query(ctx, `
 			SELECT service, countries, regions
 			FROM public.shipping_options
@@ -473,8 +499,12 @@ func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, origi
 				var svc string
 				var cs, rs []string
 				if rows.Scan(&svc, &cs, &rs) == nil {
+					matchedOptions++
 					if svc == "pickup" {
 						supportsPickup = true
+					}
+					if len(cs) == 0 {
+						hasUnrestrictedOption = true
 					}
 					for _, c := range cs {
 						shipCountries = appendUnique(shipCountries, c)
@@ -486,12 +516,26 @@ func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, origi
 			}
 			rows.Close()
 		}
+		if hasUnrestrictedOption {
+			shipCountries = []string{"*"}
+		} else if matchedOptions == 0 {
+			// Distinguish unresolved/deleted shipping_option references from unrestricted worldwide delivery
+			shipCountries = []string{"__NONE__"}
+		}
 	}
 
+	imgs := pl.Images
+	if imgs == nil {
+		imgs = []domain.ProductImage{}
+	}
+	shipRefs := pl.ShippingRefs
+	if shipRefs == nil {
+		shipRefs = []domain.ShippingRef{}
+	}
 	rawJSON := marshalJSONStr(ev)
-	imagesJSON := marshalJSONStr(pl.Images)
+	imagesJSON := marshalJSONStr(imgs)
 	specsJSON := marshalJSONStr(pl.Specs)
-	shipRefsJSON := marshalJSONStr(pl.ShippingRefs)
+	shipRefsJSON := marshalJSONStr(shipRefs)
 	policyStatus, policyReason := r.evaluatePolicy(pl.Title, pl.Summary, pl.Content)
 
 	_, err = r.db.Exec(ctx, `
@@ -627,8 +671,12 @@ func (r *Reconciler) ReconcileEventMarket(ctx context.Context, ev nostr.Event) e
 	_, _ = r.db.Exec(ctx, `INSERT INTO public.profiles (pubkey, active_listing_cap) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
 		em.OrganizerPubkey, r.cfg.FreeTierListingCap)
 
+	admitted := em.AdmittedMerchants
+	if admitted == nil {
+		admitted = []domain.AdmittedMerchant{}
+	}
 	rawJSON := marshalJSONStr(ev)
-	admittedJSON := marshalJSONStr(em.AdmittedMerchants)
+	admittedJSON := marshalJSONStr(admitted)
 	policyStatus, _ := r.evaluatePolicy(em.Title, em.Description)
 
 	_, err = r.db.Exec(ctx, `

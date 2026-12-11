@@ -71,16 +71,42 @@ func (s *PostgresStore) SaveEvent(ctx context.Context, ev nostr.Event) error {
 	if err != nil {
 		return err
 	}
-	// Only reconcile into domain/social tables when a new or newer event actually won storage
-	// (prevents duplicate-replay inflation on reactions/comments/zaps and redundant SQL writes).
+	// Only reconcile into domain/social tables when a new/newer event won storage OR when retrying
+	// an idempotent replaceable/addressable winner whose previous projection attempt may have failed
+	// (prevents duplicate-replay inflation on reactions/comments/zaps and blocks stale older revisions).
 	if cmdTag.RowsAffected() == 0 && ev.Kind != domain.KindDeletion {
-		return nil
+		if !s.isCurrentStoredWinner(ctx, ev, dTag) {
+			return nil
+		}
 	}
 
 	if s.reconciler != nil {
 		return s.reconciler.IngestEvent(ctx, ev, "conduit")
 	}
 	return nil
+}
+
+func (s *PostgresStore) isCurrentStoredWinner(ctx context.Context, ev nostr.Event, dTag string) bool {
+	switch {
+	case ev.Kind >= 30000 && ev.Kind < 40000:
+		var storedID string
+		err := s.db.QueryRow(ctx, `
+			SELECT id FROM public.nostr_events
+			WHERE kind = $1 AND pubkey = $2 AND d_tag = $3`,
+			int(ev.Kind), ev.PubKey.Hex(), dTag).Scan(&storedID)
+		return err == nil && storedID == ev.ID.Hex()
+	case ev.Kind == 0 || ev.Kind == 3 || (ev.Kind >= 10000 && ev.Kind < 20000):
+		var storedID string
+		err := s.db.QueryRow(ctx, `
+			SELECT id FROM public.nostr_events
+			WHERE kind = $1 AND pubkey = $2`,
+			int(ev.Kind), ev.PubKey.Hex()).Scan(&storedID)
+		return err == nil && storedID == ev.ID.Hex()
+	case ev.Kind == domain.KindLabel:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *PostgresStore) DeleteByID(ctx context.Context, id nostr.ID) error {

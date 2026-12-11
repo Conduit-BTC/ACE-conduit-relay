@@ -372,8 +372,11 @@ func (d *Dependencies) handleSearchFeed(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if scope == "all" || scope == "products" {
-		prods := d.hydrateProductsWithFoundationRules(r.Context(), res.Coordinates, category, merchantPK, loc.Country, minWoT, limit)
-		prods = d.Rules.ApplyProductPlacement(r.Context(), d.DB, "search", prods, loc.Country)
+		prods := []map[string]any{}
+		if len(res.Coordinates) > 0 {
+			prods = d.hydrateProductsWithFoundationRules(r.Context(), res.Coordinates, category, merchantPK, loc.Country, minWoT, limit)
+		}
+		prods = d.Rules.ApplyProductPlacementWithFilters(r.Context(), d.DB, "search", prods, loc.Country, category, "")
 		if pol, ok := d.Rules.Capability("feed:search"); ok {
 			pol.Delivery.MinWoTScore = minWoT
 			isPaid, _ := r.Context().Value(paidOrEntitledCtxKey).(bool)
@@ -382,7 +385,10 @@ func (d *Dependencies) handleSearchFeed(w http.ResponseWriter, r *http.Request) 
 		resp["products"] = prods
 	}
 	if scope == "all" || scope == "merchants" {
-		merch := d.hydrateMerchantsWithFoundationRules(r.Context(), res.MatchedPubkeys, loc.Country, minWoT, limit)
+		merch := []map[string]any{}
+		if len(res.MatchedPubkeys) > 0 {
+			merch = d.hydrateMerchantsWithFoundationRules(r.Context(), res.MatchedPubkeys, loc.Country, minWoT, limit)
+		}
 		if pol, ok := d.Rules.Capability("feed:search"); ok {
 			pol.Delivery.MinWoTScore = minWoT
 			isPaid, _ := r.Context().Value(paidOrEntitledCtxKey).(bool)
@@ -1009,23 +1015,52 @@ func (d *Dependencies) handleCustomRulesetFeed(w http.ResponseWriter, r *http.Re
 			minWoT = d.Cfg.MinDiscoverWoT
 		}
 
-		var coords []string
+		var products []map[string]any
 		source := "supabase_ruleset_feed"
-		if q != "" && d.BS != nil {
-			if sr, err := d.BS.Search(r2.Context(), brainstorm.SearchRequest{
-				Scope:   "products",
-				Query:   q,
-				Country: loc.Country,
-				MinWoT:  minWoT,
-				Limit:   limit,
-			}); err == nil {
-				coords = sr.Coordinates
-				source = sr.Source
+		if q != "" {
+			var coords []string
+			if d.BS != nil {
+				searchLimit := limit
+				if prodFormat != "" || cat != "" {
+					searchLimit = min(max(limit*4, 40), 100)
+				}
+				if sr, err := d.BS.Search(r2.Context(), brainstorm.SearchRequest{
+					Scope:         "products",
+					Query:         q,
+					Category:      cat,
+					ProductFormat: prodFormat,
+					Country:       loc.Country,
+					MinWoT:        minWoT,
+					Limit:         searchLimit,
+				}); err == nil {
+					coords = sr.Coordinates
+					source = sr.Source
+				}
 			}
+			if len(coords) > 0 {
+				products = d.hydrateProductsWithFormat(r2.Context(), coords, cat, "", prodFormat, loc.Country, minWoT, limit*2)
+			}
+			// When upstream NIP-50 search lacks format filtering and cuts off matching items, supplement from local format-filtered FTS
+			if len(products) < limit {
+				localMatches := d.queryLocalFormatMatchedProducts(r2.Context(), q, cat, prodFormat, loc.Country, minWoT, limit*2)
+				seen := make(map[string]bool, len(products))
+				for _, p := range products {
+					if c, ok := p["coordinate"].(string); ok {
+						seen[c] = true
+					}
+				}
+				for _, lp := range localMatches {
+					c, _ := lp["coordinate"].(string)
+					if !seen[c] {
+						seen[c] = true
+						products = append(products, lp)
+					}
+				}
+			}
+		} else {
+			products = d.hydrateProductsWithFormat(r2.Context(), nil, cat, "", prodFormat, loc.Country, minWoT, limit*2)
 		}
-
-		products := d.hydrateProductsWithFormat(r2.Context(), coords, cat, "", prodFormat, loc.Country, minWoT, limit*2)
-		products = d.Rules.ApplyProductPlacement(r2.Context(), d.DB, capKey, products, loc.Country)
+		products = d.Rules.ApplyProductPlacementWithFilters(r2.Context(), d.DB, capKey, products, loc.Country, cat, prodFormat)
 		products = d.Rules.ApplyDeliveryRules(products, isPaid, pol)
 
 		writeJSON(w2, http.StatusOK, map[string]any{
@@ -1233,7 +1268,7 @@ func (d *Dependencies) handlePurchasePlacementBoost(w http.ResponseWriter, r *ht
 		return
 	}
 	merchPK := strings.ToLower(parts[1])
-	coord := "30402:" + merchPK + ":" + strings.TrimSpace(parts[2])
+	coord := "30402:" + merchPK + ":" + parts[2]
 	if nip98PK, hasNIP98 := auth.GetNIP98Pubkey(r.Context()); hasNIP98 && nip98PK != merchPK {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "NIP-98 authenticated pubkey does not match product merchant pubkey"})
 		return
@@ -1364,12 +1399,22 @@ func (d *Dependencies) queryWeightedProducts(ctx context.Context, country string
 	if d.DB == nil {
 		return []map[string]any{}
 	}
-	pl := d.Rules.Placement()
+	snap, _ := d.Rules.Snapshot()
+	pl := snap.Placement
 	wotW := pl.WoTWeight
 	readyW := pl.ReadinessWeight
 	if wotW <= 0 && readyW <= 0 {
 		wotW, readyW = 0.60, 0.40
 	}
+	tierBoosts := make(map[string]float64, len(snap.Tiers))
+	for k, ts := range snap.Tiers {
+		if ts.PlacementBoostMultiplier > 1.0 {
+			tierBoosts[strings.ToLower(k)] = ts.PlacementBoostMultiplier
+		}
+	}
+	tierBoostsBytes, _ := json.Marshal(tierBoosts)
+	tierBoostsJSON := string(tierBoostsBytes)
+
 	rows, err := d.DB.Query(ctx, `
 		SELECT ml.coordinate, ml.event_id, ml.pubkey, ml.d_tag, ml.title, ml.summary,
 		       ml.price_amount, ml.price_currency, ml.image_urls,
@@ -1386,8 +1431,66 @@ func (d *Dependencies) queryWeightedProducts(ctx context.Context, country string
 		ORDER BY
 		  CASE WHEN $6 THEN (p.merchant_shopping_ready AND ml.product_shopping_ready) ELSE TRUE END DESC,
 		  (-LN(GREATEST(RANDOM(), 0.000001)) / GREATEST((p.wot_score * $4 + ml.readiness_score * $5) *
-		    CASE WHEN $7 AND p.subscription_tier <> 'free' AND (p.subscription_expires_at IS NULL OR p.subscription_expires_at > NOW()) THEN 1.15 ELSE 1.0 END, 0.05)) ASC
-		LIMIT $3`, minWoT, country, limit, wotW, readyW, pl.PrioritizeShoppingReady, pl.EnableSubscriberPlacementBoost)
+		    CASE
+		      WHEN $7 AND p.subscription_tier <> 'free' AND (p.subscription_expires_at IS NULL OR p.subscription_expires_at > NOW()) THEN
+		        GREATEST(
+		          COALESCE(
+		            (SELECT MAX(se.placement_boost)::float8
+		             FROM public.subscriber_entitlements se
+		             WHERE se.pubkey = p.pubkey
+		               AND se.status = 'active'
+		               AND se.starts_at <= NOW()
+		               AND se.expires_at > NOW()),
+		            ($8::jsonb ->> lower(p.subscription_tier))::float8,
+		            1.0
+		          ),
+		          1.0
+		        )
+		      ELSE 1.0
+		    END, 0.05)) ASC
+		LIMIT $3`, minWoT, country, limit, wotW, readyW, pl.PrioritizeShoppingReady, pl.EnableSubscriberPlacementBoost, tierBoostsJSON)
+	if err != nil {
+		return []map[string]any{}
+	}
+	defer rows.Close()
+	return scanProductCards(rows)
+}
+
+func (d *Dependencies) queryLocalFormatMatchedProducts(
+	ctx context.Context,
+	query string,
+	category string,
+	productFormat string,
+	country string,
+	minWoT float64,
+	limit int,
+) []map[string]any {
+	if d.DB == nil {
+		return []map[string]any{}
+	}
+	q := security.SanitizeSearchQuery(query, 256)
+	qLike := security.EscapeILIKE(q)
+	rows, err := d.DB.Query(ctx, `
+		SELECT ml.coordinate, ml.event_id, ml.pubkey, ml.d_tag, ml.title, ml.summary,
+		       ml.price_amount, ml.price_currency, ml.image_urls,
+		       ml.product_shopping_ready, p.merchant_shopping_ready,
+		       COALESCE(p.display_name, p.name, ''), p.wot_score
+		FROM public.marketplace_listings ml
+		JOIN public.profiles p ON p.pubkey = ml.pubkey
+		WHERE ml.status = 'active'
+		  AND ml.visibility <> 'hidden'
+		  AND ml.policy_status = 'allowed'
+		  AND p.policy_status = 'allowed'
+		  AND p.wot_score >= $1
+		  AND ($2 = '' OR ml.search_tsv @@ websearch_to_tsquery('english', $2) OR ml.title ILIKE '%' || $6 || '%' ESCAPE '\')
+		  AND ($3 = '' OR $3 = ANY(ml.categories))
+		  AND ($4 = '' OR '*' = ANY(ml.shippable_countries) OR $4 = ANY(ml.shippable_countries) OR cardinality(ml.shippable_countries) = 0)
+		  AND ($7 = '' OR ml.product_format = $7)
+		ORDER BY
+		  (p.merchant_shopping_ready AND ml.product_shopping_ready) DESC,
+		  p.wot_score DESC,
+		  ml.event_created_at DESC
+		LIMIT $5`, minWoT, q, category, country, limit, qLike, productFormat)
 	if err != nil {
 		return []map[string]any{}
 	}
