@@ -98,7 +98,7 @@ func main() {
 	listenAddr := net.JoinHostPort(cfg.BindAddress, cfg.Port)
 	srv := &http.Server{
 		Addr:              listenAddr,
-		Handler:           khatruRelay,
+		Handler:           httpapi.WithAcceptVaryMiddleware(cfg, khatruRelay),
 		MaxHeaderBytes:    64 * 1024,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,

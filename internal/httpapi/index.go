@@ -3,6 +3,8 @@ package httpapi
 import (
 	"html/template"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/conduit-market/newrelay/internal/config"
 	"github.com/conduit-market/newrelay/internal/relay"
@@ -188,9 +190,46 @@ func NewBrowserIndexHandler(cfg *config.Config) http.Handler {
 			AcceptedKinds:    relay.AcceptedMarketplaceKinds(),
 		}
 
+		addVaryHeader(w.Header(), "Accept")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "public, max-age=300")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 		_ = browserIndexTemplate.Execute(w, data)
 	}))
+}
+
+// WithAcceptVaryMiddleware adds `Vary: Accept` on non-WebSocket HTTP requests to the relay root
+// (and any configured `RelayServiceURL` path) so shared HTTP caches never serve cached browser HTML
+// in place of Khatru's `Accept: application/nostr+json` NIP-11 metadata response (or vice versa).
+func WithAcceptVaryMiddleware(cfg *config.Config, next http.Handler) http.Handler {
+	wsPath := "/"
+	if cfg != nil && strings.TrimSpace(cfg.RelayServiceURL) != "" {
+		if parsed, err := url.Parse(strings.TrimSpace(cfg.RelayServiceURL)); err == nil && parsed.Path != "" {
+			wsPath = strings.TrimSuffix(parsed.Path, "/")
+			if wsPath == "" {
+				wsPath = "/"
+			}
+		}
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqPath := strings.TrimSuffix(r.URL.Path, "/")
+		if reqPath == "" {
+			reqPath = "/"
+		}
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") && (reqPath == "/" || reqPath == wsPath) {
+			addVaryHeader(w.Header(), "Accept")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func addVaryHeader(h http.Header, token string) {
+	for _, existing := range h.Values("Vary") {
+		for _, part := range strings.Split(existing, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return
+			}
+		}
+	}
+	h.Add("Vary", token)
 }

@@ -91,16 +91,20 @@ func TestBrowserIndexDoesNotInterceptNIP11OrWebSocket(t *testing.T) {
 	rl.Router().Handle("/favicon.ico", NewFaviconHandler())
 	rl.Router().Handle("/logo.svg", NewLogoHandler())
 	rl.Router().Handle("/", NewBrowserIndexHandler(cfg))
+	rootHandler := WithAcceptVaryMiddleware(cfg, rl)
 
 	nip11Req := httptest.NewRequest(http.MethodGet, "http://relay.example/", nil)
 	nip11Req.Header.Set("Accept", "application/nostr+json")
 	nip11RR := httptest.NewRecorder()
-	rl.ServeHTTP(nip11RR, nip11Req)
+	rootHandler.ServeHTTP(nip11RR, nip11Req)
 	if nip11RR.Code != http.StatusOK {
 		t.Fatalf("expected NIP-11 200, got %d", nip11RR.Code)
 	}
 	if ct := nip11RR.Header().Get("Content-Type"); !strings.Contains(ct, "application/nostr+json") {
 		t.Fatalf("expected NIP-11 content type, got %q", ct)
+	}
+	if vary := strings.Join(nip11RR.Header().Values("Vary"), ","); !strings.Contains(vary, "Accept") {
+		t.Fatalf("expected Vary: Accept on NIP-11 response, got %q", vary)
 	}
 	var info map[string]any
 	if err := json.Unmarshal(nip11RR.Body.Bytes(), &info); err != nil {
@@ -116,9 +120,12 @@ func TestBrowserIndexDoesNotInterceptNIP11OrWebSocket(t *testing.T) {
 	browserReq := httptest.NewRequest(http.MethodGet, "http://relay.example/", nil)
 	browserReq.Header.Set("Accept", "text/html,application/xhtml+xml")
 	browserRR := httptest.NewRecorder()
-	rl.ServeHTTP(browserRR, browserReq)
+	rootHandler.ServeHTTP(browserRR, browserReq)
 	if browserRR.Code != http.StatusOK || !strings.Contains(browserRR.Body.String(), "Accepted Nostr event kinds") {
 		t.Fatalf("expected browser index HTML, got status=%d body=%q", browserRR.Code, browserRR.Body.String())
+	}
+	if vary := strings.Join(browserRR.Header().Values("Vary"), ","); !strings.Contains(vary, "Accept") {
+		t.Fatalf("expected Vary: Accept on browser HTML response, got %q", vary)
 	}
 
 	docsReq := httptest.NewRequest(http.MethodGet, "http://relay.example/docs/", nil)

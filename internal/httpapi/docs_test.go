@@ -156,8 +156,47 @@ func TestDocsOpenAPIDocument(t *testing.T) {
 		t.Fatalf("expected telemetry operation to advertise NIP-98 security")
 	}
 	upgrade := paths["/subscriptions/upgrade"].(map[string]any)["post"].(map[string]any)
-	if upgrade["requestBody"] == nil {
+	upBody, ok := upgrade["requestBody"].(map[string]any)
+	if !ok {
 		t.Fatalf("expected subscription upgrade request body")
+	}
+	upSchema := upBody["content"].(map[string]any)["application/json"].(map[string]any)["schema"].(map[string]any)
+	upProps, _ := upSchema["properties"].(map[string]any)
+	if upProps["pubkey"] == nil || upProps["tier"] == nil {
+		t.Fatalf("expected subscription upgrade schema to declare pubkey and tier properties, got %+v", upSchema)
+	}
+
+	boost := paths["/placements/boost"].(map[string]any)["post"].(map[string]any)
+	boostResponses := boost["responses"].(map[string]any)
+	if boostResponses["201"] == nil {
+		t.Fatalf("expected /placements/boost to declare HTTP 201 response, got %+v", boostResponses)
+	}
+
+	following := paths["/feeds/following"].(map[string]any)["get"].(map[string]any)
+	for _, raw := range following["parameters"].([]any) {
+		p := raw.(map[string]any)
+		if p["name"] == "pubkey" && p["required"] == true {
+			t.Fatalf("expected /feeds/following pubkey query param to be optional when NIP-98 is used")
+		}
+	}
+
+	// Verify NIP98_REQUIRE_ON_UPGRADE=true models combined L402 + NIP98Header (X-Nostr-Auth) security
+	cfgStrictUpgrade := testIndexConfig()
+	cfgStrictUpgrade.NIP98RequireOnUpgrade = true
+	strictRR := httptest.NewRecorder()
+	NewDocsHandler(cfgStrictUpgrade).ServeHTTP(strictRR, httptest.NewRequest(http.MethodGet, "/docs/openapi.json", nil))
+	var strictDoc map[string]any
+	if err := json.Unmarshal(strictRR.Body.Bytes(), &strictDoc); err != nil {
+		t.Fatalf("strict OpenAPI json decode failed: %v", err)
+	}
+	strictUpgrade := strictDoc["paths"].(map[string]any)["/subscriptions/upgrade"].(map[string]any)["post"].(map[string]any)
+	strictSec := strictUpgrade["security"].([]any)
+	if len(strictSec) != 1 {
+		t.Fatalf("expected single combined security requirement when NIP98_REQUIRE_ON_UPGRADE=true, got %+v", strictSec)
+	}
+	secObj := strictSec[0].(map[string]any)
+	if secObj["L402"] == nil || secObj["NIP98Header"] == nil {
+		t.Fatalf("expected combined L402 + NIP98Header security requirement, got %+v", secObj)
 	}
 
 	if strings.Contains(rr.Body.String(), "github.com") || strings.Contains(rr.Body.String(), ":3334") {
@@ -169,9 +208,11 @@ func TestRelayHTTPBaseURL(t *testing.T) {
 	tests := map[string]string{
 		"wss://relay.example":         "https://relay.example",
 		"wss://relay.example/":        "https://relay.example",
+		"wss://relay.example/nostr":   "https://relay.example",
 		"ws://localhost:3334":         "http://localhost:3334",
+		"ws://localhost:3334/ws":      "http://localhost:3334",
 		"https://relay.example":       "https://relay.example",
-		"https://relay.example/nostr": "https://relay.example/nostr",
+		"https://relay.example/nostr": "https://relay.example",
 	}
 	for input, want := range tests {
 		if got := config.RelayHTTPBaseURL(input); got != want {
