@@ -1,0 +1,177 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"github.com/conduit-market/newrelay/internal/config"
+	relaypkg "github.com/conduit-market/newrelay/internal/relay"
+)
+
+func testIndexConfig() *config.Config {
+	return &config.Config{
+		RelayName:        "ACE Relay Test",
+		RelayDescription: "Test commerce relay",
+		RelayServiceURL:  "wss://relay.example",
+		RelayPubkey:      strings.Repeat("ab", 32),
+		NIP42AuthEnabled: true,
+		NIP42AuthMode:    "giftwrap",
+		NIP98AuthEnabled: true,
+		MaxEventTags:     50,
+	}
+}
+
+func TestBrowserIndexHandler(t *testing.T) {
+	cfg := testIndexConfig()
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml")
+	rr := httptest.NewRecorder()
+
+	NewBrowserIndexHandler(cfg).ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+	if ct := rr.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
+		t.Fatalf("expected HTML content type, got %q", ct)
+	}
+	if csp := rr.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'none'") {
+		t.Fatalf("expected restrictive CSP, got %q", csp)
+	}
+
+	body := rr.Body.String()
+	for _, want := range []string{
+		"ACE Relay Test",
+		"REST API quick links",
+		"/api/v1/health",
+		"/api/v1/payments/discovery",
+		"Accepted Nostr event kinds",
+		">30402<",
+		">31925<",
+		"kind: 1</code> social notes are not accepted",
+		"Brainstorm Web-of-Trust minimums",
+		"href=\"/docs/\"",
+		"href=\"/docs/openapi.json\"",
+		"href=\"/docs/#websocket\"",
+		"href=\"/docs/#authentication\"",
+		"href=\"/favicon.ico\"",
+		"href=\"/favicon.svg\"",
+		"src=\"/logo.svg\"",
+		"class=\"topbar\"",
+		"class=\"hero-card\"",
+		"Machine-readable OpenAPI document",
+		"NIP-42 · giftwrap",
+		"--primary: #bb00ff",
+		"--bg: #05001d",
+		"theme-color\" content=\"#05001d",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("expected index page to contain %q", want)
+		}
+	}
+	for _, unwanted := range []string{"github.com", "API_AND_WEBSOCKET_SPEC.md", "ace-conduit-relay.exe.xyz:3334", "#71d6ff", "#090d14", "data:image/svg+xml"} {
+		if strings.Contains(body, unwanted) {
+			t.Fatalf("index page must not contain %q", unwanted)
+		}
+	}
+}
+
+func TestBrowserIndexDoesNotInterceptNIP11OrWebSocket(t *testing.T) {
+	cfg := testIndexConfig()
+	store := &relaypkg.PostgresStore{}
+	rl := relaypkg.NewKhatruRelay(cfg, nil, store, nil, nil)
+	rl.Router().Handle("/docs/", NewDocsHandler(cfg))
+	rl.Router().Handle("/favicon.svg", NewFaviconHandler())
+	rl.Router().Handle("/favicon.ico", NewFaviconHandler())
+	rl.Router().Handle("/logo.svg", NewLogoHandler())
+	rl.Router().Handle("/", NewBrowserIndexHandler(cfg))
+	rootHandler := WithAcceptVaryMiddleware(cfg, rl)
+
+	nip11Req := httptest.NewRequest(http.MethodGet, "http://relay.example/", nil)
+	nip11Req.Header.Set("Accept", "application/nostr+json")
+	nip11RR := httptest.NewRecorder()
+	rootHandler.ServeHTTP(nip11RR, nip11Req)
+	if nip11RR.Code != http.StatusOK {
+		t.Fatalf("expected NIP-11 200, got %d", nip11RR.Code)
+	}
+	if ct := nip11RR.Header().Get("Content-Type"); !strings.Contains(ct, "application/nostr+json") {
+		t.Fatalf("expected NIP-11 content type, got %q", ct)
+	}
+	if vary := strings.Join(nip11RR.Header().Values("Vary"), ","); !strings.Contains(vary, "Accept") {
+		t.Fatalf("expected Vary: Accept on NIP-11 response, got %q", vary)
+	}
+	var info map[string]any
+	if err := json.Unmarshal(nip11RR.Body.Bytes(), &info); err != nil {
+		t.Fatalf("NIP-11 response is not JSON: %v", err)
+	}
+	if info["name"] != cfg.RelayName {
+		t.Fatalf("unexpected NIP-11 payload: %+v", info)
+	}
+	if info["software"] != "https://relay.example/docs/" {
+		t.Fatalf("expected self-hosted software documentation URL, got %+v", info["software"])
+	}
+
+	browserReq := httptest.NewRequest(http.MethodGet, "http://relay.example/", nil)
+	browserReq.Header.Set("Accept", "text/html,application/xhtml+xml")
+	browserRR := httptest.NewRecorder()
+	rootHandler.ServeHTTP(browserRR, browserReq)
+	if browserRR.Code != http.StatusOK || !strings.Contains(browserRR.Body.String(), "Accepted Nostr event kinds") {
+		t.Fatalf("expected browser index HTML, got status=%d body=%q", browserRR.Code, browserRR.Body.String())
+	}
+	if vary := strings.Join(browserRR.Header().Values("Vary"), ","); !strings.Contains(vary, "Accept") {
+		t.Fatalf("expected Vary: Accept on browser HTML response, got %q", vary)
+	}
+
+	docsReq := httptest.NewRequest(http.MethodGet, "http://relay.example/docs/", nil)
+	docsRR := httptest.NewRecorder()
+	rl.ServeHTTP(docsRR, docsReq)
+	if docsRR.Code != http.StatusOK || !strings.Contains(docsRR.Body.String(), "Endpoint reference") {
+		t.Fatalf("expected self-hosted docs HTML through relay mux, got status=%d body=%q", docsRR.Code, docsRR.Body.String())
+	}
+
+	faviconReq := httptest.NewRequest(http.MethodGet, "http://relay.example/favicon.svg", nil)
+	faviconRR := httptest.NewRecorder()
+	rl.ServeHTTP(faviconRR, faviconReq)
+	if faviconRR.Code != http.StatusOK || !strings.Contains(faviconRR.Header().Get("Content-Type"), "image/svg+xml") {
+		t.Fatalf("expected favicon through relay mux, got status=%d content-type=%q", faviconRR.Code, faviconRR.Header().Get("Content-Type"))
+	}
+
+	logoReq := httptest.NewRequest(http.MethodGet, "http://relay.example/logo.svg", nil)
+	logoRR := httptest.NewRecorder()
+	rl.ServeHTTP(logoRR, logoReq)
+	if logoRR.Code != http.StatusOK || !strings.Contains(logoRR.Header().Get("Content-Type"), "image/svg+xml") {
+		t.Fatalf("expected logo through relay mux, got status=%d content-type=%q", logoRR.Code, logoRR.Header().Get("Content-Type"))
+	}
+
+	server := httptest.NewServer(rl)
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, err := nostr.RelayConnect(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nostr.RelayOptions{})
+	if err != nil {
+		t.Fatalf("WebSocket connect failed after installing browser index: %v", err)
+	}
+	client.Close()
+}
+
+func TestAcceptedMarketplaceKindsExposeCommerceAllowlist(t *testing.T) {
+	infos := relaypkg.AcceptedMarketplaceKinds()
+	seen := make(map[int]bool, len(infos))
+	for _, info := range infos {
+		seen[int(info.Kind)] = true
+	}
+	for _, kind := range []int{0, 3, 5, 1059, 1985, 11316, 11317, 25910, 30382, 30402, 30405, 30406, 30409, 30410, 31922, 31923, 31924, 31925} {
+		if !seen[kind] {
+			t.Fatalf("expected kind %d in exported allowlist", kind)
+		}
+	}
+	if seen[1] {
+		t.Fatalf("general social kind 1 must remain outside the commerce allowlist")
+	}
+}

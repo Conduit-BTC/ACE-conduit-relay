@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -71,6 +72,11 @@ func main() {
 	})
 	mux := khatruRelay.Router()
 	mux.Handle("/api/", apiRouter)
+	mux.Handle("/docs/", httpapi.NewDocsHandler(cfg))
+	mux.Handle("/favicon.svg", httpapi.NewFaviconHandler())
+	mux.Handle("/favicon.ico", httpapi.NewFaviconHandler())
+	mux.Handle("/logo.svg", httpapi.NewLogoHandler())
+	mux.Handle("/", httpapi.NewBrowserIndexHandler(cfg))
 
 	// Start Brainstorm WoT/NIP-99 sync, predefined category preloader, DB ruleset sync, and ContextVM CEP-6 announcements
 	go bsService.StartBackgroundSync(ctx)
@@ -89,9 +95,10 @@ func main() {
 		}
 	}()
 
+	listenAddr := net.JoinHostPort(cfg.BindAddress, cfg.Port)
 	srv := &http.Server{
-		Addr:              ":" + cfg.Port,
-		Handler:           khatruRelay,
+		Addr:              listenAddr,
+		Handler:           httpapi.WithAcceptVaryMiddleware(cfg, khatruRelay),
 		MaxHeaderBytes:    64 * 1024,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
@@ -99,7 +106,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("[ace-relay] %s listening on :%s (WebSocket + NIP-11 at /, REST API at /api/v1)", cfg.RelayName, cfg.Port)
+		log.Printf("[ace-relay] %s listening on %s (WebSocket + NIP-11 at /, REST API at /api/v1)", cfg.RelayName, listenAddr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("[ace-relay] HTTP server error: %v", err)
 		}

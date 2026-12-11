@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 )
 
 type Config struct {
+	BindAddress                  string
 	Port                         string
 	RelayServiceURL              string
 	RelayName                    string
@@ -69,6 +71,35 @@ type Config struct {
 	ContextVMSupportEncryption   bool
 }
 
+// RelayHTTPBaseURL derives the HTTP(S) origin (`scheme://host`) for root-mounted relay routes
+// (`/docs/`, `/api/v1/*`) from `RELAY_SERVICE_URL`, stripping any WebSocket path suffix.
+func RelayHTTPBaseURL(serviceURL string) string {
+	u := strings.TrimSuffix(strings.TrimSpace(serviceURL), "/")
+	if u == "" {
+		return ""
+	}
+	if parsed, err := url.Parse(u); err == nil && parsed.Host != "" {
+		scheme := strings.ToLower(parsed.Scheme)
+		switch scheme {
+		case "wss":
+			scheme = "https"
+		case "ws":
+			scheme = "http"
+		}
+		if scheme == "http" || scheme == "https" {
+			return scheme + "://" + parsed.Host
+		}
+	}
+	switch {
+	case strings.HasPrefix(u, "wss://"):
+		return "https://" + strings.TrimPrefix(u, "wss://")
+	case strings.HasPrefix(u, "ws://"):
+		return "http://" + strings.TrimPrefix(u, "ws://")
+	default:
+		return u
+	}
+}
+
 func Load() *Config {
 	_ = godotenv.Load()
 
@@ -96,6 +127,7 @@ func Load() *Config {
 	}
 
 	return &Config{
+		BindAddress:                  getEnv("RELAY_BIND_ADDR", "0.0.0.0"),
 		Port:                         getEnv("RELAY_PORT", "3334"),
 		RelayServiceURL:              getEnv("RELAY_SERVICE_URL", "ws://localhost:3334"),
 		RelayName:                    getEnv("RELAY_NAME", "ACE Relay (Agentic Commerce Engine Relay)"),
