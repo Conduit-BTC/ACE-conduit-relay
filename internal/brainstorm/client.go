@@ -15,6 +15,7 @@ import (
 	"github.com/conduit-market/newrelay/internal/config"
 	"github.com/conduit-market/newrelay/internal/domain"
 	"github.com/conduit-market/newrelay/internal/security"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -22,6 +23,7 @@ type SearchRequest struct {
 	Scope          string // "all", "products", "merchants", "events", "category", "ws_nip50"
 	Query          string
 	Category       string
+	ProductFormat  string // optional "digital" | "physical"
 	MerchantPubkey string
 	MarketCoord    string
 	ObserverPubkey string
@@ -84,14 +86,16 @@ func BuildBrainstormNIP50Query(rawQuery string, observerHex string) string {
 }
 
 func HashSearchQuery(req SearchRequest) string {
-	norm := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|%.4f|%d",
+	norm := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|%s|%s|%.4f|%d",
 		strings.ToLower(req.Scope),
 		strings.ToLower(strings.TrimSpace(req.ObserverPubkey)),
 		strings.ToLower(strings.TrimSpace(req.Query)),
 		strings.ToLower(strings.TrimSpace(req.Category)),
+		strings.ToLower(strings.TrimSpace(req.ProductFormat)),
 		strings.ToLower(strings.TrimSpace(req.MerchantPubkey)),
 		strings.TrimSpace(req.MarketCoord),
 		strings.ToUpper(strings.TrimSpace(req.Country)),
+		strings.ToUpper(strings.TrimSpace(req.Region)),
 		req.MinWoT,
 		req.Limit,
 	)
@@ -102,6 +106,9 @@ func HashSearchQuery(req SearchRequest) string {
 // StartBackgroundSync periodically pulls NIP-85 WoT assertions (30382), profiles (0),
 // store tags (1985), and NIP-99/OpenMarkets listings (30402, 30406, 30409, 30410) from Brainstorm.
 func (s *Service) StartBackgroundSync(ctx context.Context) {
+	if s.cfg == nil || s.cfg.BrainstormSyncInterval <= 0 {
+		return
+	}
 	ticker := time.NewTicker(s.cfg.BrainstormSyncInterval)
 	defer ticker.Stop()
 
@@ -119,6 +126,9 @@ func (s *Service) StartBackgroundSync(ctx context.Context) {
 // StartCategoryPreloader warms predefined Brainstorm category searches (`public.category_feeds`)
 // in the background for instant homepage and category browsing.
 func (s *Service) StartCategoryPreloader(ctx context.Context) {
+	if s.cfg == nil || s.cfg.BrainstormCategoryPreloadInt <= 0 {
+		return
+	}
 	ticker := time.NewTicker(s.cfg.BrainstormCategoryPreloadInt)
 	defer ticker.Stop()
 
@@ -244,7 +254,12 @@ func (s *Service) syncSingleRelay(ctx context.Context, relayURL string) error {
 			return ctx.Err()
 		case <-sub.EndOfStoredEvents:
 			if s.db != nil && maxTS > sinceTS {
-				_, _ = s.db.Exec(ctx, `UPDATE public.relay_sync_state SET last_cursor_ts = $2 WHERE relay_url = $1`, relayURL, maxTS)
+				_, _ = s.db.Exec(ctx, `
+					INSERT INTO public.relay_sync_state (relay_url, role, last_cursor_ts, updated_at)
+					VALUES ($1, 'sync', $2, NOW())
+					ON CONFLICT (relay_url) DO UPDATE SET
+						last_cursor_ts = GREATEST(public.relay_sync_state.last_cursor_ts, EXCLUDED.last_cursor_ts),
+						updated_at = NOW()`, relayURL, maxTS)
 			}
 			return nil
 		case ev, ok := <-sub.Events:
@@ -257,7 +272,9 @@ func (s *Service) syncSingleRelay(ctx context.Context, relayURL string) error {
 			if int64(ev.CreatedAt) > maxTS {
 				maxTS = int64(ev.CreatedAt)
 			}
-			_ = s.persistRawAndReconcile(ctx, ev, relayURL)
+			pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			_ = s.persistRawAndReconcile(pCtx, ev, relayURL)
+			pCancel()
 		}
 	}
 }
@@ -372,7 +389,9 @@ func (s *Service) queryBrainstormLive(ctx context.Context, req SearchRequest) ([
 				}
 				if ev.CheckID() && ev.VerifySignature() {
 					out = append(out, ev)
-					_ = s.persistRawAndReconcile(ctx, ev, rURL)
+					pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+					_ = s.persistRawAndReconcile(pCtx, ev, rURL)
+					pCancel()
 				}
 			}
 		}
@@ -389,32 +408,44 @@ func (s *Service) queryBrainstormLive(ctx context.Context, req SearchRequest) ([
 }
 
 func (s *Service) persistRawAndReconcile(ctx context.Context, ev nostr.Event, originRelay string) error {
+	if s.reconciler != nil {
+		if ev.Kind == domain.KindNIP85UserAssert && !s.reconciler.IsTrustedAssertionSigner(ev) {
+			return fmt.Errorf("untrusted NIP-85 assertion signer %s", ev.PubKey.Hex())
+		}
+		if s.reconciler.IsEventTombstoned(ctx, ev) {
+			return nil
+		}
+	}
+
 	if s.db != nil {
 		dTag, tagVals := domain.ExtractIndexedTagValues(ev.Tags)
 		tagsJSON := marshalJSONStr(ev.Tags)
 		sigHex := nostr.HexEncodeToString(ev.Sig[:])
 
+		var cmdTag pgconn.CommandTag
 		var dbErr error
 		if ev.Kind >= 30000 && ev.Kind < 40000 {
-			_, dbErr = s.db.Exec(ctx, `
+			cmdTag, dbErr = s.db.Exec(ctx, `
 				INSERT INTO public.nostr_events (id, pubkey, created_at, kind, d_tag, tags, tag_values, content, sig, origin_relay)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 				ON CONFLICT (kind, pubkey, d_tag) WHERE (kind >= 30000 AND kind < 40000)
 				DO UPDATE SET id = EXCLUDED.id, created_at = EXCLUDED.created_at, tags = EXCLUDED.tags,
 				              tag_values = EXCLUDED.tag_values, content = EXCLUDED.content, sig = EXCLUDED.sig, origin_relay = EXCLUDED.origin_relay
-				WHERE EXCLUDED.created_at >= public.nostr_events.created_at`,
+				WHERE EXCLUDED.created_at > public.nostr_events.created_at
+				   OR (EXCLUDED.created_at = public.nostr_events.created_at AND EXCLUDED.id < public.nostr_events.id)`,
 				ev.ID.Hex(), ev.PubKey.Hex(), int64(ev.CreatedAt), int(ev.Kind), dTag, tagsJSON, nonNilSlice(tagVals), ev.Content, sigHex, originRelay)
 		} else if ev.Kind == 0 || ev.Kind == 3 || (ev.Kind >= 10000 && ev.Kind < 20000) {
-			_, dbErr = s.db.Exec(ctx, `
+			cmdTag, dbErr = s.db.Exec(ctx, `
 				INSERT INTO public.nostr_events (id, pubkey, created_at, kind, d_tag, tags, tag_values, content, sig, origin_relay)
 				VALUES ($1, $2, $3, $4, '', $5, $6, $7, $8, $9)
 				ON CONFLICT (kind, pubkey) WHERE (kind IN (0, 3) OR (kind >= 10000 AND kind < 20000))
 				DO UPDATE SET id = EXCLUDED.id, created_at = EXCLUDED.created_at, tags = EXCLUDED.tags,
 				              tag_values = EXCLUDED.tag_values, content = EXCLUDED.content, sig = EXCLUDED.sig, origin_relay = EXCLUDED.origin_relay
-				WHERE EXCLUDED.created_at >= public.nostr_events.created_at`,
+				WHERE EXCLUDED.created_at > public.nostr_events.created_at
+				   OR (EXCLUDED.created_at = public.nostr_events.created_at AND EXCLUDED.id < public.nostr_events.id)`,
 				ev.ID.Hex(), ev.PubKey.Hex(), int64(ev.CreatedAt), int(ev.Kind), tagsJSON, nonNilSlice(tagVals), ev.Content, sigHex, originRelay)
 		} else {
-			_, dbErr = s.db.Exec(ctx, `
+			cmdTag, dbErr = s.db.Exec(ctx, `
 				INSERT INTO public.nostr_events (id, pubkey, created_at, kind, d_tag, tags, tag_values, content, sig, origin_relay)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 				ON CONFLICT (id) DO NOTHING`,
@@ -423,11 +454,46 @@ func (s *Service) persistRawAndReconcile(ctx context.Context, ev nostr.Event, or
 		if dbErr != nil {
 			return dbErr
 		}
+		if cmdTag.RowsAffected() == 0 && ev.Kind != domain.KindDeletion {
+			if !s.isCurrentStoredWinner(ctx, ev, dTag) {
+				return nil
+			}
+		}
 	}
 	if s.reconciler != nil {
 		return s.reconciler.IngestEvent(ctx, ev, originRelay)
 	}
 	return nil
+}
+
+// isCurrentStoredWinner determines whether an unchanged raw `nostr_events` write (`RowsAffected() == 0`)
+// should still run idempotent domain reconciliation — repairing any unfinished projection from an
+// earlier interrupted attempt while still blocking stale older revisions and non-idempotent counter replays.
+func (s *Service) isCurrentStoredWinner(ctx context.Context, ev nostr.Event, dTag string) bool {
+	if s.db == nil {
+		return false
+	}
+	switch {
+	case ev.Kind >= 30000 && ev.Kind < 40000:
+		var storedID string
+		err := s.db.QueryRow(ctx, `
+			SELECT id FROM public.nostr_events
+			WHERE kind = $1 AND pubkey = $2 AND d_tag = $3`,
+			int(ev.Kind), ev.PubKey.Hex(), dTag).Scan(&storedID)
+		return err == nil && storedID == ev.ID.Hex()
+	case ev.Kind == 0 || ev.Kind == 3 || (ev.Kind >= 10000 && ev.Kind < 20000):
+		var storedID string
+		err := s.db.QueryRow(ctx, `
+			SELECT id FROM public.nostr_events
+			WHERE kind = $1 AND pubkey = $2`,
+			int(ev.Kind), ev.PubKey.Hex()).Scan(&storedID)
+		return err == nil && storedID == ev.ID.Hex()
+	case ev.Kind == domain.KindLabel:
+		return true
+	default:
+		// Reactions, comments, and zaps increment aggregate counters in `social_signals` and must not replay
+		return false
+	}
 }
 
 func (s *Service) saveCacheAndBuildResult(ctx context.Context, qHash string, req SearchRequest, events []nostr.Event, sourceRelay string) *SearchResult {
@@ -439,7 +505,7 @@ func (s *Service) saveCacheAndBuildResult(ctx context.Context, qHash string, req
 		pkHex := ev.PubKey.Hex()
 		pubkeys = appendUnique(pubkeys, pkHex)
 		if ev.Kind >= 30000 && ev.Kind < 40000 {
-			d := ev.Tags.GetD()
+			d, _ := domain.ExtractIndexedTagValues(ev.Tags)
 			coords = appendUnique(coords, fmt.Sprintf("%d:%s:%s", ev.Kind, pkHex, d))
 		}
 		// When Brainstorm's observer:<ROOT> sort:rank search returns hits, membership in the
@@ -548,6 +614,10 @@ func (s *Service) localPostgresFallback(ctx context.Context, req SearchRequest) 
 	qLike := security.EscapeILIKE(q)
 
 	if req.Scope == "all" || req.Scope == "products" || req.Scope == "category" {
+		prodFormat := strings.ToLower(strings.TrimSpace(req.ProductFormat))
+		if prodFormat != "digital" && prodFormat != "physical" {
+			prodFormat = ""
+		}
 		rows, err := s.db.Query(ctx, `
 			SELECT ml.coordinate, ml.event_id, ml.pubkey, ml.raw_event
 			FROM public.marketplace_listings ml
@@ -561,13 +631,14 @@ func (s *Service) localPostgresFallback(ctx context.Context, req SearchRequest) 
 			  AND ($3 = '' OR $3 = ANY(ml.categories))
 			  AND ($4 = '' OR ml.pubkey = $4)
 			  AND ($5 = '' OR '*' = ANY(ml.shippable_countries) OR $5 = ANY(ml.shippable_countries) OR cardinality(ml.shippable_countries) = 0)
+			  AND ($8 = '' OR ml.product_format = $8)
 			ORDER BY
 			  (p.merchant_shopping_ready AND ml.product_shopping_ready) DESC,
 			  (p.wot_score * 0.45 + ml.readiness_score * 0.35 +
 			   CASE WHEN $2 <> '' THEN ts_rank(ml.search_tsv, websearch_to_tsquery('english', $2)) * 0.20 ELSE 0.10 END) DESC,
 			  ml.event_created_at DESC
 			LIMIT $6`,
-			req.MinWoT, q, strings.ToLower(req.Category), req.MerchantPubkey, strings.ToUpper(req.Country), req.Limit, qLike)
+			req.MinWoT, q, strings.ToLower(req.Category), req.MerchantPubkey, strings.ToUpper(req.Country), req.Limit, qLike, prodFormat)
 		if err == nil {
 			for rows.Next() {
 				var coord, evID, pk string
@@ -642,9 +713,15 @@ func (s *Service) RelayTagToBrainstorm(ctx context.Context, ev nostr.Event) bool
 func (s *Service) RelayHealthSummary() map[string]any {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make(map[string]any, len(s.cfg.BrainstormSearchRelays))
+	var allRelays []string
+	if s.cfg != nil {
+		for _, r := range append(append([]string{}, s.cfg.BrainstormSearchRelays...), append(s.cfg.BrainstormNIP85Relays, s.cfg.BrainstormTagRelays...)...) {
+			allRelays = appendUnique(allRelays, r)
+		}
+	}
+	out := make(map[string]any, len(allRelays))
 	now := time.Now()
-	for _, r := range s.cfg.BrainstormSearchRelays {
+	for _, r := range allRelays {
 		h, ok := s.breaker[r]
 		if !ok {
 			out[r] = map[string]any{"healthy": true, "consecutive_failures": 0}

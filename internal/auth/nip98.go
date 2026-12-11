@@ -200,23 +200,30 @@ func verifyNIP98WithReplay(r *http.Request, maxSkew time.Duration, replay *secur
 	}
 	parsedU, err := url.Parse(uTag[1])
 	if err != nil || (parsedU.Scheme != "http" && parsedU.Scheme != "https") ||
+		parsedU.Host == "" || r.Host == "" ||
 		parsedU.RequestURI() != r.URL.RequestURI() ||
-		(r.Host != "" && !strings.EqualFold(parsedU.Host, r.Host)) {
+		!canonicalHostMatch(parsedU.Scheme, parsedU.Host, r.Host) {
 		return "", fmt.Errorf("NIP-98 URL mismatch")
 	}
 
-	// Verify NIP-98 SHA-256 `payload` tag when request carries a body or `payload` tag is signed
+	// Verify NIP-98 SHA-256 `payload` tag whenever a request body is present or `payload` tag is signed
 	payloadTag := ev.Tags.Find("payload")
-	if r.Body != nil && (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || len(payloadTag) >= 2) {
-		bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxNIP98InspectBodyBytes+1))
-		if err != nil {
-			return "", fmt.Errorf("failed reading request body for NIP-98 verification")
+	if (r.Body != nil && r.Body != http.NoBody) || len(payloadTag) >= 2 {
+		var bodyBytes []byte
+		if r.Body != nil && r.Body != http.NoBody {
+			bodyBytes, err = io.ReadAll(io.LimitReader(r.Body, maxNIP98InspectBodyBytes+1))
+			if err != nil {
+				return "", fmt.Errorf("failed reading request body for NIP-98 verification")
+			}
+			if len(bodyBytes) > maxNIP98InspectBodyBytes {
+				return "", fmt.Errorf("request body exceeds maximum allowed size")
+			}
+			r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 		}
-		if len(bodyBytes) > maxNIP98InspectBodyBytes {
-			return "", fmt.Errorf("request body exceeds maximum allowed size")
-		}
-		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 
+		if len(bodyBytes) > 0 && len(payloadTag) < 2 {
+			return "", fmt.Errorf("NIP-98 payload sha256 tag required when request body is present")
+		}
 		if len(payloadTag) >= 2 {
 			sum := sha256.Sum256(bodyBytes)
 			expectedHex := hex.EncodeToString(sum[:])
@@ -256,10 +263,13 @@ func AppGateMiddleware(cfg *config.Config) func(http.Handler) http.Handler {
 			origin := r.Header.Get("Origin")
 			if allowAll {
 				w.Header().Set("Access-Control-Allow-Origin", "*")
-			} else if origin != "" {
-				if _, ok := originMap[strings.ToLower(origin)]; ok {
-					w.Header().Set("Access-Control-Allow-Origin", origin)
-					w.Header().Set("Vary", "Origin")
+			} else {
+				w.Header().Del("Access-Control-Allow-Origin")
+				w.Header().Add("Vary", "Origin")
+				if origin != "" {
+					if _, ok := originMap[strings.ToLower(origin)]; ok {
+						w.Header().Set("Access-Control-Allow-Origin", origin)
+					}
 				}
 			}
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -288,6 +298,21 @@ func AppGateMiddleware(cfg *config.Config) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+func canonicalHostMatch(scheme, uHost, reqHost string) bool {
+	stripDefaultPort := func(h string) string {
+		h = strings.ToLower(strings.TrimSpace(h))
+		switch scheme {
+		case "https":
+			return strings.TrimSuffix(h, ":443")
+		case "http":
+			return strings.TrimSuffix(h, ":80")
+		default:
+			return h
+		}
+	}
+	return stripDefaultPort(uHost) == stripDefaultPort(reqHost)
 }
 
 func isL402MonetizedPath(p string) bool {

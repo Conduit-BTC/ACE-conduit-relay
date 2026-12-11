@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 
 	"fiatjaf.com/nostr"
@@ -51,7 +53,10 @@ func (r *Reconciler) IngestEvent(ctx context.Context, ev nostr.Event, originRela
 	}
 }
 
-func (r *Reconciler) isTombstoned(ctx context.Context, pubkey, eventID, coordinate string, createdAt int64) bool {
+func (r *Reconciler) IsTombstoned(ctx context.Context, pubkey, eventID, coordinate string, createdAt int64) bool {
+	if r == nil || r.db == nil {
+		return false
+	}
 	var blocked bool
 	_ = r.db.QueryRow(ctx, `
 		SELECT EXISTS (
@@ -63,6 +68,30 @@ func (r *Reconciler) isTombstoned(ctx context.Context, pubkey, eventID, coordina
 			  )
 		)`, pubkey, eventID, coordinate, createdAt).Scan(&blocked)
 	return blocked
+}
+
+func (r *Reconciler) IsEventTombstoned(ctx context.Context, ev nostr.Event) bool {
+	if r == nil || r.db == nil || ev.Kind == domain.KindDeletion {
+		return false
+	}
+	pk := ev.PubKey.Hex()
+	var coord string
+	if ev.Kind >= 30000 && ev.Kind < 40000 {
+		dTag, _ := domain.ExtractIndexedTagValues(ev.Tags)
+		coord = fmt.Sprintf("%d:%s:%s", ev.Kind, pk, dTag)
+	}
+	return r.IsTombstoned(ctx, pk, ev.ID.Hex(), coord, int64(ev.CreatedAt))
+}
+
+func (r *Reconciler) IsTrustedAssertionSigner(ev nostr.Event) bool {
+	if r == nil || r.cfg == nil || len(r.cfg.BrainstormTrustedSigners) == 0 {
+		return true
+	}
+	return slices.Contains(r.cfg.BrainstormTrustedSigners, ev.PubKey.Hex())
+}
+
+func (r *Reconciler) isTombstoned(ctx context.Context, pubkey, eventID, coordinate string, createdAt int64) bool {
+	return r.IsTombstoned(ctx, pubkey, eventID, coordinate, createdAt)
 }
 
 func (r *Reconciler) evaluatePolicy(texts ...string) (status string, reason *string) {
@@ -83,6 +112,7 @@ func (r *Reconciler) ReconcileDeletion(ctx context.Context, ev nostr.Event) erro
 	pk := ev.PubKey.Hex()
 	delID := ev.ID.Hex()
 	delTS := int64(ev.CreatedAt)
+	var touchedShipping bool
 
 	for _, tag := range ev.Tags {
 		if len(tag) < 2 {
@@ -90,7 +120,10 @@ func (r *Reconciler) ReconcileDeletion(ctx context.Context, ev nostr.Event) erro
 		}
 		switch tag[0] {
 		case "e":
-			targetID := strings.ToLower(tag[1])
+			targetID := strings.ToLower(strings.TrimSpace(tag[1]))
+			if !nostr.IsValid32ByteHex(targetID) {
+				continue
+			}
 			_, _ = r.db.Exec(ctx, `
 				INSERT INTO public.event_deletions (deletion_event_id, pubkey, target_event_id, deleted_up_to_ts)
 				VALUES ($1, $2, $3, $4)
@@ -100,16 +133,26 @@ func (r *Reconciler) ReconcileDeletion(ctx context.Context, ev nostr.Event) erro
 
 			_, _ = r.db.Exec(ctx, `DELETE FROM public.nostr_events WHERE id = $1 AND pubkey = $2`, targetID, pk)
 			_, _ = r.db.Exec(ctx, `UPDATE public.marketplace_listings SET status = 'hidden' WHERE event_id = $1 AND pubkey = $2`, targetID, pk)
-			_, _ = r.db.Exec(ctx, `DELETE FROM public.shipping_options WHERE event_id = $1 AND pubkey = $2`, targetID, pk)
+			if cmd, sErr := r.db.Exec(ctx, `DELETE FROM public.shipping_options WHERE event_id = $1 AND pubkey = $2`, targetID, pk); sErr == nil && cmd.RowsAffected() > 0 {
+				touchedShipping = true
+			}
+			_, _ = r.db.Exec(ctx, `UPDATE public.event_markets SET status = 'closed' WHERE event_id = $1 AND organizer_pubkey = $2`, targetID, pk)
+			_, _ = r.db.Exec(ctx, `UPDATE public.calendar_occurrences SET status = 'cancelled' WHERE event_id = $1 AND organizer_pubkey = $2`, targetID, pk)
 			_, _ = r.db.Exec(ctx, `UPDATE public.merchant_booths SET status = 'declined' WHERE event_id = $1 AND merchant_pubkey = $2`, targetID, pk)
 
 		case "a":
-			coord := tag[1]
-			// Verify coordinate belongs to the deleting author
-			parts := strings.SplitN(coord, ":", 3)
-			if len(parts) != 3 || strings.ToLower(parts[1]) != pk {
+			parts := strings.SplitN(tag[1], ":", 3)
+			if len(parts) != 3 || strings.ToLower(strings.TrimSpace(parts[1])) != pk {
 				continue
 			}
+			kindNum, kErr := strconv.Atoi(strings.TrimSpace(parts[0]))
+			if kErr != nil || kindNum < 30000 || kindNum >= 40000 {
+				continue
+			}
+			// Preserve the addressable `d` identifier verbatim per NIP-01 so `mug` and ` mug ` remain distinct
+			dPart := parts[2]
+			coord := fmt.Sprintf("%d:%s:%s", kindNum, pk, dPart)
+
 			_, _ = r.db.Exec(ctx, `
 				INSERT INTO public.event_deletions (deletion_event_id, pubkey, target_coordinate, deleted_up_to_ts)
 				VALUES ($1, $2, $3, $4)
@@ -117,11 +160,18 @@ func (r *Reconciler) ReconcileDeletion(ctx context.Context, ev nostr.Event) erro
 				DO UPDATE SET deleted_up_to_ts = GREATEST(public.event_deletions.deleted_up_to_ts, EXCLUDED.deleted_up_to_ts)`,
 				delID, pk, coord, delTS)
 
+			_, _ = r.db.Exec(ctx, `DELETE FROM public.nostr_events WHERE kind = $1 AND pubkey = $2 AND d_tag = $3 AND created_at <= $4`, kindNum, pk, dPart, delTS)
 			_, _ = r.db.Exec(ctx, `UPDATE public.marketplace_listings SET status = 'hidden' WHERE coordinate = $1 AND pubkey = $2 AND event_created_at <= $3`, coord, pk, delTS)
-			_, _ = r.db.Exec(ctx, `DELETE FROM public.shipping_options WHERE coordinate = $1 AND pubkey = $2 AND event_created_at <= $3`, coord, pk, delTS)
+			if cmd, sErr := r.db.Exec(ctx, `DELETE FROM public.shipping_options WHERE coordinate = $1 AND pubkey = $2 AND event_created_at <= $3`, coord, pk, delTS); sErr == nil && cmd.RowsAffected() > 0 {
+				touchedShipping = true
+			}
 			_, _ = r.db.Exec(ctx, `UPDATE public.event_markets SET status = 'closed' WHERE coordinate = $1 AND organizer_pubkey = $2 AND event_created_at <= $3`, coord, pk, delTS)
+			_, _ = r.db.Exec(ctx, `UPDATE public.calendar_occurrences SET status = 'cancelled' WHERE coordinate = $1 AND organizer_pubkey = $2 AND event_created_at <= $3`, coord, pk, delTS)
 			_, _ = r.db.Exec(ctx, `UPDATE public.merchant_booths SET status = 'declined' WHERE coordinate = $1 AND merchant_pubkey = $2 AND event_created_at <= $3`, coord, pk, delTS)
 		}
+	}
+	if touchedShipping {
+		r.refreshMerchantShippingDerivedState(ctx, pk)
 	}
 	return nil
 }
@@ -228,7 +278,13 @@ func (r *Reconciler) ReconcileWoTAssertion(ctx context.Context, ev nostr.Event, 
 	}
 	rawJSON := marshalJSONStr(ev)
 
-	_, err = r.db.Exec(ctx, `
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	_, err = tx.Exec(ctx, `
 		INSERT INTO public.wot_assertions_cache (
 			observer_pubkey, subject_pubkey, wot_rank, wot_score,
 			followers_count, muter_count, reports_count, zap_sats_recd,
@@ -246,7 +302,9 @@ func (r *Reconciler) ReconcileWoTAssertion(ctx context.Context, ev nostr.Event, 
 			raw_event = EXCLUDED.raw_event,
 			fetched_at = NOW(),
 			expires_at = NOW() + INTERVAL '6 hours'
-		WHERE EXCLUDED.assertion_created_at >= public.wot_assertions_cache.assertion_created_at`,
+		WHERE EXCLUDED.assertion_created_at > public.wot_assertions_cache.assertion_created_at
+		   OR (EXCLUDED.assertion_created_at = public.wot_assertions_cache.assertion_created_at
+		       AND (EXCLUDED.raw_event->>'id') <= COALESCE(public.wot_assertions_cache.raw_event->>'id', ''))`,
 		a.ObserverPubkey, a.SubjectPubkey, a.Rank, a.Score,
 		a.Followers, a.Muters, a.Reports, a.ZapSatsRecd,
 		sourceRelay, a.CreatedAt, rawJSON,
@@ -255,9 +313,24 @@ func (r *Reconciler) ReconcileWoTAssertion(ctx context.Context, ev nostr.Event, 
 		return err
 	}
 
-	// Update primary profile WoT columns when assertion belongs to Conduit's ROOT perspective
+	// Project `public.profiles` from the authoritative `(observer_pubkey, subject_pubkey)` winner in
+	// `wot_assertions_cache` inside the same transaction so replaying an older assertion from a different
+	// trusted signer can never overwrite a newer winning assertion, while still repairing interrupted projections.
 	if r.cfg.ConduitRootObserverPubkey == "" || a.ObserverPubkey == r.cfg.ConduitRootObserverPubkey {
-		_, err = r.db.Exec(ctx, `
+		var winRank, winFollowers, winMuters, winReports int
+		var winScore float64
+		var winZaps int64
+		var winRelay string
+		if err := tx.QueryRow(ctx, `
+			SELECT wot_rank, wot_score, followers_count, muter_count, reports_count, zap_sats_recd, source_relay
+			FROM public.wot_assertions_cache
+			WHERE observer_pubkey = $1 AND subject_pubkey = $2`,
+			a.ObserverPubkey, a.SubjectPubkey,
+		).Scan(&winRank, &winScore, &winFollowers, &winMuters, &winReports, &winZaps, &winRelay); err != nil {
+			return err
+		}
+
+		if _, err := tx.Exec(ctx, `
 			INSERT INTO public.profiles (
 				pubkey, wot_observer_pubkey, wot_score, wot_rank,
 				wot_followers_count, wot_muter_count, wot_reports_count,
@@ -273,12 +346,14 @@ func (r *Reconciler) ReconcileWoTAssertion(ctx context.Context, ev nostr.Event, 
 				wot_zap_sats_recd = EXCLUDED.wot_zap_sats_recd,
 				wot_source_relay = EXCLUDED.wot_source_relay,
 				wot_updated_at = NOW()`,
-			a.SubjectPubkey, a.ObserverPubkey, a.Score, a.Rank,
-			a.Followers, a.Muters, a.Reports, a.ZapSatsRecd,
-			sourceRelay, r.cfg.FreeTierListingCap,
-		)
+			a.SubjectPubkey, a.ObserverPubkey, winScore, winRank,
+			winFollowers, winMuters, winReports, winZaps,
+			winRelay, r.cfg.FreeTierListingCap,
+		); err != nil {
+			return err
+		}
 	}
-	return err
+	return tx.Commit(ctx)
 }
 
 func (r *Reconciler) ReconcileShippingOption(ctx context.Context, ev nostr.Event, originRelay string) error {
@@ -339,22 +414,114 @@ func (r *Reconciler) ReconcileShippingOption(ctx context.Context, ev nostr.Event
 		return err
 	}
 
-	// Mark merchant profile as having published shipping/pickup policies and aggregate service_areas
-	_, _ = r.db.Exec(ctx, `
-		UPDATE public.profiles p
-		SET has_shipping_or_pickup = TRUE,
-		    service_areas = COALESCE((
-		        SELECT array_agg(DISTINCT c)
-		        FROM public.shipping_options s, unnest(s.countries) AS c
-		        WHERE s.pubkey = p.pubkey
-		    ), p.service_areas),
-		    readiness_score = LEAST(1.0,
-		        (CASE WHEN p.has_complete_profile THEN 0.4 ELSE 0.0 END) +
-		        (CASE WHEN p.has_valid_lud16 THEN 0.3 ELSE 0.0 END) + 0.3
-		    )
-		WHERE p.pubkey = $1`, so.Pubkey)
+	// Mark merchant profile as having published shipping/pickup policies and backfill dependent physical listings
+	r.refreshMerchantShippingDerivedState(ctx, so.Pubkey)
 
 	return nil
+}
+
+func (r *Reconciler) refreshMerchantShippingDerivedState(ctx context.Context, merchantPubkey string) {
+	if r == nil || r.db == nil || merchantPubkey == "" {
+		return
+	}
+	_, _ = r.db.Exec(ctx, `
+		UPDATE public.profiles p
+		SET has_shipping_or_pickup = (
+		        EXISTS (SELECT 1 FROM public.shipping_options s WHERE s.pubkey = p.pubkey)
+		        OR cardinality(p.supported_fulfillment) > 0
+		    ),
+		    service_areas = COALESCE((
+		        SELECT array_agg(DISTINCT area ORDER BY area)
+		        FROM (
+		            SELECT unnest(p.service_areas) AS area
+		            UNION
+		            SELECT unnest(s.countries) AS area
+		            FROM public.shipping_options s
+		            WHERE s.pubkey = p.pubkey
+		        ) combined
+		        WHERE area <> ''
+		    ), '{}'::text[]),
+		    readiness_score = LEAST(1.0,
+		        (CASE WHEN p.has_complete_profile THEN 0.4 ELSE 0.0 END) +
+		        (CASE WHEN p.has_valid_lud16 THEN 0.3 ELSE 0.0 END) +
+		        (CASE WHEN EXISTS (SELECT 1 FROM public.shipping_options s WHERE s.pubkey = p.pubkey) OR cardinality(p.supported_fulfillment) > 0 THEN 0.3 ELSE 0.0 END)
+		    )
+		WHERE p.pubkey = $1`, merchantPubkey)
+
+	_, _ = r.db.Exec(ctx, `
+		UPDATE public.marketplace_listings ml
+		SET shippable_countries = CASE
+		        WHEN NOT EXISTS (
+		            SELECT 1
+		            FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
+		            JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
+		        ) THEN ARRAY['__NONE__']::text[]
+		        WHEN EXISTS (
+		            SELECT 1
+		            FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
+		            JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
+		            WHERE so.service <> 'pickup' AND cardinality(so.countries) = 0
+		        ) THEN ARRAY['*']::text[]
+		        ELSE COALESCE(
+		            (SELECT array_agg(DISTINCT c ORDER BY c)
+		             FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
+		             JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
+		             CROSS JOIN LATERAL unnest(so.countries) AS c),
+		            CASE
+		                WHEN EXISTS (
+		                    SELECT 1
+		                    FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
+		                    JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
+		                    WHERE so.service = 'pickup'
+		                ) THEN '{}'::text[]
+		                ELSE ARRAY['__NONE__']::text[]
+		            END
+		        )
+		    END,
+		    shippable_regions = COALESCE((
+		        SELECT array_agg(DISTINCT rg ORDER BY rg)
+		        FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
+		        JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
+		        CROSS JOIN LATERAL unnest(so.regions) AS rg
+		    ), '{}'::text[]),
+		    supports_pickup = EXISTS (
+		        SELECT 1
+		        FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
+		        JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
+		        WHERE so.service = 'pickup'
+		    ),
+		    has_valid_fulfillment = (
+		        (ml.weight_value IS NOT NULL OR COALESCE(btrim(ml.dimensions), '') <> '')
+		        AND (
+		            COALESCE(btrim(ml.location), '') <> ''
+		            OR EXISTS (
+		                SELECT 1
+		                FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
+		                JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
+		            )
+		        )
+		    ),
+		    readiness_score = LEAST(1.0,
+		        0.25 +
+		        (CASE WHEN ml.has_images THEN 0.30 ELSE 0.0 END) +
+		        (CASE WHEN ml.has_valid_variants THEN 0.15 ELSE 0.0 END) +
+		        (CASE WHEN (
+		            (ml.weight_value IS NOT NULL OR COALESCE(btrim(ml.dimensions), '') <> '')
+		            AND (
+		                COALESCE(btrim(ml.location), '') <> ''
+		                OR EXISTS (
+		                    SELECT 1
+		                    FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
+		                    JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
+		                )
+		            )
+		        ) THEN 0.30 ELSE 0.0 END)
+		    )
+		WHERE ml.pubkey = $1
+		  AND ml.product_format = 'physical'
+		  AND CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array'
+		           THEN jsonb_array_length(ml.shipping_option_refs) > 0
+		           ELSE FALSE END`, merchantPubkey)
 }
 
 func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, originRelay string) error {
@@ -372,6 +539,7 @@ func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, origi
 	// Resolve shippable countries & pickup support from referenced kind:30406 shipping options
 	var shipCountries, shipRegions []string
 	var supportsPickup bool
+	hasValidFulfillment := pl.HasValidFulfillment
 
 	if pl.ProductFormat == "digital" {
 		shipCountries = []string{"*"}
@@ -380,6 +548,8 @@ func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, origi
 		for _, ref := range pl.ShippingRefs {
 			coords = append(coords, ref.Coordinate)
 		}
+		var matchedOptions int
+		var hasUnrestrictedDelivery bool
 		rows, qErr := r.db.Query(ctx, `
 			SELECT service, countries, regions
 			FROM public.shipping_options
@@ -389,8 +559,11 @@ func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, origi
 				var svc string
 				var cs, rs []string
 				if rows.Scan(&svc, &cs, &rs) == nil {
+					matchedOptions++
 					if svc == "pickup" {
 						supportsPickup = true
+					} else if len(cs) == 0 {
+						hasUnrestrictedDelivery = true
 					}
 					for _, c := range cs {
 						shipCountries = appendUnique(shipCountries, c)
@@ -402,12 +575,48 @@ func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, origi
 			}
 			rows.Close()
 		}
+		if hasUnrestrictedDelivery {
+			shipCountries = []string{"*"}
+		} else if matchedOptions == 0 {
+			// Distinguish unresolved/deleted shipping_option references from unrestricted worldwide delivery
+			shipCountries = []string{"__NONE__"}
+		} else if len(shipCountries) == 0 && supportsPickup {
+			// Countryless pickup-only option: leave shippable_countries empty (same as location-based pickup
+			// listings) rather than snapshotting mutable profile service_areas or emitting '*'.
+			shipCountries = nil
+		}
+
+		hasSizeOrWeight := pl.WeightValue != nil || strings.TrimSpace(pl.Dimensions) != ""
+		hasResolvedShippingOrLocation := strings.TrimSpace(pl.Location) != "" || matchedOptions > 0
+		hasValidFulfillment = hasSizeOrWeight && hasResolvedShippingOrLocation
 	}
 
+	readinessScore := 0.25
+	if pl.HasImages {
+		readinessScore += 0.30
+	}
+	if pl.HasValidVariants {
+		readinessScore += 0.15
+	}
+	if hasValidFulfillment {
+		readinessScore += 0.30
+	}
+	if readinessScore > 1.0 {
+		readinessScore = 1.0
+	}
+
+	imgs := pl.Images
+	if imgs == nil {
+		imgs = []domain.ProductImage{}
+	}
+	shipRefs := pl.ShippingRefs
+	if shipRefs == nil {
+		shipRefs = []domain.ShippingRef{}
+	}
 	rawJSON := marshalJSONStr(ev)
-	imagesJSON := marshalJSONStr(pl.Images)
+	imagesJSON := marshalJSONStr(imgs)
 	specsJSON := marshalJSONStr(pl.Specs)
-	shipRefsJSON := marshalJSONStr(pl.ShippingRefs)
+	shipRefsJSON := marshalJSONStr(shipRefs)
 	policyStatus, policyReason := r.evaluatePolicy(pl.Title, pl.Summary, pl.Content)
 
 	_, err = r.db.Exec(ctx, `
@@ -455,8 +664,8 @@ func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, origi
 			geohash = EXCLUDED.geohash,
 			categories = EXCLUDED.categories,
 			shipping_option_refs = EXCLUDED.shipping_option_refs,
-			shippable_countries = CASE WHEN cardinality(EXCLUDED.shippable_countries) > 0 THEN EXCLUDED.shippable_countries ELSE public.marketplace_listings.shippable_countries END,
-			shippable_regions = CASE WHEN cardinality(EXCLUDED.shippable_regions) > 0 THEN EXCLUDED.shippable_regions ELSE public.marketplace_listings.shippable_regions END,
+			shippable_countries = EXCLUDED.shippable_countries,
+			shippable_regions = EXCLUDED.shippable_regions,
 			supports_pickup = EXCLUDED.supports_pickup,
 			has_images = EXCLUDED.has_images,
 			has_valid_variants = EXCLUDED.has_valid_variants,
@@ -476,7 +685,7 @@ func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, origi
 		imagesJSON, nonNilSlice(pl.ImageURLs), specsJSON, pl.WeightValue, nullableStr(pl.WeightUnit), nullableStr(pl.Dimensions),
 		nullableStr(pl.Location), nullableStr(pl.Geohash), nonNilSlice(pl.Categories), shipRefsJSON,
 		nonNilSlice(shipCountries), nonNilSlice(shipRegions), supportsPickup,
-		pl.HasImages, pl.HasValidVariants, pl.HasValidFulfillment, pl.ReadinessScore,
+		pl.HasImages, pl.HasValidVariants, hasValidFulfillment, readinessScore,
 		policyStatus, policyReason, originRelay, pl.CreatedAt, rawJSON,
 	)
 	return err
@@ -516,7 +725,8 @@ func (r *Reconciler) ReconcileCalendarOccurrence(ctx context.Context, ev nostr.E
 			event_created_at = EXCLUDED.event_created_at,
 			raw_event = EXCLUDED.raw_event,
 			updated_at = NOW()
-		WHERE EXCLUDED.event_created_at >= public.calendar_occurrences.event_created_at`,
+		WHERE EXCLUDED.event_created_at > public.calendar_occurrences.event_created_at
+		   OR (EXCLUDED.event_created_at = public.calendar_occurrences.event_created_at AND EXCLUDED.event_id < public.calendar_occurrences.event_id)`,
 		occ.Coordinate, occ.EventID, occ.OrganizerPubkey, occ.Kind, occ.DTag, occ.Title,
 		nullableStr(occ.Summary), occ.Description, occ.StartTS, occ.EndTS,
 		nullableStr(occ.Timezone), occ.Location, nullableStr(occ.Geohash),
@@ -542,8 +752,12 @@ func (r *Reconciler) ReconcileEventMarket(ctx context.Context, ev nostr.Event) e
 	_, _ = r.db.Exec(ctx, `INSERT INTO public.profiles (pubkey, active_listing_cap) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
 		em.OrganizerPubkey, r.cfg.FreeTierListingCap)
 
+	admitted := em.AdmittedMerchants
+	if admitted == nil {
+		admitted = []domain.AdmittedMerchant{}
+	}
 	rawJSON := marshalJSONStr(ev)
-	admittedJSON := marshalJSONStr(em.AdmittedMerchants)
+	admittedJSON := marshalJSONStr(admitted)
 	policyStatus, _ := r.evaluatePolicy(em.Title, em.Description)
 
 	_, err = r.db.Exec(ctx, `
@@ -565,10 +779,12 @@ func (r *Reconciler) ReconcileEventMarket(ctx context.Context, ev nostr.Event) e
 			collection_terms = EXCLUDED.collection_terms,
 			admitted_merchants = EXCLUDED.admitted_merchants,
 			admitted_pubkeys = EXCLUDED.admitted_pubkeys,
+			policy_status = CASE WHEN public.event_markets.policy_status = 'blocked' THEN 'blocked' ELSE EXCLUDED.policy_status END,
 			event_created_at = EXCLUDED.event_created_at,
 			raw_event = EXCLUDED.raw_event,
 			updated_at = NOW()
-		WHERE EXCLUDED.event_created_at >= public.event_markets.event_created_at`,
+		WHERE EXCLUDED.event_created_at > public.event_markets.event_created_at
+		   OR (EXCLUDED.event_created_at = public.event_markets.event_created_at AND EXCLUDED.event_id < public.event_markets.event_id)`,
 		em.Coordinate, em.EventID, em.OrganizerPubkey, em.DTag, em.Title, em.Description, em.Status,
 		em.ScheduleCoordinate, em.CollectionMode, em.CollectionPolicy, em.CollectionRateBPS,
 		em.CollectionTerms, admittedJSON, nonNilSlice(em.AdmittedPubkeys), policyStatus,
@@ -621,7 +837,8 @@ func (r *Reconciler) ReconcileMerchantBooth(ctx context.Context, ev nostr.Event)
 			event_created_at = EXCLUDED.event_created_at,
 			raw_event = EXCLUDED.raw_event,
 			updated_at = NOW()
-		WHERE EXCLUDED.event_created_at >= public.merchant_booths.event_created_at
+		WHERE EXCLUDED.event_created_at > public.merchant_booths.event_created_at
+		   OR (EXCLUDED.event_created_at = public.merchant_booths.event_created_at AND EXCLUDED.event_id < public.merchant_booths.event_id)
 		RETURNING TRUE`,
 		mb.Coordinate, mb.EventID, mb.MerchantPubkey, mb.DTag, mb.MarketCoordinate,
 		mb.OccurrenceCoordinate, nullableStr(mb.OccurrenceEventID), mb.TermsHash, termsValid,
@@ -734,22 +951,35 @@ func (r *Reconciler) ReconcileLabel(ctx context.Context, ev nostr.Event, relayed
 		}
 		switch tag[0] {
 		case "L":
-			namespace = tag[1]
+			if ns := strings.TrimSpace(tag[1]); ns != "" && len(ns) <= 64 {
+				namespace = ns
+			}
 		case "l":
 			label = strings.ToLower(strings.TrimSpace(tag[1]))
-			if len(tag) >= 3 && tag[2] != "" {
-				namespace = tag[2]
+			if len(tag) >= 3 {
+				if ns := strings.TrimSpace(tag[2]); ns != "" && len(ns) <= 64 {
+					namespace = ns
+				}
 			}
 		case "p":
 			if nostr.IsValid32ByteHex(tag[1]) {
 				targetPK = strings.ToLower(tag[1])
 			}
 		case "a":
-			targetCoord = tag[1]
+			targetCoord = strings.TrimSpace(tag[1])
 		}
 	}
-	if label == "" || (targetPK == "" && targetCoord == "") {
+	if label == "" || len(label) > 64 || (targetPK == "" && targetCoord == "") {
 		return nil
+	}
+	if pStatus, _ := r.evaluatePolicy(label, namespace); pStatus == "blocked" {
+		return nil
+	}
+	if r.db != nil {
+		var authorPolicy string
+		if r.db.QueryRow(ctx, `SELECT policy_status FROM public.profiles WHERE pubkey = $1`, ev.PubKey.Hex()).Scan(&authorPolicy) == nil && authorPolicy == "blocked" {
+			return nil
+		}
 	}
 
 	rawJSON := marshalJSONStr(ev)
@@ -766,10 +996,11 @@ func (r *Reconciler) ReconcileLabel(ctx context.Context, ev nostr.Event, relayed
 		_, _ = r.db.Exec(ctx, `
 			UPDATE public.profiles
 			SET brainstorm_tags = (
-				SELECT array_agg(DISTINCT t)
+				SELECT array_agg(DISTINCT t ORDER BY t)
 				FROM unnest(array_append(brainstorm_tags, $2)) AS t
 			)
-			WHERE pubkey = $1`, targetPK, label)
+			WHERE pubkey = $1
+			  AND (cardinality(brainstorm_tags) < 50 OR $2 = ANY(brainstorm_tags))`, targetPK, label)
 	}
 	return err
 }

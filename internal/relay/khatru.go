@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -52,9 +54,16 @@ func NewKhatruRelay(
 		})
 	}
 
-	// 0. Connection-Level Flood Protection & Configurable NIP-42 WebSocket Challenge
+	// 0. Connection-Level Flood Protection (proxy-aware via TRUSTED_PROXY_CIDRS — never blindly trusts X-Forwarded-For)
+	ipExt := security.NewIPExtractor(cfg.TrustedProxyCIDRs)
 	connPerMin := max(10, cfg.WSConnRateLimitPerMin)
-	rl.RejectConnection = policies.ConnectionRateLimiter(connPerMin, time.Minute, connPerMin*2)
+	connLimiter := security.NewRateLimiter(connPerMin, connPerMin*2)
+	rl.RejectConnection = func(r *http.Request) bool {
+		if r == nil {
+			return false
+		}
+		return !connLimiter.Allow("wsconn:" + ipExt.ClientIP(r))
+	}
 
 	if cfg.NIP42AuthEnabled {
 		// Proactively issue NIP-42 AUTH challenge on connect so any WS client can authenticate optionally or per mode
@@ -76,8 +85,10 @@ func NewKhatruRelay(
 	}
 
 	evRate := max(15, cfg.WSEventRateLimitPerMin)
+	evIPLimiter := security.NewRateLimiter(evRate, evRate*2)
+	evPKLimiter := security.NewRateLimiter(evRate, evRate*2)
+	filterIPLimiter := security.NewRateLimiter(60, 150)
 	giftWrapLimiter := security.NewRateLimiter(20, 10)
-	ipExt := security.NewIPExtractor(cfg.TrustedProxyCIDRs)
 
 	// 1. Write Admission, Anti-Spam & Business Rules (`OnEvent`)
 	rl.OnEvent = policies.SeqEvent(
@@ -86,9 +97,15 @@ func NewKhatruRelay(
 		policies.PreventTimestampsInTheFuture(10*time.Minute),
 		policies.PreventTimestampsInThePast(365*24*time.Hour),
 		policies.RejectEventsWithBase64Media,
-		policies.EventIPRateLimiter(evRate, time.Minute, evRate*2),
-		policies.EventPubKeyRateLimiter(evRate, time.Minute, evRate*2),
 		func(ctx context.Context, ev nostr.Event) (bool, string) {
+			if ws := khatru.GetConnection(ctx); ws != nil && ws.Request != nil {
+				if !evIPLimiter.Allow("evip:" + ipExt.ClientIP(ws.Request)) {
+					return true, "rate-limited: slow down, please"
+				}
+			}
+			if !evPKLimiter.Allow("evpk:" + ev.PubKey.Hex()) {
+				return true, "rate-limited: slow down, please"
+			}
 			return enforceConduitWriteRules(ctx, cfg, db, giftWrapLimiter, ipExt, ev)
 		},
 	)
@@ -107,10 +124,23 @@ func NewKhatruRelay(
 	}
 
 	// 4. NIP-42 Read Auth & Filter DoS Protection (`OnRequest` & `OnCount`)
+	checkFilterRate := func(ctx context.Context) (bool, string) {
+		if khatru.IsInternalCall(ctx) {
+			return false, ""
+		}
+		if ws := khatru.GetConnection(ctx); ws != nil && ws.Request != nil {
+			if !filterIPLimiter.Allow("flt:" + ipExt.ClientIP(ws.Request)) {
+				return true, "rate-limited: too many subscription/count queries from this IP"
+			}
+		}
+		return false, ""
+	}
 	rl.OnRequest = policies.SeqRequest(
 		policies.NoEmptyFilters,
-		policies.FilterIPRateLimiter(60, time.Minute, 150),
 		func(ctx context.Context, filter nostr.Filter) (bool, string) {
+			if reject, msg := checkFilterRate(ctx); reject {
+				return true, msg
+			}
 			if reject, msg := validateFilterBounds(filter); reject {
 				return true, msg
 			}
@@ -118,6 +148,9 @@ func NewKhatruRelay(
 		},
 	)
 	rl.OnCount = func(ctx context.Context, filter nostr.Filter) (bool, string) {
+		if reject, msg := checkFilterRate(ctx); reject {
+			return true, msg
+		}
 		if reject, msg := validateFilterBounds(filter); reject {
 			return true, msg
 		}
@@ -292,12 +325,48 @@ func enforceConduitWriteRules(
 		return false, ""
 	}
 
-	// 7. Validate commerce schemas upfront so invalid NIP-99 / Event Market drafts fail fast
+	// 7. Validate commerce & protocol schemas upfront so invalid drafts or unauthorized deletions fail fast
+	var parsedListing *domain.ParsedProductListing
 	switch ev.Kind {
-	case domain.KindProductListing:
-		if _, err := domain.ParseProductListing(ev); err != nil {
+	case domain.KindProfile:
+		if _, err := domain.ParseProfile(ev); err != nil {
 			return true, "invalid: " + err.Error()
 		}
+	case domain.KindDeletion:
+		hasTarget := false
+		for _, tag := range ev.Tags {
+			if len(tag) < 2 {
+				continue
+			}
+			switch tag[0] {
+			case "e":
+				if !nostr.IsValid32ByteHex(strings.TrimSpace(tag[1])) {
+					return true, "invalid: kind 5 e tag must be 64-char hex event id"
+				}
+				hasTarget = true
+			case "a":
+				parts := strings.SplitN(tag[1], ":", 3)
+				if len(parts) != 3 {
+					return true, "invalid: kind 5 a tag must be <kind>:<pubkey>:<d>"
+				}
+				if _, kErr := strconv.Atoi(strings.TrimSpace(parts[0])); kErr != nil {
+					return true, "invalid: kind 5 a tag kind must be numeric"
+				}
+				if strings.ToLower(strings.TrimSpace(parts[1])) != authorHex {
+					return true, "blocked: cannot delete addressable coordinates belonging to another pubkey"
+				}
+				hasTarget = true
+			}
+		}
+		if !hasTarget {
+			return true, "invalid: kind 5 deletion requires at least one e or a target tag"
+		}
+	case domain.KindProductListing:
+		pl, err := domain.ParseProductListing(ev)
+		if err != nil {
+			return true, "invalid: " + err.Error()
+		}
+		parsedListing = pl
 	case domain.KindShippingOption:
 		if _, err := domain.ParseShippingOption(ev); err != nil {
 			return true, "invalid: " + err.Error()
@@ -320,22 +389,26 @@ func enforceConduitWriteRules(
 		return false, ""
 	}
 
-	// 8. Enforce Shared Foundation moderation, Brainstorm WoT threshold, and subscription tier listing quota
-	if ev.Kind == domain.KindProductListing || ev.Kind == domain.KindShippingOption ||
-		ev.Kind == domain.KindEventMarket || ev.Kind == domain.KindMerchantBooth {
-		var wot float64
-		var policyStatus, role string
-		var capLimit int
-		var subExp *time.Time
+	// 8. Enforce Shared Foundation moderation across all author-attributed writes,
+	//    plus Brainstorm WoT threshold and subscription tier listing quota on commerce kinds.
+	isCommerceKind := ev.Kind == domain.KindProductListing || ev.Kind == domain.KindShippingOption ||
+		ev.Kind == domain.KindEventMarket || ev.Kind == domain.KindMerchantBooth
 
-		err := db.QueryRow(ctx, `
-			SELECT wot_score, policy_status, role, active_listing_cap, subscription_expires_at
-			FROM public.profiles WHERE pubkey = $1`, authorHex).
-			Scan(&wot, &policyStatus, &role, &capLimit, &subExp)
-		if err == nil {
-			if policyStatus == "blocked" {
-				return true, "blocked: account suspended under ACE Relay marketplace policy"
-			}
+	var wot float64
+	var policyStatus, role string
+	var capLimit int
+	var subExp *time.Time
+
+	profErr := db.QueryRow(ctx, `
+		SELECT wot_score, policy_status, role, active_listing_cap, subscription_expires_at
+		FROM public.profiles WHERE pubkey = $1`, authorHex).
+		Scan(&wot, &policyStatus, &role, &capLimit, &subExp)
+	if profErr == nil && policyStatus == "blocked" {
+		return true, "blocked: account suspended under ACE Relay marketplace policy"
+	}
+
+	if isCommerceKind {
+		if profErr == nil {
 			if role != "admin" && wot < cfg.MinPublishWoT {
 				return true, "blocked: insufficient Brainstorm Web of Trust score to publish commerce listings"
 			}
@@ -349,16 +422,16 @@ func enforceConduitWriteRules(
 			capLimit = cfg.FreeTierListingCap
 		}
 
-		// Quota check for new kind:30402 listings (updates to an existing d-tag are always allowed)
-		if ev.Kind == domain.KindProductListing {
-			dTag := ev.Tags.GetD()
+		// Quota check for new kind:30402 listings using the canonical parsed d-tag
+		// (updates to an existing d-tag are always allowed)
+		if ev.Kind == domain.KindProductListing && parsedListing != nil {
 			var existing bool
 			var activeCount int
 			_ = db.QueryRow(ctx, `
 				SELECT
 					EXISTS(SELECT 1 FROM public.marketplace_listings WHERE pubkey = $1 AND d_tag = $2),
 					(SELECT COUNT(*) FROM public.marketplace_listings WHERE pubkey = $1 AND status = 'active')`,
-				authorHex, dTag).Scan(&existing, &activeCount)
+				authorHex, parsedListing.DTag).Scan(&existing, &activeCount)
 
 			if !existing && activeCount >= capLimit {
 				return true, "blocked: active listing cap reached; upgrade via /api/v1/subscriptions/upgrade or ContextVM"

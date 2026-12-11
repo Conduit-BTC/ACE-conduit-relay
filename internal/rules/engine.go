@@ -282,7 +282,32 @@ func (e *Engine) SyncFromSupabase(ctx context.Context, db *pgxpool.Pool) error {
 func (e *Engine) Snapshot() (MonetizationRuleset, string) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return e.current, e.source
+	return cloneRuleset(e.current), e.source
+}
+
+func cloneRuleset(in MonetizationRuleset) MonetizationRuleset {
+	out := in
+	if in.Tiers != nil {
+		out.Tiers = make(map[string]TierSpec, len(in.Tiers))
+		for k, v := range in.Tiers {
+			v.EntitledCapabilities = slices.Clone(v.EntitledCapabilities)
+			out.Tiers[k] = v
+		}
+	}
+	if in.Capabilities != nil {
+		out.Capabilities = make(map[string]CapabilityPolicy, len(in.Capabilities))
+		for k, v := range in.Capabilities {
+			v.AllowedTiers = slices.Clone(v.AllowedTiers)
+			v.Delivery.RedactFieldsWhenUnpaid = slices.Clone(v.Delivery.RedactFieldsWhenUnpaid)
+			if v.QueryFilter != nil {
+				qf := *v.QueryFilter
+				v.QueryFilter = &qf
+			}
+			out.Capabilities[k] = v
+		}
+	}
+	out.Placement.PromotedSlots.PinnedCoordinates = slices.Clone(in.Placement.PromotedSlots.PinnedCoordinates)
+	return out
 }
 
 func (e *Engine) Capability(key string) (CapabilityPolicy, bool) {
@@ -314,15 +339,17 @@ func (e *Engine) IsSubscriberEntitled(ctx context.Context, db *pgxpool.Pool, pub
 	}
 	capPol, hasCap := e.Capability(capabilityKey)
 
-	// 1. Check explicit `public.subscriber_entitlements` ledger first
+	// 1. Check explicit `public.subscriber_entitlements` ledger first (enforcing profile moderation status)
 	rows, err := db.Query(ctx, `
-		SELECT tier, entitled_capabilities
-		FROM public.subscriber_entitlements
-		WHERE pubkey = $1
-		  AND status = 'active'
-		  AND starts_at <= NOW()
-		  AND expires_at > NOW()
-		ORDER BY expires_at DESC`, pubkey)
+		SELECT se.tier, se.entitled_capabilities
+		FROM public.subscriber_entitlements se
+		JOIN public.profiles p ON p.pubkey = se.pubkey
+		WHERE se.pubkey = $1
+		  AND p.policy_status = 'allowed'
+		  AND se.status = 'active'
+		  AND se.starts_at <= NOW()
+		  AND se.expires_at > NOW()
+		ORDER BY se.expires_at DESC`, pubkey)
 	if err == nil {
 		defer rows.Close()
 		for rows.Next() {
@@ -399,16 +426,26 @@ func (e *Engine) GrantSubscriptionEntitlement(
 		return tierSpec, nil
 	}
 
-	_, err := db.Exec(ctx, `
-		INSERT INTO public.profiles (pubkey, role, subscription_tier, active_listing_cap, subscription_expires_at)
-		VALUES ($1, 'merchant', $2, $3, NOW() + ($4 || ' days')::interval)
-		ON CONFLICT (pubkey) DO UPDATE SET
-			role = CASE WHEN public.profiles.role = 'admin' THEN 'admin' ELSE 'merchant' END,
-			subscription_tier = $2,
-			active_listing_cap = GREATEST(public.profiles.active_listing_cap, $3),
-			subscription_expires_at = GREATEST(COALESCE(public.profiles.subscription_expires_at, NOW()), NOW()) + ($4 || ' days')::interval`,
-		pubkey, tierName, tierSpec.ActiveListingCap, fmt.Sprintf("%d", tierSpec.DurationDays))
+	tx, err := db.Begin(ctx)
 	if err != nil {
+		return tierSpec, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	freeCap := 10
+	if e.cfg != nil && e.cfg.FreeTierListingCap > 0 {
+		freeCap = e.cfg.FreeTierListingCap
+	}
+
+	// Ensure profile row exists and promote buyer -> merchant (preserving admin).
+	// `subscription_tier`, `active_listing_cap`, and `subscription_expires_at` are synchronized
+	// authoritatively by `trg_sync_profile_entitlement` upon inserting into `subscriber_entitlements`.
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO public.profiles (pubkey, role, active_listing_cap)
+		VALUES ($1, 'merchant', $2)
+		ON CONFLICT (pubkey) DO UPDATE SET
+			role = CASE WHEN public.profiles.role = 'admin' THEN 'admin' ELSE 'merchant' END`,
+		pubkey, freeCap); err != nil {
 		return tierSpec, err
 	}
 
@@ -416,38 +453,73 @@ func (e *Engine) GrantSubscriptionEntitlement(
 	if strings.TrimSpace(paymentHash) != "" {
 		h := strings.ToLower(strings.TrimSpace(paymentHash))
 		payHashPtr = &h
+
+		var alreadyGranted bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM public.subscriber_entitlements WHERE payment_hash = $1
+			)`, h).Scan(&alreadyGranted); err == nil && alreadyGranted {
+			return tierSpec, tx.Commit(ctx)
+		}
 	}
 	caps := tierSpec.EntitledCapabilities
 	if caps == nil {
 		caps = []string{}
 	}
 
-	_, err = db.Exec(ctx, `
+	// Stack renewal duration onto any active unexpired entitlement for the same (pubkey, tier)
+	// so early renewals never lose remaining paid days when `trg_sync_profile_entitlement` fires.
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO public.subscriber_entitlements (
 			pubkey, tier, status, active_listing_cap, entitled_capabilities,
 			placement_boost, payment_hash, source, starts_at, expires_at
 		) VALUES (
 			$1, $2, 'active', $3, $4,
-			$5, $6, $7, NOW(), NOW() + ($8 || ' days')::interval
+			$5, $6, $7, NOW(),
+			GREATEST(
+				COALESCE((
+					SELECT MAX(se.expires_at)
+					FROM public.subscriber_entitlements se
+					WHERE se.pubkey = $1
+					  AND se.tier = $2
+					  AND se.status = 'active'
+					  AND se.expires_at > NOW()
+				), NOW()),
+				NOW()
+			) + ($8 || ' days')::interval
 		)`,
 		pubkey, tierName, tierSpec.ActiveListingCap, caps,
-		tierSpec.PlacementBoostMultiplier, payHashPtr, source, fmt.Sprintf("%d", tierSpec.DurationDays))
-	return tierSpec, err
+		tierSpec.PlacementBoostMultiplier, payHashPtr, source, fmt.Sprintf("%d", tierSpec.DurationDays)); err != nil {
+		return tierSpec, err
+	}
+
+	return tierSpec, tx.Commit(ctx)
 }
 
 // ApplyDeliveryRules filters, caps, and optionally redacts fields from feed items based on the active JSON ruleset.
 func (e *Engine) ApplyDeliveryRules(cards []map[string]any, isPaidOrEntitled bool, pol CapabilityPolicy) []map[string]any {
-	maxItems := pol.Delivery.FreeMaxLimit
-	if isPaidOrEntitled || maxItems <= 0 {
-		if pol.Delivery.PaidMaxLimit > 0 {
-			maxItems = pol.Delivery.PaidMaxLimit
+	hasExplicitLimits := pol.Delivery.FreeMaxLimit > 0 || pol.Delivery.PaidMaxLimit > 0
+	var maxItems int
+	if isPaidOrEntitled {
+		maxItems = pol.Delivery.PaidMaxLimit
+		if maxItems <= 0 {
+			maxItems = pol.Delivery.FreeMaxLimit
 		}
+	} else {
+		maxItems = pol.Delivery.FreeMaxLimit
+	}
+	if hasExplicitLimits && maxItems <= 0 {
+		return []map[string]any{}
 	}
 
 	out := make([]map[string]any, 0, len(cards))
 	for _, c := range cards {
 		if pol.Delivery.RequireShoppingReady {
-			if ready, ok := c["unilateral_checkout"].(bool); ok && !ready {
+			ready, ok := c["unilateral_checkout"].(bool)
+			if !ok {
+				ready, ok = c["merchant_shopping_ready"].(bool)
+			}
+			if !ok || !ready {
 				continue
 			}
 		}
@@ -492,6 +564,20 @@ func (e *Engine) ApplyProductPlacement(
 	organicCards []map[string]any,
 	country string,
 ) []map[string]any {
+	return e.ApplyProductPlacementWithFilters(ctx, db, feedScope, organicCards, country, "", "")
+}
+
+// ApplyProductPlacementWithFilters additionally constrains promoted slots to match any active
+// category or `product_format` (`digital` | `physical`) filter on scoped/custom feeds.
+func (e *Engine) ApplyProductPlacementWithFilters(
+	ctx context.Context,
+	db *pgxpool.Pool,
+	feedScope string,
+	organicCards []map[string]any,
+	country string,
+	category string,
+	productFormat string,
+) []map[string]any {
 	pl := e.Placement()
 	for _, c := range organicCards {
 		if _, ok := c["placement"]; !ok {
@@ -507,7 +593,15 @@ func (e *Engine) ApplyProductPlacement(
 		label = "promoted"
 	}
 
+	catLower := strings.ToLower(strings.TrimSpace(category))
+	fmtLower := strings.ToLower(strings.TrimSpace(productFormat))
+	if fmtLower != "digital" && fmtLower != "physical" {
+		fmtLower = ""
+	}
+
 	// Collect promoted coordinates from both JSON `pinned_coordinates` and active `public.paid_placements`
+	// (applying listing/merchant/country/category/format eligibility BEFORE paid_placements LIMIT so
+	// out-of-filter placements cannot crowd out eligible promoted slots).
 	var targetCoords []string
 	for _, pc := range pl.PromotedSlots.PinnedCoordinates {
 		if strings.TrimSpace(pc) != "" {
@@ -516,15 +610,25 @@ func (e *Engine) ApplyProductPlacement(
 	}
 
 	rows, err := db.Query(ctx, `
-		SELECT target_coordinate
-		FROM public.paid_placements
-		WHERE status = 'active'
-		  AND starts_at <= NOW()
-		  AND expires_at > NOW()
-		  AND target_coordinate IS NOT NULL
-		  AND (feed_scope = 'all' OR feed_scope = $1)
-		ORDER BY priority_order ASC, boost_multiplier DESC
-		LIMIT $2`, feedScope, pl.PromotedSlots.MaxSlots*2)
+		SELECT pp.target_coordinate
+		FROM public.paid_placements pp
+		JOIN public.marketplace_listings ml ON ml.coordinate = pp.target_coordinate
+		JOIN public.profiles p ON p.pubkey = ml.pubkey
+		WHERE pp.status = 'active'
+		  AND pp.starts_at <= NOW()
+		  AND pp.expires_at > NOW()
+		  AND pp.target_coordinate IS NOT NULL
+		  AND (pp.feed_scope = 'all' OR pp.feed_scope = $1)
+		  AND ml.status = 'active'
+		  AND ml.visibility <> 'hidden'
+		  AND ml.policy_status = 'allowed'
+		  AND p.policy_status = 'allowed'
+		  AND p.wot_score >= $2
+		  AND ($3 = '' OR '*' = ANY(ml.shippable_countries) OR $3 = ANY(ml.shippable_countries) OR cardinality(ml.shippable_countries) = 0)
+		  AND ($4 = '' OR $4 = ANY(ml.categories))
+		  AND ($5 = '' OR ml.product_format = $5)
+		ORDER BY pp.priority_order ASC, pp.boost_multiplier DESC
+		LIMIT $6`, feedScope, pl.MinWoTForPlacement, country, catLower, fmtLower, pl.PromotedSlots.MaxSlots*2)
 	if err == nil {
 		for rows.Next() {
 			var tc string
@@ -538,7 +642,8 @@ func (e *Engine) ApplyProductPlacement(
 		return organicCards
 	}
 
-	// Hydrate only promoted items whose merchant satisfies `min_wot_for_placement` & `policy_status = 'allowed'`
+	// Hydrate only promoted items whose merchant satisfies `min_wot_for_placement`, `policy_status = 'allowed'`,
+	// and any active shopper country / category / product_format constraints.
 	pRows, pErr := db.Query(ctx, `
 		SELECT ml.coordinate, ml.event_id, ml.pubkey, ml.d_tag, ml.title, ml.summary,
 		       ml.price_amount, ml.price_currency, ml.image_urls,
@@ -553,8 +658,10 @@ func (e *Engine) ApplyProductPlacement(
 		  AND p.policy_status = 'allowed'
 		  AND p.wot_score >= $2
 		  AND ($3 = '' OR '*' = ANY(ml.shippable_countries) OR $3 = ANY(ml.shippable_countries) OR cardinality(ml.shippable_countries) = 0)
+		  AND ($5 = '' OR $5 = ANY(ml.categories))
+		  AND ($6 = '' OR ml.product_format = $6)
 		ORDER BY array_position($1::text[], ml.coordinate) ASC
-		LIMIT $4`, targetCoords, pl.MinWoTForPlacement, country, pl.PromotedSlots.MaxSlots)
+		LIMIT $4`, targetCoords, pl.MinWoTForPlacement, country, pl.PromotedSlots.MaxSlots, catLower, fmtLower)
 	if pErr != nil {
 		return organicCards
 	}

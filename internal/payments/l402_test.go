@@ -128,6 +128,24 @@ func TestL402HardenedSecurityLifecycle(t *testing.T) {
 	if _, err := lnbits.LookupInvoice(context.Background(), "../../api/v1/wallet"); err == nil {
 		t.Fatalf("expected path-traversal payment_hash to be rejected")
 	}
+
+	// 6. VerifyAndConsumeL402TokenForActor MUST NOT burn a valid paid token when requiredPubkey mismatches macaroon pubkey
+	actorBundle, err := svc.MintChallenge(context.Background(), "l402", "subscription_pro", 21000, merchPK, "", "")
+	if err != nil {
+		t.Fatalf("MintChallenge failed: %v", err)
+	}
+	actorToken := actorBundle.MacaroonB64 + ":" + mockLN.Preimage()
+	otherPK := nostr.GetPublicKey(nostr.Generate()).Hex()
+	if gotPeek := PeekMacaroonPubkey(actorToken); gotPeek != merchPK {
+		t.Fatalf("expected PeekMacaroonPubkey=%s, got %s", merchPK, gotPeek)
+	}
+	if _, _, err := svc.VerifyAndConsumeL402TokenForActor(context.Background(), actorToken, "subscription_pro", 21000, otherPK); err == nil {
+		t.Fatalf("expected pubkey mismatch to fail")
+	}
+	// Token must STILL be redeemable by the rightful bound pubkey!
+	if _, _, err := svc.VerifyAndConsumeL402TokenForActor(context.Background(), actorToken, "subscription_pro", 21000, merchPK); err != nil {
+		t.Fatalf("expected unburned token to remain redeemable by rightful pubkey, got %v", err)
+	}
 }
 
 func TestParseNWCURI(t *testing.T) {

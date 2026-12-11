@@ -26,6 +26,7 @@ import (
 	"github.com/conduit-market/newrelay/internal/httpapi"
 	"github.com/conduit-market/newrelay/internal/payments"
 	"github.com/conduit-market/newrelay/internal/relay"
+	"github.com/conduit-market/newrelay/internal/rules"
 	"github.com/joho/godotenv"
 )
 
@@ -78,6 +79,8 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	relayPK := nostr.GetPublicKey(relaySK)
 	oracleSK := nostr.Generate()
 	oraclePK := nostr.GetPublicKey(oracleSK)
+	oracle2SK := nostr.Generate()
+	oracle2PK := nostr.GetPublicKey(oracle2SK)
 	orgSK := nostr.Generate()
 	orgPK := nostr.GetPublicKey(orgSK)
 	merchSK := nostr.Generate()
@@ -89,7 +92,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	cfg.RelayPrivkey = relaySK.Hex()
 	cfg.RelayPubkey = relayPK.Hex()
 	cfg.ConduitRootObserverPubkey = relayPK.Hex()
-	cfg.BrainstormTrustedSigners = []string{oraclePK.Hex()}
+	cfg.BrainstormTrustedSigners = []string{oraclePK.Hex(), oracle2PK.Hex()}
 	cfg.FreeTierListingCap = 2
 	cfg.ProTierListingCap = 250
 	cfg.MinPublishWoT = 0.05
@@ -106,19 +109,22 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect Supabase pooler failed: %v", err)
 	}
-	defer pool.Close()
 
-	// Clean up test actors at the end of the run so the live database stays spotless
+	// Clean up test actors BEFORE closing the pool (`defer` runs before `t.Cleanup`, so closing
+	// the pool inside `t.Cleanup` after deleting test rows ensures cleanup queries actually execute).
 	var createdPaymentHashes []string
+	var extraEventIDs []string
 	t.Cleanup(func() {
+		defer pool.Close()
 		cleanCtx, cCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cCancel()
-		testPKs := []string{relayPK.Hex(), oraclePK.Hex(), orgPK.Hex(), merchPK.Hex(), buyerPK.Hex()}
+		testPKs := []string{relayPK.Hex(), oraclePK.Hex(), oracle2PK.Hex(), orgPK.Hex(), merchPK.Hex(), buyerPK.Hex()}
 		_, _ = pool.Exec(cleanCtx, `DELETE FROM public.payment_challenges WHERE payment_hash = ANY($1) OR payer_pubkey = ANY($2)`, createdPaymentHashes, testPKs)
 		_, _ = pool.Exec(cleanCtx, `DELETE FROM public.contextvm_sessions WHERE client_pubkey = ANY($1)`, testPKs)
 		_, _ = pool.Exec(cleanCtx, `DELETE FROM public.wot_assertions_cache WHERE subject_pubkey = ANY($1) OR observer_pubkey = ANY($1)`, testPKs)
 		_, _ = pool.Exec(cleanCtx, `DELETE FROM public.entity_tags WHERE author_pubkey = ANY($1) OR target_pubkey = ANY($1)`, testPKs)
-		_, _ = pool.Exec(cleanCtx, `DELETE FROM public.nostr_events WHERE pubkey = ANY($1)`, testPKs)
+		_, _ = pool.Exec(cleanCtx, `DELETE FROM public.event_deletions WHERE pubkey = ANY($1)`, testPKs)
+		_, _ = pool.Exec(cleanCtx, `DELETE FROM public.nostr_events WHERE pubkey = ANY($1) OR id = ANY($2)`, testPKs, extraEventIDs)
 		_, _ = pool.Exec(cleanCtx, `DELETE FROM public.profiles WHERE pubkey = ANY($1)`, testPKs)
 	})
 
@@ -127,7 +133,9 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	store := relay.NewPostgresStore(pool, reconciler)
 	lnMock := &liveTestLightning{}
 	l402Svc := payments.NewL402Service(cfg, pool, lnMock)
+	rulesEng := rules.NewEngine(cfg)
 	ctxVM := contextvm.NewServer(cfg, pool, bsSvc, l402Svc)
+	ctxVM.SetRulesEngine(rulesEng)
 	khatruRelay := relay.NewKhatruRelay(cfg, pool, store, bsSvc, ctxVM)
 
 	apiRouter := httpapi.NewRouter(httpapi.Dependencies{
@@ -137,6 +145,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 		BS:    bsSvc,
 		L402:  l402Svc,
 		CtxVM: ctxVM,
+		Rules: rulesEng,
 	})
 	khatruRelay.Router().Handle("/api/", apiRouter)
 
@@ -214,7 +223,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 		PubKey:    merchPK,
 		CreatedAt: nostr.Now(),
 		Kind:      domain.KindProfile,
-		Tags:      nostr.Tags{{"payment_preference", "lud16"}, {"t", "ceramics"}},
+		Tags:      nostr.Tags{{"payment_preference", "lud16"}, {"t", "ceramics"}, {"service_area", "US-TX"}},
 		Content:   string(profJSON),
 	}
 	_ = profEv.Sign(merchSK)
@@ -332,23 +341,304 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	}
 	replayResp.Body.Close()
 
-	// Now 3rd product succeeds under Pro tier!
-	if err := wsClient.Publish(ctx, teapot); err != nil {
-		t.Fatalf("expected 3rd product to succeed after Pro upgrade, got %v", err)
+	// Publish a pickup-only physical listing (no shipping_option refs) BEFORE out-of-order 30406 backfill
+	// to verify refreshMerchantShippingDerivedState handles empty/non-array shipping_option_refs cleanly!
+	pickupPlatter := nostr.Event{
+		PubKey:    merchPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindProductListing,
+		Tags: nostr.Tags{
+			{"d", "pickup-platter"},
+			{"title", "Kiln-Side Pickup Platter"},
+			{"type", "simple", "physical"},
+			{"price", "60.00", "USD"},
+			{"stock", "4"},
+			{"image", "https://blossom.conduit.market/platter.jpg", "1024x1024", "0"},
+			{"weight", "900", "g"},
+			{"location", "Austin Studio"},
+			{"t", "ceramics"},
+		},
+		Content: "Local pickup platter",
+	}
+	_ = pickupPlatter.Sign(merchSK)
+	if err := wsClient.Publish(ctx, pickupPlatter); err != nil {
+		t.Fatalf("publish pickup-only listing failed: %v", err)
+	}
+
+	// Now out-of-order product succeeds under Pro tier (even when referencing a not-yet-published 30406 shipping option)!
+	teapotOutOrder := buildProductEvent(merchSK, "woodfired-teapot", "Wood-Fired Teapot", "95.00", "30406:"+merchPK.Hex()+":de-express")
+	if err := wsClient.Publish(ctx, teapotOutOrder); err != nil {
+		t.Fatalf("expected product to succeed after Pro upgrade, got %v", err)
+	}
+	// Before de-express arrives, unresolved shipping_option must NOT make woodfired-teapot appear to JP shoppers!
+	if containsCoord(getJSONMap(t, ts.URL+"/api/v1/feeds/favorites?country=JP&limit=48")["products"], "30402:"+merchPK.Hex()+":woodfired-teapot") {
+		t.Fatalf("unresolved shipping_option reference must not broaden visibility to JP")
+	}
+
+	// Publish the referenced kind:30406 shipping option AFTER the product -> backfill MUST populate DE geo-fulfillment!
+	deShipEv := nostr.Event{
+		PubKey:    merchPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "de-express"},
+			{"title", "Germany Express"},
+			{"price", "18.00", "USD"},
+			{"service", "express"},
+			{"country", "DE"},
+		},
+		Content: "DHL Express DE",
+	}
+	_ = deShipEv.Sign(merchSK)
+	if err := wsClient.Publish(ctx, deShipEv); err != nil {
+		t.Fatalf("publish out-of-order DE kind:30406 failed: %v", err)
+	}
+	favDE := getJSONMap(t, ts.URL+"/api/v1/feeds/favorites?country=DE&limit=48")
+	if !containsCoord(favDE["products"], "30402:"+merchPK.Hex()+":woodfired-teapot") {
+		t.Fatalf("expected out-of-order kind:30406 backfill to make woodfired-teapot discoverable for DE shoppers")
+	}
+
+	// Deleting de-express via NIP-09 MUST remove DE shipping coverage WITHOUT broadening visibility to JP!
+	delDeShip := nostr.Event{
+		PubKey:    merchPK,
+		CreatedAt: deShipEv.CreatedAt + 1,
+		Kind:      domain.KindDeletion,
+		Tags:      nostr.Tags{{"e", deShipEv.ID.Hex()}},
+	}
+	_ = delDeShip.Sign(merchSK)
+	if err := wsClient.Publish(ctx, delDeShip); err != nil {
+		t.Fatalf("delete de-express kind:30406 failed: %v", err)
+	}
+	if containsCoord(getJSONMap(t, ts.URL+"/api/v1/feeds/favorites?country=JP&limit=48")["products"], "30402:"+merchPK.Hex()+":woodfired-teapot") {
+		t.Fatalf("SECURITY/LOGIC FAILURE: deleting DE shipping option broadened woodfired-teapot visibility to JP")
+	}
+	if containsCoord(getJSONMap(t, ts.URL+"/api/v1/feeds/favorites?country=DE&limit=48")["products"], "30402:"+merchPK.Hex()+":woodfired-teapot") {
+		t.Fatalf("expected deleted DE shipping option to stop matching DE shoppers")
+	}
+
+	// Verify unfinished reconciliation recovery: if a winning raw nostr_events row exists without its marketplace_listings
+	// projection, re-saving the same winning event MUST repair the missing marketplace_listings row!
+	_, _ = pool.Exec(ctx, `DELETE FROM public.marketplace_listings WHERE coordinate = $1`, "30402:"+merchPK.Hex()+":espresso-cup")
+	if err := store.SaveEvent(ctx, mug2); err != nil {
+		t.Fatalf("re-save mug2 winner failed: %v", err)
+	}
+	var repairedExists bool
+	_ = pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM public.marketplace_listings WHERE coordinate = $1)`, "30402:"+merchPK.Hex()+":espresso-cup").Scan(&repairedExists)
+	if !repairedExists {
+		t.Fatalf("expected SaveEvent retry on stored winner to repair missing marketplace_listings projection")
+	}
+
+	// Verify distinct verbatim NIP-01 addressable `d` tags (`stoneware-mug` vs ` stoneware-mug `) can be published, queried, and deleted independently
+	spacedMug := buildProductEvent(merchSK, " stoneware-mug ", "Spaced Stoneware Mug", "31.00", "30406:"+merchPK.Hex()+":us-ca")
+	if err := wsClient.Publish(ctx, spacedMug); err != nil {
+		t.Fatalf("publish whitespace-distinct d-tag listing failed: %v", err)
+	}
+	var distinctMugCount int
+	_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.nostr_events WHERE pubkey = $1 AND kind = 30402 AND d_tag IN ('stoneware-mug', ' stoneware-mug ')`, merchPK.Hex()).Scan(&distinctMugCount)
+	if distinctMugCount != 2 {
+		t.Fatalf("expected 2 distinct raw addressable events for 'stoneware-mug' and ' stoneware-mug ', got %d", distinctMugCount)
+	}
+	delSpaced := nostr.Event{
+		PubKey:    merchPK,
+		CreatedAt: spacedMug.CreatedAt + 1,
+		Kind:      domain.KindDeletion,
+		Tags:      nostr.Tags{{"a", "30402:" + merchPK.Hex() + ": stoneware-mug "}},
+	}
+	_ = delSpaced.Sign(merchSK)
+	if err := wsClient.Publish(ctx, delSpaced); err != nil {
+		t.Fatalf("delete whitespace-distinct d-tag failed: %v", err)
+	}
+	var baseMugStillStored bool
+	_ = pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM public.nostr_events WHERE pubkey = $1 AND kind = 30402 AND d_tag = 'stoneware-mug')`, merchPK.Hex()).Scan(&baseMugStillStored)
+	if !baseMugStillStored {
+		t.Fatalf("deleting ' stoneware-mug ' must not delete 'stoneware-mug'")
+	}
+
+	// Verify older kind:30382 assertion replay from a 2nd trusted signer does NOT downgrade newer winning WoT score
+	staleAssert := nostr.Event{
+		PubKey:    oracle2PK,
+		CreatedAt: nostr.Now() - 30,
+		Kind:      domain.KindNIP85UserAssert,
+		Tags: nostr.Tags{
+			{"d", merchPK.Hex()},
+			{"observer", relayPK.Hex()},
+			{"rank", "10"},
+			{"score", "0.01"},
+		},
+	}
+	_ = staleAssert.Sign(oracle2SK)
+	if err := store.SaveEvent(ctx, staleAssert); err != nil {
+		t.Fatalf("save stale oracle2 assertion failed: %v", err)
+	}
+	// Replay staleAssert (RowsAffected=0 on nostr_events, current winner for oracle2PK) -> must NOT overwrite 0.82!
+	_ = store.SaveEvent(ctx, staleAssert)
+	var currentMerchWoT float64
+	_ = pool.QueryRow(ctx, `SELECT wot_score FROM public.profiles WHERE pubkey = $1`, merchPK.Hex()).Scan(&currentMerchWoT)
+	if currentMerchWoT < 0.80 {
+		t.Fatalf("stale assertion replay downgraded merchant wot_score to %v (expected >=0.82)", currentMerchWoT)
+	}
+
+	// Verify physical product WITHOUT weight/dimensions stays not shopping-ready after shipping backfill,
+	// AND countryless pickup option does NOT emit '*' wildcard to JP shoppers!
+	noWeightBowl := nostr.Event{
+		PubKey:    merchPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindProductListing,
+		Tags: nostr.Tags{
+			{"d", "unweighed-bowl"},
+			{"title", "Unweighed Bowl"},
+			{"type", "simple", "physical"},
+			{"price", "28.00", "USD"},
+			{"image", "https://blossom.conduit.market/bowl.jpg"},
+			{"shipping_option", "30406:" + merchPK.Hex() + ":us-ca", "0"},
+			{"shipping_option", "30406:" + merchPK.Hex() + ":studio-pickup", "0"},
+			{"t", "ceramics"},
+		},
+	}
+	_ = noWeightBowl.Sign(merchSK)
+	if err := wsClient.Publish(ctx, noWeightBowl); err != nil {
+		t.Fatalf("publish noWeightBowl failed: %v", err)
+	}
+	pickupOptEv := nostr.Event{
+		PubKey:    merchPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "studio-pickup"},
+			{"title", "Austin Studio Pickup"},
+			{"price", "0", "USD"},
+			{"service", "pickup"},
+			{"location", "Austin, TX"},
+		},
+	}
+	_ = pickupOptEv.Sign(merchSK)
+	if err := wsClient.Publish(ctx, pickupOptEv); err != nil {
+		t.Fatalf("publish studio-pickup 30406 failed: %v", err)
+	}
+	var bowlReady bool
+	_ = pool.QueryRow(ctx, `SELECT product_shopping_ready FROM public.marketplace_listings WHERE coordinate = $1`, "30402:"+merchPK.Hex()+":unweighed-bowl").Scan(&bowlReady)
+	if bowlReady {
+		t.Fatalf("physical listing without weight or dimensions must remain product_shopping_ready=false after shipping backfill")
+	}
+	if containsCoord(getJSONMap(t, ts.URL+"/api/v1/feeds/favorites?country=JP&limit=48")["products"], "30402:"+merchPK.Hex()+":unweighed-bowl") {
+		t.Fatalf("countryless pickup option must not override US/CA shipping restriction with worldwide '*' for JP shoppers")
+	}
+
+	// Verify a listing referencing ONLY a countryless pickup option stays visible to US shoppers
+	// even when the merchant declared subdivision service_area=US-TX and later publishes an unrelated CA shipping option!
+	pickupOnlyVase := nostr.Event{
+		PubKey:    merchPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindProductListing,
+		Tags: nostr.Tags{
+			{"d", "studio-vase"},
+			{"title", "Studio Pickup Vase"},
+			{"type", "simple", "physical"},
+			{"price", "45.00", "USD"},
+			{"image", "https://blossom.conduit.market/vase.jpg"},
+			{"weight", "600", "g"},
+			{"shipping_option", "30406:" + merchPK.Hex() + ":studio-pickup", "0"},
+			{"t", "ceramics"},
+		},
+	}
+	_ = pickupOnlyVase.Sign(merchSK)
+	if err := wsClient.Publish(ctx, pickupOnlyVase); err != nil {
+		t.Fatalf("publish studio-vase failed: %v", err)
+	}
+	caOnlyShip := nostr.Event{
+		PubKey:    merchPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "ca-only"},
+			{"title", "Canada Only"},
+			{"price", "12.00", "USD"},
+			{"service", "standard"},
+			{"country", "CA"},
+		},
+	}
+	_ = caOnlyShip.Sign(merchSK)
+	if err := wsClient.Publish(ctx, caOnlyShip); err != nil {
+		t.Fatalf("publish ca-only 30406 failed: %v", err)
+	}
+	if !containsCoord(getJSONMap(t, ts.URL+"/api/v1/feeds/favorites?country=US&region=US-TX&limit=48")["products"], "30402:"+merchPK.Hex()+":studio-vase") {
+		t.Fatalf("expected countryless pickup-only studio-vase to remain visible to US-TX shoppers after unrelated CA shipping option")
 	}
 
 	// Verify JSON Monetization Ruleset:
-	// (a) Unpaid caller hitting /api/v1/feeds/custom/verified_ready gets freemium_preview with merchant_wot_score redacted
-	previewCustom := getJSONMap(t, ts.URL+"/api/v1/feeds/custom/verified_ready?country=US")
+	// (a) Unpaid caller hitting /api/v1/feeds/custom/verified_ready gets freemium_preview with merchant_wot_score redacted,
+	//     and explicit ?limit=1 is respected even when plan free_max_limit=5!
+	previewCustom := getJSONMap(t, ts.URL+"/api/v1/feeds/custom/verified_ready?country=US&limit=1")
 	if previewCustom["access_grant"] != "freemium_preview" {
 		t.Fatalf("expected freemium_preview grant on unpaid custom feed, got %v", previewCustom["access_grant"])
 	}
-	if prods, ok := previewCustom["products"].([]any); ok && len(prods) > 0 {
-		firstCard := prods[0].(map[string]any)
-		if _, leaked := firstCard["merchant_wot_score"]; leaked {
-			t.Fatalf("expected merchant_wot_score to be redacted in unpaid freemium preview")
+	if prods, ok := previewCustom["products"].([]any); ok {
+		if len(prods) > 1 {
+			t.Fatalf("expected custom feed to respect ?limit=1, got %d items", len(prods))
+		}
+		if len(prods) > 0 {
+			firstCard := prods[0].(map[string]any)
+			if _, leaked := firstCard["merchant_wot_score"]; leaked {
+				t.Fatalf("expected merchant_wot_score to be redacted in unpaid freemium preview")
+			}
 		}
 	}
+
+	// Verify format-filtered custom search + promoted slot format filtering (including paid_placements beyond MaxSlots) + per-tier subscriber boost SQL
+	digGuide := nostr.Event{
+		PubKey:    merchPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindProductListing,
+		Tags: nostr.Tags{
+			{"d", "glaze-ebook"},
+			{"title", "Stoneware Glaze Digital Guide"},
+			{"type", "simple", "digital"},
+			{"price", "12.00", "USD"},
+			{"image", "https://blossom.conduit.market/ebook.jpg"},
+			{"t", "ceramics"},
+		},
+	}
+	_ = digGuide.Sign(merchSK)
+	if err := wsClient.Publish(ctx, digGuide); err != nil {
+		t.Fatalf("publish digital guide failed: %v", err)
+	}
+	// Insert 2 higher-priority physical paid_placements and 1 lower-priority digital paid_placement with MaxSlots=1
+	_, _ = pool.Exec(ctx, `
+		INSERT INTO public.paid_placements (target_coordinate, pubkey, feed_scope, priority_order, status, starts_at, expires_at)
+		VALUES
+		  ($1, $4, 'all', 1, 'active', NOW() - INTERVAL '1 minute', NOW() + INTERVAL '1 hour'),
+		  ($2, $4, 'all', 2, 'active', NOW() - INTERVAL '1 minute', NOW() + INTERVAL '1 hour'),
+		  ($3, $4, 'all', 3, 'active', NOW() - INTERVAL '1 minute', NOW() + INTERVAL '1 hour')`,
+		"30402:"+merchPK.Hex()+":stoneware-mug",
+		"30402:"+merchPK.Hex()+":espresso-cup",
+		"30402:"+merchPK.Hex()+":glaze-ebook",
+		merchPK.Hex(),
+	)
+
+	snapRules, _ := rulesEng.Snapshot()
+	snapRules.Placement.EnableSubscriberPlacementBoost = true
+	snapRules.Placement.PromotedSlots.Enabled = true
+	snapRules.Placement.PromotedSlots.MaxSlots = 1
+	snapRules.Placement.PromotedSlots.PinnedCoordinates = nil
+	rulesBytes, _ := json.Marshal(snapRules)
+	_ = rulesEng.LoadFromJSON(rulesBytes, "test_override")
+
+	digitalCustom := getJSONMap(t, ts.URL+"/api/v1/feeds/custom/verified_ready?q=Guide&format=digital&country=US")
+	if containsCoord(digitalCustom["products"], "30402:"+merchPK.Hex()+":stoneware-mug") {
+		t.Fatalf("expected promoted physical stoneware-mug NOT to leak into format=digital custom feed")
+	}
+	if !containsCoord(digitalCustom["products"], "30402:"+merchPK.Hex()+":glaze-ebook") {
+		t.Fatalf("expected eligible digital paid_placement glaze-ebook not to be crowded out by physical placements")
+	}
+	physicalCustom := getJSONMap(t, ts.URL+"/api/v1/feeds/custom/verified_ready?q=Kiln-Side&format=physical&country=US")
+	if !containsCoord(physicalCustom["products"], "30402:"+merchPK.Hex()+":pickup-platter") {
+		t.Fatalf("expected format=physical custom search to find local pickup-platter")
+	}
+	favBoosted := getJSONMap(t, ts.URL+"/api/v1/feeds/favorites?country=US&limit=48")
+	if !containsCoord(favBoosted["products"], "30402:"+merchPK.Hex()+":stoneware-mug") {
+		t.Fatalf("expected subscriber-boosted queryWeightedProducts to succeed under SimpleProtocol")
+	}
+	_ = rulesEng.LoadFromFile(cfg.MonetizationRulesPath)
 
 	// (b) Active Pro subscriber (merchPK) authenticating via NIP-98 bypasses per-call L402 on /pro/wot/export & /feeds/custom/verified_ready!
 	wotSubURL := ts.URL + "/api/v1/pro/wot/export?limit=10"
@@ -388,7 +678,35 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	}
 	downgradeResp.Body.Close()
 
-	// (d) Verify Supabase trigger `trg_sync_profile_entitlement`: revoking in `subscriber_entitlements`
+	// (d) Verify renewal duration stacking: renewing Pro while active MUST extend subscription_expires_at (~60d),
+	//     NOT clobber it back down to 30d when trg_sync_profile_entitlement fires!
+	var expBeforeRenewal time.Time
+	if err := pool.QueryRow(ctx, `SELECT subscription_expires_at FROM public.profiles WHERE pubkey = $1`, merchPK.Hex()).Scan(&expBeforeRenewal); err != nil {
+		t.Fatalf("read initial subscription_expires_at failed: %v", err)
+	}
+	renewChal, err := l402Svc.MintChallenge(ctx, "l402", "subscription_pro", 21000, merchPK.Hex(), "", "")
+	if err != nil {
+		t.Fatalf("mint renewChal failed: %v", err)
+	}
+	createdPaymentHashes = append(createdPaymentHashes, renewChal.PaymentHash)
+	renewReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/subscriptions/upgrade", bytes.NewReader(upBody))
+	renewReq.Header.Set("Content-Type", "application/json")
+	renewReq.Header.Set("Authorization", "L402 "+renewChal.MacaroonB64+":"+lnMock.Preimage())
+	renewResp, err := http.DefaultClient.Do(renewReq)
+	if err != nil || renewResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on Pro renewal, got %v %v", renewResp, err)
+	}
+	renewResp.Body.Close()
+
+	var expAfterRenewal time.Time
+	if err := pool.QueryRow(ctx, `SELECT subscription_expires_at FROM public.profiles WHERE pubkey = $1`, merchPK.Hex()).Scan(&expAfterRenewal); err != nil {
+		t.Fatalf("read renewed subscription_expires_at failed: %v", err)
+	}
+	if expAfterRenewal.Sub(expBeforeRenewal) < 29*24*time.Hour {
+		t.Fatalf("expected Pro renewal to stack +30d onto existing expiry (%v), got %v", expBeforeRenewal, expAfterRenewal)
+	}
+
+	// (e) Verify Supabase trigger `trg_sync_profile_entitlement`: revoking in `subscriber_entitlements`
 	// immediately resets `profiles.subscription_tier` to 'free', and re-activating restores 'pro'!
 	_, err = pool.Exec(ctx, `UPDATE public.subscriber_entitlements SET status = 'revoked' WHERE pubkey = $1`, merchPK.Hex())
 	if err != nil {
@@ -505,9 +823,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	if err := wsClient.Publish(ctx, gwEv); err != nil {
 		t.Fatalf("publish kind:1059 gift wrap failed: %v", err)
 	}
-	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), `DELETE FROM public.nostr_events WHERE id = $1`, gwEv.ID.Hex())
-	})
+	extraEventIDs = append(extraEventIDs, gwEv.ID.Hex())
 
 	// Unauthenticated REQ for kind:1059 MUST fail with CLOSED
 	gwFilter := nostr.Filter{Kinds: []nostr.Kind{domain.KindGiftWrap}, Tags: nostr.TagMap{"p": []string{buyerPK.Hex()}}}
@@ -523,27 +839,18 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	}
 
 	// Authenticate via NIP-42 as buyerPK and verify kind:1059 is now delivered!
-	authChallengeReady := make(chan struct{}, 1)
-	buyerWS, err := nostr.RelayConnect(ctx, wsURL, nostr.RelayOptions{
-		AuthHandler: func(_ context.Context, _ *nostr.Relay, authEv *nostr.Event) error {
-			err := authEv.Sign(buyerSK)
-			select {
-			case authChallengeReady <- struct{}{}:
-			default:
-			}
-			return err
-		},
-	})
+	buyerWS, err := nostr.RelayConnect(ctx, wsURL, nostr.RelayOptions{})
 	if err != nil {
 		t.Fatalf("buyerWS connect failed: %v", err)
 	}
 	defer buyerWS.Close()
 
-	// Trigger challenge first, authenticate, then subscribe
+	// Trigger challenge first, authenticate once deterministically, then subscribe
 	firstTry, _ := buyerWS.Subscribe(ctx, gwFilter, nostr.SubscriptionOptions{})
 	if firstTry != nil {
 		<-firstTry.ClosedReason
 	}
+	time.Sleep(50 * time.Millisecond)
 	if err := buyerWS.Auth(ctx, func(_ context.Context, authEv *nostr.Event) error {
 		return authEv.Sign(buyerSK)
 	}); err != nil {

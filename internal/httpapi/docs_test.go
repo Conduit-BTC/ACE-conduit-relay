@@ -180,7 +180,7 @@ func TestDocsOpenAPIDocument(t *testing.T) {
 		}
 	}
 
-	// Verify NIP98_REQUIRE_ON_UPGRADE=true models combined L402 + NIP98Header (X-Nostr-Auth) security
+	// Verify NIP98_REQUIRE_ON_UPGRADE=true models both NIP-98 challenge and combined L402 + NIP98Header redemption
 	cfgStrictUpgrade := testIndexConfig()
 	cfgStrictUpgrade.NIP98RequireOnUpgrade = true
 	strictRR := httptest.NewRecorder()
@@ -191,8 +191,8 @@ func TestDocsOpenAPIDocument(t *testing.T) {
 	}
 	strictUpgrade := strictDoc["paths"].(map[string]any)["/subscriptions/upgrade"].(map[string]any)["post"].(map[string]any)
 	strictSec := strictUpgrade["security"].([]any)
-	if len(strictSec) < 3 {
-		t.Fatalf("expected challenge and combined redemption security alternatives when NIP98_REQUIRE_ON_UPGRADE=true, got %+v", strictSec)
+	if len(strictSec) != 3 {
+		t.Fatalf("expected NIP98, NIP98Header, and L402+NIP98Header security alternatives when NIP98_REQUIRE_ON_UPGRADE=true, got %+v", strictSec)
 	}
 	secObj := strictSec[2].(map[string]any)
 	if secObj["L402"] == nil || secObj["NIP98Header"] == nil {

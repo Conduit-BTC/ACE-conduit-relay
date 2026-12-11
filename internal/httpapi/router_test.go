@@ -1,0 +1,211 @@
+package httpapi
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"github.com/conduit-market/newrelay/internal/config"
+	"github.com/conduit-market/newrelay/internal/payments"
+	relaypkg "github.com/conduit-market/newrelay/internal/relay"
+	"github.com/conduit-market/newrelay/internal/rules"
+)
+
+type stubRouterLightning struct {
+	mu           sync.Mutex
+	lastPreimage string
+	lastHash     string
+}
+
+func (s *stubRouterLightning) ProviderName() string { return "lnbits" }
+
+func (s *stubRouterLightning) CreateInvoice(_ context.Context, _ int64, _ string, expirySec int) (*payments.InvoiceResult, error) {
+	pre := make([]byte, 32)
+	_, _ = rand.Read(pre)
+	sum := sha256.Sum256(pre)
+	s.mu.Lock()
+	s.lastPreimage = hex.EncodeToString(pre)
+	s.lastHash = hex.EncodeToString(sum[:])
+	hash := s.lastHash
+	s.mu.Unlock()
+	return &payments.InvoiceResult{
+		Bolt11:      "lnbc210u1proutertest",
+		PaymentHash: hash,
+		ExpiresAt:   time.Now().Unix() + int64(expirySec),
+	}, nil
+}
+
+func (s *stubRouterLightning) LookupInvoice(_ context.Context, paymentHash string) (*payments.InvoiceStatus, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if paymentHash != s.lastHash {
+		return nil, payments.ErrUnknownPaymentChallenge
+	}
+	return &payments.InvoiceStatus{Settled: true, Preimage: s.lastPreimage, AmountSats: 21000, PaymentHash: paymentHash}, nil
+}
+
+func (s *stubRouterLightning) Preimage() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastPreimage
+}
+
+func TestWrapRelayMuxPreservesRestrictedOriginOnAPIAndPreflight(t *testing.T) {
+	cfg := &config.Config{
+		RelayName:             "ACE Relay CORS Test",
+		RelayServiceURL:       "wss://relay.example",
+		AllowedAppOrigins:     []string{"https://shop.conduit.market"},
+		HTTPRateLimitPerMin:   120,
+		SearchRateLimitPerMin: 60,
+	}
+	rl := relaypkg.NewKhatruRelay(cfg, nil, &relaypkg.PostgresStore{}, nil, nil)
+	apiRouter := NewRouter(Dependencies{Cfg: cfg})
+	rl.Router().Handle("/api/", apiRouter)
+	wrapped := WrapRelayMux(rl, apiRouter)
+
+	// 1. Disallowed origin OPTIONS preflight on /api/v1/* must NOT receive Khatru's wildcard Access-Control-Allow-Origin: *
+	evilPreflight := httptest.NewRequest(http.MethodOptions, "http://relay.example/api/v1/feeds/search", nil)
+	evilPreflight.Header.Set("Origin", "https://evil.example")
+	evilPreflight.Header.Set("Access-Control-Request-Method", "GET")
+	recEvil := httptest.NewRecorder()
+	wrapped.ServeHTTP(recEvil, evilPreflight)
+	if got := recEvil.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("SECURITY FAILURE: OPTIONS preflight leaked Access-Control-Allow-Origin=%q for disallowed origin", got)
+	}
+
+	// 2. Allowed origin receives exact echo on OPTIONS and GET
+	goodGet := httptest.NewRequest(http.MethodGet, "http://relay.example/api/v1/health", nil)
+	goodGet.Header.Set("Origin", "https://shop.conduit.market")
+	recGood := httptest.NewRecorder()
+	wrapped.ServeHTTP(recGood, goodGet)
+	if got := recGood.Header().Get("Access-Control-Allow-Origin"); got != "https://shop.conduit.market" {
+		t.Fatalf("expected allowed origin header, got %q", got)
+	}
+}
+
+func TestUpgradeAndBoostRejectInvalidRequestsBeforeBurningL402Tokens(t *testing.T) {
+	cfg := &config.Config{
+		RelayName:              "ACE Payment Guard Test",
+		RelayServiceURL:        "wss://relay.example",
+		AllowedAppOrigins:      []string{"*"},
+		L402SecretKey:          "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		L402InvoiceTTL:         15 * time.Minute,
+		ProTierPriceSats:       21000,
+		WoTExportPriceSats:     10,
+		FirehoseQueryPriceSats: 25,
+		PaymentRateLimitPerMin: 60,
+		HTTPRateLimitPerMin:    120,
+	}
+	ln := &stubRouterLightning{}
+	l402Svc := payments.NewL402Service(cfg, nil, ln)
+	rulesEng := rules.NewEngine(cfg)
+	_ = rulesEng.LoadFromJSON([]byte(`{
+		"ruleset_id": "custom-price-v2",
+		"version": 2,
+		"tiers": {
+			"pro": {"display_name": "Pro", "price_sats": 33000, "duration_days": 30, "active_listing_cap": 250}
+		},
+		"capabilities": {
+			"wot:export": {"enabled": true, "access_mode": "subscriber_or_l402", "price_sats": 42},
+			"placement:boost": {"enabled": true, "access_mode": "l402_per_call", "price_sats": 1000}
+		},
+		"placement": {
+			"promoted_slots": {"enabled": false, "boost_price_sats": 1000}
+		}
+	}`), "test")
+
+	router := NewRouter(Dependencies{Cfg: cfg, L402: l402Svc, Rules: rulesEng})
+
+	// 1. /api/v1/payments/discovery must reflect live ruleset prices (33000 / 42), not stale .env defaults
+	discRec := httptest.NewRecorder()
+	router.ServeHTTP(discRec, httptest.NewRequest(http.MethodGet, "/api/v1/payments/discovery", nil))
+	var disc map[string]any
+	_ = json.Unmarshal(discRec.Body.Bytes(), &disc)
+	l402Map := disc["l402"].(map[string]any)
+	if int64(l402Map["subscription_pro_sats"].(float64)) != 33000 || int64(l402Map["wot_export_sats"].(float64)) != 42 {
+		t.Fatalf("expected discovery to report live ruleset prices 33000/42, got %+v", l402Map)
+	}
+
+	// 2. /api/v1/subscriptions/upgrade without pubkey MUST return 400 BEFORE minting an unbound 402 invoice
+	noPKRec := httptest.NewRecorder()
+	router.ServeHTTP(noPKRec, httptest.NewRequest(http.MethodPost, "/api/v1/subscriptions/upgrade", bytes.NewReader([]byte(`{}`))))
+	if noPKRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when pubkey missing on /subscriptions/upgrade, got %d", noPKRec.Code)
+	}
+
+	// 3. Valid paid L402 token presented with a mismatched body pubkey MUST fail WITHOUT burning the token
+	merchPK := nostr.GetPublicKey(nostr.Generate()).Hex()
+	otherPK := nostr.GetPublicKey(nostr.Generate()).Hex()
+	bundle, err := l402Svc.MintChallenge(context.Background(), "l402", "subscription_pro", 33000, merchPK, "", "")
+	if err != nil {
+		t.Fatalf("MintChallenge failed: %v", err)
+	}
+	token := bundle.MacaroonB64 + ":" + ln.Preimage()
+
+	mismatchReq := httptest.NewRequest(http.MethodPost, "/api/v1/subscriptions/upgrade", bytes.NewReader([]byte(`{"pubkey":"`+otherPK+`"}`)))
+	mismatchReq.Header.Set("Authorization", "L402 "+token)
+	mismatchRec := httptest.NewRecorder()
+	router.ServeHTTP(mismatchRec, mismatchReq)
+	if mismatchRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on pubkey-mismatched L402 redemption, got %d", mismatchRec.Code)
+	}
+
+	// Rightful merchant pubkey (or macaroon-bound empty body) MUST still succeed because the token was not burned!
+	validReq := httptest.NewRequest(http.MethodPost, "/api/v1/subscriptions/upgrade", nil)
+	validReq.Header.Set("Authorization", "L402 "+token)
+	validRec := httptest.NewRecorder()
+	router.ServeHTTP(validRec, validReq)
+	if validRec.Code != http.StatusOK {
+		t.Fatalf("expected rightful merchant to redeem unburned L402 token, got %d: %s", validRec.Code, validRec.Body.String())
+	}
+
+	// 4. Disabled promoted placements MUST return 403 BEFORE minting or burning a placement_boost L402 token
+	boostBundle, err := l402Svc.MintChallenge(context.Background(), "l402", "placement_boost", 1000, merchPK, "", "")
+	if err != nil {
+		t.Fatalf("MintChallenge boost failed: %v", err)
+	}
+	boostToken := boostBundle.MacaroonB64 + ":" + ln.Preimage()
+	boostReq := httptest.NewRequest(http.MethodPost, "/api/v1/placements/boost", bytes.NewReader([]byte(`{"coordinate":"30402:`+merchPK+`:mug"}`)))
+	boostReq.Header.Set("Authorization", "L402 "+boostToken)
+	boostRec := httptest.NewRecorder()
+	router.ServeHTTP(boostRec, boostReq)
+	if boostRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when promoted_slots disabled, got %d", boostRec.Code)
+	}
+	// Boost token must remain unconsumed!
+	if _, _, err := l402Svc.VerifyAndConsumeL402TokenForActor(context.Background(), boostToken, "placement_boost", 1000, merchPK); err != nil {
+		t.Fatalf("expected boost L402 token to remain unburned when promoted_slots is disabled, got %v", err)
+	}
+
+	// 5. /api/v1/payments/status/{paymentHash} returns 400 on malformed hex and 404 on unknown hash
+	badHashRec := httptest.NewRecorder()
+	router.ServeHTTP(badHashRec, httptest.NewRequest(http.MethodGet, "/api/v1/payments/status/not-a-hex-hash", nil))
+	if badHashRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on malformed paymentHash, got %d", badHashRec.Code)
+	}
+	unknownHashRec := httptest.NewRecorder()
+	router.ServeHTTP(unknownHashRec, httptest.NewRequest(http.MethodGet, "/api/v1/payments/status/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", nil))
+	if unknownHashRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on unknown paymentHash, got %d", unknownHashRec.Code)
+	}
+
+	// 6. parseFloatOr rejects NaN / Inf and clamps [0, 1]
+	if got := parseFloatOr("NaN", 0.05); got != 0.05 {
+		t.Fatalf("expected NaN to fall back to 0.05, got %v", got)
+	}
+	if got := parseFloatOr("Inf", 0.05); got != 0.05 {
+		t.Fatalf("expected Inf to fall back to 0.05, got %v", got)
+	}
+	if got := parseFloatOr("-2", 0.05); got != 0 {
+		t.Fatalf("expected negative WoT to clamp to 0, got %v", got)
+	}
+}

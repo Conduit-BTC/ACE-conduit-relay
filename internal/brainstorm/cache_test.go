@@ -25,4 +25,9 @@ func TestHashSearchQueryDeterministic(t *testing.T) {
 	if h1 != h2 {
 		t.Fatalf("expected case/whitespace-normalized hashes to match: %s vs %s", h1, h2)
 	}
+
+	hRegionTX := HashSearchQuery(SearchRequest{Scope: "products", Query: "stoneware", Country: "US", Region: "US-TX", ObserverPubkey: "abc", Limit: 20})
+	if h1 == hRegionTX {
+		t.Fatalf("expected distinct Region filter to produce distinct cache hash")
+	}
 }

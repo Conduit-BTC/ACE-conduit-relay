@@ -1,4 +1,4 @@
-.PHONY: build run test vet supabase-up supabase-reset
+.PHONY: build run test vet supabase-up supabase-push
 
 build:
 	go build -o bin/conduit-relay ./cmd/conduit-relay

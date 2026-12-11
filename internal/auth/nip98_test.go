@@ -84,6 +84,24 @@ func TestVerifyNIP98Request_ReplayPayloadAndToggles(t *testing.T) {
 		t.Fatalf("expected valid X-Nostr-Auth + payload hash to pass, got %v", err)
 	}
 
+	// 2b. Omitting `payload` tag when a non-empty POST body is present MUST be rejected
+	noPayloadEv := nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindNIP98HTTPAuth,
+		Tags: nostr.Tags{
+			{"u", "https://relay.conduit.market/api/v1/subscriptions/upgrade"},
+			{"method", "POST"},
+		},
+	}
+	_ = noPayloadEv.Sign(sk)
+	noPayloadRaw, _ := json.Marshal(noPayloadEv)
+	noPayloadReq := httptest.NewRequest(http.MethodPost, "https://relay.conduit.market/api/v1/subscriptions/upgrade", bytes.NewReader(bodyGood))
+	noPayloadReq.Header.Set("X-Nostr-Auth", "Nostr "+base64.StdEncoding.EncodeToString(noPayloadRaw))
+	if _, err := verifier.VerifyRequest(noPayloadReq); err == nil {
+		t.Fatalf("SECURITY FAILURE: NIP-98 accepted non-empty POST body without a payload sha256 tag")
+	}
+
 	// 3. .env toggle NIP98_AUTH_ENABLED=false disables NIP-98 enforcement cleanly
 	disabledVerifier := NewNIP98Verifier(&config.Config{NIP98AuthEnabled: false})
 	handler := disabledVerifier.RequireMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -115,5 +133,15 @@ func TestVerifyNIP98Request_ReplayPayloadAndToggles(t *testing.T) {
 	gate.ServeHTTP(bypassRec, bypassAttempt)
 	if bypassRec.Code != http.StatusForbidden {
 		t.Fatalf("SECURITY FAILURE: fake L402 header bypassed X-Conduit-App-Key on /api/v1/feeds/search (got %d)", bypassRec.Code)
+	}
+
+	// 5. AppGateMiddleware MUST strip any upstream wildcard CORS header when ALLOWED_APP_ORIGINS is restricted
+	corsReq := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	corsReq.Header.Set("Origin", "https://evil.example")
+	corsRec := httptest.NewRecorder()
+	corsRec.Header().Set("Access-Control-Allow-Origin", "*")
+	gate.ServeHTTP(corsRec, corsReq)
+	if got := corsRec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("SECURITY FAILURE: disallowed Origin leaked Access-Control-Allow-Origin=%q", got)
 	}
 }

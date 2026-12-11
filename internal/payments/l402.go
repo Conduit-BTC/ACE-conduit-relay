@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,6 +20,11 @@ import (
 	"github.com/conduit-market/newrelay/internal/security"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"gopkg.in/macaroon.v2"
+)
+
+var (
+	ErrInvalidPaymentHash      = errors.New("invalid 64-hex payment_hash")
+	ErrUnknownPaymentChallenge = errors.New("unknown payment challenge")
 )
 
 type l402CtxKey string
@@ -256,9 +262,51 @@ func (s *L402Service) MintChallengeWithActor(
 	}, nil
 }
 
+// ExtractL402AuthorizationToken extracts `<macaroon_b64>:<preimage_hex>` from an Authorization L402/LSAT header.
+func ExtractL402AuthorizationToken(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+	if strings.HasPrefix(authHdr, "L402 ") {
+		return strings.TrimSpace(strings.TrimPrefix(authHdr, "L402 "))
+	}
+	if strings.HasPrefix(authHdr, "LSAT ") {
+		return strings.TrimSpace(strings.TrimPrefix(authHdr, "LSAT "))
+	}
+	return ""
+}
+
+// PeekMacaroonPubkey inspects an unconsumed `<macaroon_b64>:<preimage_hex>` token to read any `pubkey = <hex>`
+// caveat without mutating ledger state, allowing handlers to resolve target pubkey before consuming payment.
+func PeekMacaroonPubkey(rawToken string) string {
+	parts := strings.SplitN(strings.TrimSpace(rawToken), ":", 2)
+	if len(parts) == 0 || parts[0] == "" || len(parts[0]) > 8192 {
+		return ""
+	}
+	macBytes, err := base64.StdEncoding.DecodeString(parts[0])
+	if err != nil {
+		return ""
+	}
+	var mac macaroon.Macaroon
+	if err := mac.UnmarshalBinary(macBytes); err != nil {
+		return ""
+	}
+	for _, cav := range mac.Caveats() {
+		s := string(cav.Id)
+		if strings.HasPrefix(s, "pubkey = ") {
+			pk := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(s, "pubkey = ")))
+			if nostr.IsValid32ByteHex(pk) {
+				return pk
+			}
+		}
+	}
+	return ""
+}
+
 // VerifyL402Token validates and atomically consumes a single-use L402 token.
 func (s *L402Service) VerifyL402Token(ctx context.Context, rawToken string, expectedCapability string) (string, error) {
-	hash, _, err := s.VerifyAndConsumeL402Token(ctx, rawToken, expectedCapability, 0)
+	hash, _, err := s.VerifyAndConsumeL402TokenForActor(ctx, rawToken, expectedCapability, 0, "")
 	return hash, err
 }
 
@@ -272,9 +320,26 @@ func (s *L402Service) VerifyAndConsumeL402Token(
 	expectedCapability string,
 	minAmountSats int64,
 ) (paymentHash string, boundPubkey string, err error) {
+	return s.VerifyAndConsumeL402TokenForActor(ctx, rawToken, expectedCapability, minAmountSats, "")
+}
+
+// VerifyAndConsumeL402TokenForActor additionally enforces that any macaroon/ledger `pubkey` binding
+// matches `requiredPubkey` BEFORE consuming the token so pubkey mismatches never burn valid payments.
+func (s *L402Service) VerifyAndConsumeL402TokenForActor(
+	ctx context.Context,
+	rawToken string,
+	expectedCapability string,
+	minAmountSats int64,
+	requiredPubkey string,
+) (paymentHash string, boundPubkey string, err error) {
 	if IsWeakL402Secret(s.cfg.L402SecretKey) {
 		return "", "", fmt.Errorf("L402_SECRET_KEY is not securely configured")
 	}
+	requiredPubkey = strings.ToLower(strings.TrimSpace(requiredPubkey))
+	if requiredPubkey != "" && !nostr.IsValid32ByteHex(requiredPubkey) {
+		return "", "", fmt.Errorf("invalid 64-hex required pubkey")
+	}
+
 	trimmed := strings.TrimSpace(rawToken)
 	if len(trimmed) == 0 || len(trimmed) > 8192 {
 		return "", "", fmt.Errorf("invalid L402 token length")
@@ -343,25 +408,34 @@ func (s *L402Service) VerifyAndConsumeL402Token(
 	if !hasCapability || !hasExpires {
 		return "", "", fmt.Errorf("macaroon missing mandatory capability or expiry caveat")
 	}
+	if requiredPubkey != "" && boundPubkey != "" && boundPubkey != requiredPubkey {
+		return "", "", fmt.Errorf("target pubkey does not match macaroon-bound payer pubkey")
+	}
 
 	if s.db != nil {
+		if requiredPubkey != "" {
+			_, _ = s.db.Exec(ctx, `INSERT INTO public.profiles (pubkey, active_listing_cap) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+				requiredPubkey, s.cfg.FreeTierListingCap)
+		}
 		var dbPayer string
 		err = s.db.QueryRow(ctx, `
 			UPDATE public.payment_challenges
 			SET status = 'consumed',
 			    preimage = $2,
 			    settled_at = COALESCE(settled_at, NOW()),
-			    consumed_at = NOW()
+			    consumed_at = NOW(),
+			    payer_pubkey = COALESCE(NULLIF(payer_pubkey, ''), NULLIF($5, ''))
 			WHERE payment_hash = $1
 			  AND ($3 = '' OR capability = $3)
 			  AND amount_sats >= $4
+			  AND ($5 = '' OR payer_pubkey IS NULL OR payer_pubkey = '' OR payer_pubkey = $5)
 			  AND expires_at > NOW()
 			  AND status IN ('pending', 'settled')
 			RETURNING COALESCE(payer_pubkey, '')`,
-			paymentHash, preimageHex, expectedCapability, minAmountSats,
+			paymentHash, preimageHex, expectedCapability, minAmountSats, requiredPubkey,
 		).Scan(&dbPayer)
 		if err != nil {
-			return "", "", fmt.Errorf("L402 token already consumed, expired, or unknown to ledger")
+			return "", "", fmt.Errorf("L402 token already consumed, expired, pubkey-mismatched, or unknown to ledger")
 		}
 		if boundPubkey == "" && dbPayer != "" {
 			boundPubkey = dbPayer
@@ -379,7 +453,7 @@ func (s *L402Service) VerifyAndConsumeL402Token(
 func (s *L402Service) CheckOrPollSettlement(ctx context.Context, paymentHash string) (*InvoiceStatus, error) {
 	paymentHash = strings.ToLower(strings.TrimSpace(paymentHash))
 	if !nostr.IsValid32ByteHex(paymentHash) {
-		return nil, fmt.Errorf("invalid 64-hex payment_hash")
+		return nil, ErrInvalidPaymentHash
 	}
 
 	var expectedAmountSats int64
@@ -392,7 +466,7 @@ func (s *L402Service) CheckOrPollSettlement(ctx context.Context, paymentHash str
 			WHERE payment_hash = $1`, paymentHash).Scan(&status, &preimage, &expectedAmountSats)
 		if err != nil {
 			// Refuse to poll upstream Lightning wallet for unknown hashes (prevents wallet enumeration!)
-			return nil, fmt.Errorf("unknown payment challenge")
+			return nil, ErrUnknownPaymentChallenge
 		}
 		if status == "settled" || status == "consumed" {
 			pi := ""
@@ -429,25 +503,37 @@ func (s *L402Service) CheckOrPollSettlement(ctx context.Context, paymentHash str
 // RequirePayment is HTTP middleware implementing hardened single-use L402 gating:
 // returns HTTP 402 Payment Required + WWW-Authenticate: L402 macaroon="...", invoice="..." when unpaid.
 func (s *L402Service) RequirePayment(amountSats int64, capability string) func(http.Handler) http.Handler {
+	return s.RequirePaymentForActor(amountSats, capability, "")
+}
+
+// RequirePaymentForActor binds challenges and verifies redemptions against an already-validated
+// target `requiredPubkey` (when non-empty) so invalid requests never mint or burn paid L402 tokens.
+func (s *L402Service) RequirePaymentForActor(amountSats int64, capability string, requiredPubkey string) func(http.Handler) http.Handler {
+	requiredPubkey = strings.ToLower(strings.TrimSpace(requiredPubkey))
+	isSubscriptionUpgrade := strings.HasPrefix(capability, "subscription_")
+
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
-			var rawToken string
-			if strings.HasPrefix(authHdr, "L402 ") {
-				rawToken = strings.TrimPrefix(authHdr, "L402 ")
-			} else if strings.HasPrefix(authHdr, "LSAT ") {
-				rawToken = strings.TrimPrefix(authHdr, "LSAT ")
-			}
+			rawToken := ExtractL402AuthorizationToken(r)
 
 			if rawToken != "" {
-				if s.cfg.NIP98AuthEnabled && s.cfg.NIP98RequireOnUpgrade && capability == "subscription_pro" {
-					if _, ok := auth.GetNIP98Pubkey(r.Context()); !ok {
-						writePaymentError(w, http.StatusUnauthorized, "NIP-98 proof required alongside L402 upgrade (provide X-Nostr-Auth: Nostr <base64>)")
+				nip98PK, hasNIP98 := auth.GetNIP98Pubkey(r.Context())
+				if s.cfg.NIP98AuthEnabled && s.cfg.NIP98RequireOnUpgrade && isSubscriptionUpgrade && !hasNIP98 {
+					writePaymentError(w, http.StatusUnauthorized, "NIP-98 proof required alongside L402 upgrade (provide X-Nostr-Auth: Nostr <base64>)")
+					return
+				}
+				actorPK := requiredPubkey
+				if hasNIP98 {
+					if actorPK != "" && actorPK != nip98PK {
+						writePaymentError(w, http.StatusForbidden, "target pubkey does not match NIP-98 authenticated pubkey")
 						return
+					}
+					if actorPK == "" {
+						actorPK = nip98PK
 					}
 				}
 
-				paymentHash, boundPK, err := s.VerifyAndConsumeL402Token(r.Context(), rawToken, capability, amountSats)
+				paymentHash, boundPK, err := s.VerifyAndConsumeL402TokenForActor(r.Context(), rawToken, capability, amountSats, actorPK)
 				if err != nil {
 					writePaymentError(w, http.StatusUnauthorized, "invalid L402 token: "+err.Error())
 					return
@@ -455,19 +541,27 @@ func (s *L402Service) RequirePayment(amountSats int64, capability string) func(h
 				ctx := context.WithValue(r.Context(), settledHashCtxKey, paymentHash)
 				if boundPK != "" {
 					ctx = context.WithValue(ctx, boundPubkeyCtxKey, boundPK)
+				} else if actorPK != "" {
+					ctx = context.WithValue(ctx, boundPubkeyCtxKey, actorPK)
 				}
 				next.ServeHTTP(w, r.WithContext(ctx))
 				return
 			}
 
-			// Extract & validate optional payer pubkey from NIP-98 context, query, or small JSON body
+			// Extract & validate optional payer pubkey from NIP-98 context, explicit requiredPubkey, query, or small JSON body
 			payerPubkey, hasNIP98 := auth.GetNIP98Pubkey(r.Context())
-			if s.cfg.NIP98AuthEnabled && s.cfg.NIP98RequireOnUpgrade && capability == "subscription_pro" && !hasNIP98 {
+			if s.cfg.NIP98AuthEnabled && s.cfg.NIP98RequireOnUpgrade && isSubscriptionUpgrade && !hasNIP98 {
 				writePaymentError(w, http.StatusUnauthorized, "NIP-98 authentication required to request subscription upgrade invoice")
 				return
 			}
 
-			if qPK := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("pubkey"))); qPK != "" {
+			if requiredPubkey != "" {
+				if hasNIP98 && payerPubkey != requiredPubkey {
+					writePaymentError(w, http.StatusForbidden, "NIP-98 authenticated pubkey does not match target pubkey")
+					return
+				}
+				payerPubkey = requiredPubkey
+			} else if qPK := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("pubkey"))); qPK != "" {
 				if !nostr.IsValid32ByteHex(qPK) {
 					writePaymentError(w, http.StatusBadRequest, "invalid 64-hex pubkey parameter")
 					return
