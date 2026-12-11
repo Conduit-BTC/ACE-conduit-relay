@@ -416,29 +416,6 @@ func docsCatalog() []docsGroup {
 				},
 			},
 		},
-		{
-			ID:          "webhooks",
-			Title:       "Server-to-server webhooks",
-			Description: "Payment-provider callbacks. These are operator integration endpoints, not browser or client application APIs.",
-			Endpoints: []docsEndpoint{
-				{
-					Method:      "POST",
-					Path:        "/api/v1/webhooks/lnbits",
-					Summary:     "LNBits payment webhook",
-					Description: "Verifies the configured webhook secret in constant time, then requires cryptographic preimage/hash agreement or live backend invoice confirmation before marking a pending challenge settled.",
-					Auth:        "X-Webhook-Secret plus payment proof",
-					Access:      "LNBits server-to-server only",
-					RequestBody: "LNBits payment webhook JSON containing payment hash/preimage metadata.",
-					Responses: []docsResponse{
-						{Status: "200", Description: "Webhook accepted or already processed"},
-						{Status: "400", Description: "Malformed payload"},
-						{Status: "401", Description: "Invalid webhook secret or payment proof"},
-					},
-					Example:  "curl -X POST \"$ACE_API/webhooks/lnbits\" \\\n  -H 'X-Webhook-Secret: <configured-secret>' \\\n  -H 'Content-Type: application/json' \\\n  --data '<lnbits-webhook-json>'",
-					Security: []string{"WebhookSecret"},
-				},
-			},
-		},
 	}
 }
 

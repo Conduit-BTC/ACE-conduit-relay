@@ -387,12 +387,6 @@ func buildOpenAPIDocument(cfg *config.Config) map[string]any {
 					"name":        "Authorization",
 					"description": "L402 <macaroon>:<hex-preimage> after paying the invoice challenge.",
 				},
-				"WebhookSecret": map[string]any{
-					"type":        "apiKey",
-					"in":          "header",
-					"name":        "X-Webhook-Secret",
-					"description": "Operator-configured LNBits webhook secret.",
-				},
 			},
 		},
 		"x-relay-websocket": cfg.RelayServiceURL,

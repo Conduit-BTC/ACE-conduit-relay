@@ -52,7 +52,7 @@ func TestDocsHandlerServesSelfHostedAPIReference(t *testing.T) {
 				t.Fatalf("expected docs page to contain %q", want)
 			}
 		}
-		for _, unwanted := range []string{"github.com", "ace-conduit-relay.exe.xyz:3334", "wss://relay.example:3334", "#71d6ff", "#090d14", "data:image/svg+xml"} {
+		for _, unwanted := range []string{"github.com", "ace-conduit-relay.exe.xyz:3334", "wss://relay.example:3334", "#71d6ff", "#090d14", "data:image/svg+xml", "/webhooks/lnbits", "X-Webhook-Secret", "Server-to-server webhooks"} {
 			if strings.Contains(body, unwanted) {
 				t.Fatalf("docs page must not contain %q", unwanted)
 			}
@@ -122,11 +122,13 @@ func TestDocsOpenAPIDocument(t *testing.T) {
 		"/merchant/me/telemetry",
 		"/subscriptions/upgrade",
 		"/pro/wot/export",
-		"/webhooks/lnbits",
 	} {
 		if paths[path] == nil {
 			t.Fatalf("expected OpenAPI path %s", path)
 		}
+	}
+	if paths["/webhooks/lnbits"] != nil {
+		t.Fatalf("internal operator webhook path must not be advertised in public OpenAPI spec")
 	}
 
 	search := paths["/feeds/search"].(map[string]any)["get"].(map[string]any)

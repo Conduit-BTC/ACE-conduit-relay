@@ -94,7 +94,7 @@ var browserIndexTemplate = template.Must(template.New("browser-index").Parse(`<!
 
       <section>
         <h2>REST API quick links</h2>
-        <p class="muted">Public and ruleset-gated endpoints can be opened directly. Subscriber, telemetry, payment-redemption, and mutating endpoints additionally require the NIP-98, signed-event, webhook, or L402 credentials described in the <a href="/docs/#authentication">local API documentation</a>.</p>
+        <p class="muted">Public and ruleset-gated endpoints can be opened directly. Subscriber, telemetry, payment-redemption, and mutating endpoints additionally require the NIP-98, signed-event, or L402 credentials described in the <a href="/docs/#authentication">local API documentation</a>.</p>
         <ul>
           {{range .Endpoints}}<li><a href="{{.Path}}"><code>{{.Path}}</code></a> — {{.Description}}</li>{{end}}
         </ul>
@@ -156,7 +156,7 @@ func NewBrowserIndexHandler(cfg *config.Config) http.Handler {
 		{
 			Label:       "Authentication and payment proofs",
 			Path:        "/docs/#authentication",
-			Description: "NIP-98 HTTP signatures, L402 Lightning challenges, replay protection, and webhook requirements",
+			Description: "NIP-98 HTTP signatures, L402 Lightning challenges, and single-use replay protection",
 		},
 	}
 
