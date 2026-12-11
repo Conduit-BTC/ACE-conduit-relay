@@ -431,10 +431,16 @@ func (r *Reconciler) refreshMerchantShippingDerivedState(ctx context.Context, me
 		        OR cardinality(p.supported_fulfillment) > 0
 		    ),
 		    service_areas = COALESCE((
-		        SELECT array_agg(DISTINCT c ORDER BY c)
-		        FROM public.shipping_options s, unnest(s.countries) AS c
-		        WHERE s.pubkey = p.pubkey
-		    ), p.service_areas),
+		        SELECT array_agg(DISTINCT area ORDER BY area)
+		        FROM (
+		            SELECT unnest(p.service_areas) AS area
+		            UNION
+		            SELECT unnest(s.countries) AS area
+		            FROM public.shipping_options s
+		            WHERE s.pubkey = p.pubkey
+		        ) combined
+		        WHERE area <> ''
+		    ), '{}'::text[]),
 		    readiness_score = LEAST(1.0,
 		        (CASE WHEN p.has_complete_profile THEN 0.4 ELSE 0.0 END) +
 		        (CASE WHEN p.has_valid_lud16 THEN 0.3 ELSE 0.0 END) +
@@ -467,7 +473,7 @@ func (r *Reconciler) refreshMerchantShippingDerivedState(ctx context.Context, me
 		                    FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
 		                    JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
 		                    WHERE so.service = 'pickup'
-		                ) THEN COALESCE((SELECT p.service_areas FROM public.profiles p WHERE p.pubkey = ml.pubkey), '{}'::text[])
+		                ) THEN '{}'::text[]
 		                ELSE ARRAY['__NONE__']::text[]
 		            END
 		        )
@@ -575,8 +581,9 @@ func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, origi
 			// Distinguish unresolved/deleted shipping_option references from unrestricted worldwide delivery
 			shipCountries = []string{"__NONE__"}
 		} else if len(shipCountries) == 0 && supportsPickup {
-			// Countryless pickup-only option: inherit merchant profile service_areas when set instead of emitting '*'
-			_ = r.db.QueryRow(ctx, `SELECT service_areas FROM public.profiles WHERE pubkey = $1`, pl.Pubkey).Scan(&shipCountries)
+			// Countryless pickup-only option: leave shippable_countries empty (same as location-based pickup
+			// listings) rather than snapshotting mutable profile service_areas or emitting '*'.
+			shipCountries = nil
 		}
 
 		hasSizeOrWeight := pl.WeightValue != nil || strings.TrimSpace(pl.Dimensions) != ""

@@ -223,7 +223,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 		PubKey:    merchPK,
 		CreatedAt: nostr.Now(),
 		Kind:      domain.KindProfile,
-		Tags:      nostr.Tags{{"payment_preference", "lud16"}, {"t", "ceramics"}},
+		Tags:      nostr.Tags{{"payment_preference", "lud16"}, {"t", "ceramics"}, {"service_area", "US-TX"}},
 		Content:   string(profJSON),
 	}
 	_ = profEv.Sign(merchSK)
@@ -522,6 +522,47 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	}
 	if containsCoord(getJSONMap(t, ts.URL+"/api/v1/feeds/favorites?country=JP&limit=48")["products"], "30402:"+merchPK.Hex()+":unweighed-bowl") {
 		t.Fatalf("countryless pickup option must not override US/CA shipping restriction with worldwide '*' for JP shoppers")
+	}
+
+	// Verify a listing referencing ONLY a countryless pickup option stays visible to US shoppers
+	// even when the merchant declared subdivision service_area=US-TX and later publishes an unrelated CA shipping option!
+	pickupOnlyVase := nostr.Event{
+		PubKey:    merchPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindProductListing,
+		Tags: nostr.Tags{
+			{"d", "studio-vase"},
+			{"title", "Studio Pickup Vase"},
+			{"type", "simple", "physical"},
+			{"price", "45.00", "USD"},
+			{"image", "https://blossom.conduit.market/vase.jpg"},
+			{"weight", "600", "g"},
+			{"shipping_option", "30406:" + merchPK.Hex() + ":studio-pickup", "0"},
+			{"t", "ceramics"},
+		},
+	}
+	_ = pickupOnlyVase.Sign(merchSK)
+	if err := wsClient.Publish(ctx, pickupOnlyVase); err != nil {
+		t.Fatalf("publish studio-vase failed: %v", err)
+	}
+	caOnlyShip := nostr.Event{
+		PubKey:    merchPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "ca-only"},
+			{"title", "Canada Only"},
+			{"price", "12.00", "USD"},
+			{"service", "standard"},
+			{"country", "CA"},
+		},
+	}
+	_ = caOnlyShip.Sign(merchSK)
+	if err := wsClient.Publish(ctx, caOnlyShip); err != nil {
+		t.Fatalf("publish ca-only 30406 failed: %v", err)
+	}
+	if !containsCoord(getJSONMap(t, ts.URL+"/api/v1/feeds/favorites?country=US&region=US-TX&limit=48")["products"], "30402:"+merchPK.Hex()+":studio-vase") {
+		t.Fatalf("expected countryless pickup-only studio-vase to remain visible to US-TX shoppers after unrelated CA shipping option")
 	}
 
 	// Verify JSON Monetization Ruleset:

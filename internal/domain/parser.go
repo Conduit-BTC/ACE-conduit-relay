@@ -111,7 +111,11 @@ func ParseProfile(ev nostr.Event) (*ParsedProfile, error) {
 			p.MerchantCategories = appendUniqueStr(p.MerchantCategories, strings.ToLower(strings.TrimSpace(tag[1])))
 		case "service_area":
 			for _, code := range tag[1:] {
-				p.ServiceAreas = appendUniqueStr(p.ServiceAreas, strings.ToUpper(strings.TrimSpace(code)))
+				norm := strings.ToUpper(strings.TrimSpace(code))
+				p.ServiceAreas = appendUniqueStr(p.ServiceAreas, norm)
+				if prefix, _, hasSub := strings.Cut(norm, "-"); hasSub && len(prefix) == 2 {
+					p.ServiceAreas = appendUniqueStr(p.ServiceAreas, prefix)
+				}
 			}
 		case "fulfillment":
 			for _, f := range tag[1:] {
