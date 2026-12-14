@@ -49,19 +49,25 @@ type relayHealth struct {
 }
 
 type Service struct {
-	cfg        *config.Config
-	db         *pgxpool.Pool
-	reconciler *reconcile.Reconciler
-	mu         sync.RWMutex
-	breaker    map[string]*relayHealth
+	cfg          *config.Config
+	db           *pgxpool.Pool
+	reconciler   *reconcile.Reconciler
+	mu           sync.RWMutex
+	breaker      map[string]*relayHealth
+	negWoTCache  map[string]time.Time
+	nip85Cursors map[string]int64
 }
+
+const negWoTCooldownTTL = 3 * time.Minute
 
 func NewService(cfg *config.Config, db *pgxpool.Pool, reconciler *reconcile.Reconciler) *Service {
 	return &Service{
-		cfg:        cfg,
-		db:         db,
-		reconciler: reconciler,
-		breaker:    make(map[string]*relayHealth),
+		cfg:          cfg,
+		db:           db,
+		reconciler:   reconciler,
+		breaker:      make(map[string]*relayHealth),
+		negWoTCache:  make(map[string]time.Time),
+		nip85Cursors: make(map[string]int64),
 	}
 }
 
@@ -165,6 +171,7 @@ func (s *Service) preloadCategories(ctx context.Context) {
 	rows.Close()
 
 	for _, c := range cats {
+		var coords []string
 		res, err := s.Search(ctx, SearchRequest{
 			Scope:          "category",
 			Query:          c.q,
@@ -173,56 +180,73 @@ func (s *Service) preloadCategories(ctx context.Context) {
 			Limit:          60,
 		})
 		if err == nil && len(res.Coordinates) > 0 {
+			coords = res.Coordinates
+		} else if terms := strings.Fields(c.q); len(terms) > 1 {
+			// Brainstorm NIP-50 treats multi-word queries as logical AND, so fall back to per-term union.
+			for i, term := range terms {
+				if i >= 4 || len(coords) >= 60 {
+					break
+				}
+				tRes, tErr := s.Search(ctx, SearchRequest{
+					Scope:          "category",
+					Query:          term,
+					ObserverPubkey: s.cfg.ConduitRootObserverPubkey,
+					MinWoT:         s.cfg.MinDiscoverWoT,
+					Limit:          20,
+				})
+				if tErr == nil {
+					for _, coord := range tRes.Coordinates {
+						coords = appendUnique(coords, coord)
+						if len(coords) >= 60 {
+							break
+						}
+					}
+				}
+			}
+		}
+		if len(coords) > 0 {
 			_, _ = s.db.Exec(ctx, `
 				UPDATE public.category_feeds
 				SET cached_listing_coordinates = $2, last_preloaded_at = NOW(), updated_at = NOW()
-				WHERE slug = $1`, c.slug, res.Coordinates)
+				WHERE slug = $1`, c.slug, coords)
 		}
 	}
 }
 
-func (s *Service) runSyncPass(ctx context.Context) {
-	seen := make(map[string]struct{})
-	allRelays := append([]string{}, s.cfg.BrainstormNIP85Relays...)
-	allRelays = append(allRelays, s.cfg.BrainstormSearchRelays...)
-
-	for _, rURL := range allRelays {
-		if _, dup := seen[rURL]; dup {
+func (s *Service) trustedSignerPubKeys() []nostr.PubKey {
+	if s == nil || s.cfg == nil || len(s.cfg.BrainstormTrustedSigners) == 0 {
+		return nil
+	}
+	out := make([]nostr.PubKey, 0, len(s.cfg.BrainstormTrustedSigners))
+	seen := make(map[string]struct{}, len(s.cfg.BrainstormTrustedSigners))
+	for _, raw := range s.cfg.BrainstormTrustedSigners {
+		hexPK := strings.ToLower(strings.TrimSpace(raw))
+		if _, dup := seen[hexPK]; dup {
 			continue
 		}
-		seen[rURL] = struct{}{}
-		if s.isCircuitOpen(rURL) {
-			continue
-		}
-
-		syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		err := s.syncSingleRelay(syncCtx, rURL)
-		cancel()
-
-		if err != nil {
-			s.recordFailure(ctx, rURL, "sync", err)
-			log.Printf("[brainstorm] sync failed on %s: %v", rURL, err)
-		} else {
-			s.recordSuccess(ctx, rURL, "sync")
+		if pk, err := nostr.PubKeyFromHex(hexPK); err == nil {
+			seen[hexPK] = struct{}{}
+			out = append(out, pk)
 		}
 	}
+	return out
 }
 
-func (s *Service) syncSingleRelay(ctx context.Context, relayURL string) error {
-	var sinceTS int64
-	if s.db != nil {
-		_ = s.db.QueryRow(ctx, `SELECT COALESCE(last_cursor_ts, 0) FROM public.relay_sync_state WHERE relay_url = $1`, relayURL).Scan(&sinceTS)
+func buildNIP85SyncFilter(signers []nostr.PubKey, sinceTS int64) nostr.Filter {
+	filter := nostr.Filter{
+		Kinds:   []nostr.Kind{domain.KindNIP85UserAssert},
+		Authors: signers,
+		Limit:   400,
 	}
-
-	relay, err := nostr.RelayConnect(ctx, relayURL, nostr.RelayOptions{})
-	if err != nil {
-		return err
+	if sinceTS > 60 {
+		filter.Since = nostr.Timestamp(sinceTS - 60)
 	}
-	defer relay.Close()
+	return filter
+}
 
+func buildSearchSyncFilter(observerHex string, sinceTS int64) nostr.Filter {
 	filter := nostr.Filter{
 		Kinds: []nostr.Kind{
-			domain.KindNIP85UserAssert,
 			domain.KindProductListing,
 			domain.KindShippingOption,
 			domain.KindEventMarket,
@@ -236,44 +260,452 @@ func (s *Service) syncSingleRelay(ctx context.Context, relayURL string) error {
 	if sinceTS > 60 {
 		filter.Since = nostr.Timestamp(sinceTS - 60)
 	}
-	if s.cfg.ConduitRootObserverPubkey != "" {
-		filter.Search = "observer:" + s.cfg.ConduitRootObserverPubkey
+	if obs := strings.ToLower(strings.TrimSpace(observerHex)); obs != "" {
+		filter.Search = "observer:" + obs
+	}
+	return filter
+}
+
+func (s *Service) runSyncPass(ctx context.Context) {
+	searchSet := make(map[string]struct{}, len(s.cfg.BrainstormSearchRelays))
+	for _, rURL := range s.cfg.BrainstormSearchRelays {
+		searchSet[rURL] = struct{}{}
 	}
 
-	sub, err := relay.Subscribe(ctx, filter, nostr.SubscriptionOptions{})
+	// 1. NIP-85 WoT assertion sync (plain NIP-01 filter without Search, scoped to trusted signers)
+	if signers := s.trustedSignerPubKeys(); len(signers) > 0 {
+		seenNIP85 := make(map[string]struct{}, len(s.cfg.BrainstormNIP85Relays))
+		for _, rURL := range s.cfg.BrainstormNIP85Relays {
+			if _, dup := seenNIP85[rURL]; dup {
+				continue
+			}
+			seenNIP85[rURL] = struct{}{}
+			if s.isCircuitOpen(rURL) {
+				continue
+			}
+			_, sharedWithSearch := searchSet[rURL]
+			syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			err := s.syncNIP85Relay(syncCtx, rURL, signers, sharedWithSearch)
+			cancel()
+
+			if err != nil {
+				s.recordFailure(ctx, rURL, "nip85", err)
+				log.Printf("[brainstorm] nip85 sync failed on %s: %v", rURL, err)
+			} else {
+				s.recordSuccess(ctx, rURL, "nip85")
+			}
+		}
+	}
+
+	// 2. NIP-50 commerce & label sync over Brainstorm search relays
+	seenSearch := make(map[string]struct{}, len(s.cfg.BrainstormSearchRelays))
+	for _, rURL := range s.cfg.BrainstormSearchRelays {
+		if _, dup := seenSearch[rURL]; dup {
+			continue
+		}
+		seenSearch[rURL] = struct{}{}
+		if s.isCircuitOpen(rURL) {
+			continue
+		}
+
+		syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		err := s.syncSearchRelay(syncCtx, rURL)
+		cancel()
+
+		if err != nil {
+			s.recordFailure(ctx, rURL, "search", err)
+			log.Printf("[brainstorm] search sync failed on %s: %v", rURL, err)
+		} else {
+			s.recordSuccess(ctx, rURL, "search")
+		}
+	}
+}
+
+func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers []nostr.PubKey, useMemoryCursor bool) error {
+	var sinceTS int64
+	if useMemoryCursor {
+		s.mu.RLock()
+		sinceTS = s.nip85Cursors[relayURL]
+		s.mu.RUnlock()
+	} else if s.db != nil {
+		_ = s.db.QueryRow(ctx, `SELECT COALESCE(last_cursor_ts, 0) FROM public.relay_sync_state WHERE relay_url = $1`, relayURL).Scan(&sinceTS)
+	}
+
+	maxTS, err := s.pullRelayFilter(ctx, relayURL, buildNIP85SyncFilter(signers, sinceTS), sinceTS)
 	if err != nil {
 		return err
 	}
-	defer sub.Unsub()
+	if maxTS > sinceTS {
+		if useMemoryCursor {
+			s.mu.Lock()
+			if maxTS > s.nip85Cursors[relayURL] {
+				s.nip85Cursors[relayURL] = maxTS
+			}
+			s.mu.Unlock()
+		} else if s.db != nil {
+			s.saveSyncCursor(ctx, relayURL, "nip85", maxTS)
+		}
+	}
+	return nil
+}
 
-	maxTS := sinceTS
+func (s *Service) syncSearchRelay(ctx context.Context, relayURL string) error {
+	var sinceTS int64
+	if s.db != nil {
+		_ = s.db.QueryRow(ctx, `SELECT COALESCE(last_cursor_ts, 0) FROM public.relay_sync_state WHERE relay_url = $1`, relayURL).Scan(&sinceTS)
+	}
+
+	maxTS, err := s.pullRelayFilter(ctx, relayURL, buildSearchSyncFilter(s.cfg.ConduitRootObserverPubkey, sinceTS), sinceTS)
+	if err != nil {
+		return err
+	}
+	if s.db != nil && maxTS > sinceTS {
+		s.saveSyncCursor(ctx, relayURL, "search", maxTS)
+	}
+	return nil
+}
+
+func (s *Service) saveSyncCursor(ctx context.Context, relayURL, role string, maxTS int64) {
+	_, _ = s.db.Exec(ctx, `
+		INSERT INTO public.relay_sync_state (relay_url, role, last_cursor_ts, updated_at)
+		VALUES ($1, $2, $3, NOW())
+		ON CONFLICT (relay_url) DO UPDATE SET
+			last_cursor_ts = GREATEST(public.relay_sync_state.last_cursor_ts, EXCLUDED.last_cursor_ts),
+			updated_at = NOW()`, relayURL, role, maxTS)
+}
+
+func (s *Service) pullRelayFilter(ctx context.Context, relayURL string, filter nostr.Filter, sinceTS int64) (int64, error) {
+	relay, err := nostr.RelayConnect(ctx, relayURL, nostr.RelayOptions{})
+	if err != nil {
+		return sinceTS, err
+	}
+	sub, err := relay.Subscribe(ctx, filter, nostr.SubscriptionOptions{})
+	if err != nil {
+		relay.Close()
+		return sinceTS, err
+	}
+
+	var received []nostr.Event
+	var pullErr error
+PullLoop:
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			pullErr = ctx.Err()
+			break PullLoop
 		case <-sub.EndOfStoredEvents:
-			if s.db != nil && maxTS > sinceTS {
-				_, _ = s.db.Exec(ctx, `
-					INSERT INTO public.relay_sync_state (relay_url, role, last_cursor_ts, updated_at)
-					VALUES ($1, 'sync', $2, NOW())
-					ON CONFLICT (relay_url) DO UPDATE SET
-						last_cursor_ts = GREATEST(public.relay_sync_state.last_cursor_ts, EXCLUDED.last_cursor_ts),
-						updated_at = NOW()`, relayURL, maxTS)
-			}
-			return nil
+			break PullLoop
 		case ev, ok := <-sub.Events:
 			if !ok {
-				return nil
+				break PullLoop
 			}
-			if !ev.CheckID() || !ev.VerifySignature() {
+			if ev.CheckID() && ev.VerifySignature() {
+				received = append(received, ev)
+			}
+		}
+	}
+	sub.Unsub()
+	relay.Close()
+
+	maxTS := sinceTS
+	for _, ev := range received {
+		if int64(ev.CreatedAt) > maxTS {
+			maxTS = int64(ev.CreatedAt)
+		}
+		pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = s.persistRawAndReconcile(pCtx, ev, relayURL)
+		pCancel()
+	}
+	return maxTS, pullErr
+}
+
+func (s *Service) isNegWoTCached(subjectHex string) bool {
+	s.mu.RLock()
+	exp, ok := s.negWoTCache[subjectHex]
+	s.mu.RUnlock()
+	return ok && time.Now().Before(exp)
+}
+
+func (s *Service) markNegWoT(subjectHex string) {
+	now := time.Now()
+	s.mu.Lock()
+	if s.negWoTCache == nil {
+		s.negWoTCache = make(map[string]time.Time)
+	}
+	if len(s.negWoTCache) > 4096 {
+		for k, exp := range s.negWoTCache {
+			if !now.Before(exp) {
+				delete(s.negWoTCache, k)
+			}
+		}
+	}
+	s.negWoTCache[subjectHex] = now.Add(negWoTCooldownTTL)
+	s.mu.Unlock()
+}
+
+func (s *Service) clearNegWoT(subjectHex string) {
+	s.mu.Lock()
+	delete(s.negWoTCache, subjectHex)
+	s.mu.Unlock()
+}
+
+func (s *Service) lookupTimeout() time.Duration {
+	if s != nil && s.cfg != nil && s.cfg.BrainstormTimeout > 0 {
+		return s.cfg.BrainstormTimeout
+	}
+	return 3 * time.Second
+}
+
+// LookupAndReconcileWoT queries configured NIP-85 relays on demand for a subject's kind:30382
+// assertion from trusted signers, reconciles it into Postgres, and caches negative misses briefly.
+func (s *Service) LookupAndReconcileWoT(ctx context.Context, subjectHex string) (float64, bool) {
+	if s == nil || s.cfg == nil {
+		return 0, false
+	}
+	subject := strings.ToLower(strings.TrimSpace(subjectHex))
+	if !nostr.IsValid32ByteHex(subject) {
+		return 0, false
+	}
+	signers := s.trustedSignerPubKeys()
+	if len(signers) == 0 || len(s.cfg.BrainstormNIP85Relays) == 0 {
+		return 0, false
+	}
+	if s.isNegWoTCached(subject) {
+		return 0, false
+	}
+
+	filter := nostr.Filter{
+		Kinds:   []nostr.Kind{domain.KindNIP85UserAssert},
+		Authors: signers,
+		Tags:    nostr.TagMap{"d": []string{subject}},
+		Limit:   len(signers),
+	}
+
+	completedEOSE := false
+	seenRelays := make(map[string]struct{}, len(s.cfg.BrainstormNIP85Relays))
+	for _, rURL := range s.cfg.BrainstormNIP85Relays {
+		if _, dup := seenRelays[rURL]; dup {
+			continue
+		}
+		seenRelays[rURL] = struct{}{}
+		if s.isCircuitOpen(rURL) {
+			continue
+		}
+
+		qCtx, cancel := context.WithTimeout(ctx, s.lookupTimeout())
+		relay, err := nostr.RelayConnect(qCtx, rURL, nostr.RelayOptions{})
+		if err != nil {
+			cancel()
+			s.recordFailure(ctx, rURL, "nip85", err)
+			continue
+		}
+		sub, err := relay.Subscribe(qCtx, filter, nostr.SubscriptionOptions{})
+		if err != nil {
+			relay.Close()
+			cancel()
+			s.recordFailure(ctx, rURL, "nip85", err)
+			continue
+		}
+
+		var received []nostr.Event
+		relayEOSE := false
+	LookupLoop:
+		for {
+			select {
+			case <-qCtx.Done():
+				break LookupLoop
+			case <-sub.EndOfStoredEvents:
+				relayEOSE = true
+				break LookupLoop
+			case ev, ok := <-sub.Events:
+				if !ok {
+					break LookupLoop
+				}
+				if ev.CheckID() && ev.VerifySignature() {
+					received = append(received, ev)
+				}
+			}
+		}
+		sub.Unsub()
+		relay.Close()
+		cancel()
+
+		if relayEOSE {
+			completedEOSE = true
+			s.recordSuccess(ctx, rURL, "nip85")
+		}
+
+		var found bool
+		var bestScore float64
+		bestCreatedAt := int64(-1)
+		for _, ev := range received {
+			a, pErr := domain.ParseWoTAssertion(ev, s.cfg.ConduitRootObserverPubkey)
+			if pErr != nil || a.SubjectPubkey != subject {
 				continue
 			}
-			if int64(ev.CreatedAt) > maxTS {
-				maxTS = int64(ev.CreatedAt)
+			if s.db != nil || s.reconciler != nil {
+				pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				_ = s.persistRawAndReconcile(pCtx, ev, rURL)
+				pCancel()
+			}
+			if !found || a.CreatedAt > bestCreatedAt {
+				bestScore = a.Score
+				bestCreatedAt = a.CreatedAt
+				found = true
+			}
+		}
+
+		if found {
+			s.clearNegWoT(subject)
+			if s.db != nil {
+				var storedScore float64
+				if s.db.QueryRow(ctx, `SELECT wot_score FROM public.profiles WHERE pubkey = $1`, subject).Scan(&storedScore) == nil {
+					return storedScore, true
+				}
+			}
+			return bestScore, true
+		}
+	}
+
+	if completedEOSE {
+		s.markNegWoT(subject)
+	}
+	return 0, false
+}
+
+func (s *Service) hydrateMissingWoTBatch(ctx context.Context, pubkeys []string) {
+	if s == nil || s.cfg == nil || s.db == nil || len(pubkeys) == 0 {
+		return
+	}
+	signers := s.trustedSignerPubKeys()
+	if len(signers) == 0 || len(s.cfg.BrainstormNIP85Relays) == 0 {
+		return
+	}
+
+	candidates := make([]string, 0, minInt(len(pubkeys), 50))
+	for _, raw := range pubkeys {
+		pk := strings.ToLower(strings.TrimSpace(raw))
+		if nostr.IsValid32ByteHex(pk) && !s.isNegWoTCached(pk) {
+			candidates = append(candidates, pk)
+			if len(candidates) >= 50 {
+				break
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return
+	}
+
+	var missing []string
+	rows, err := s.db.Query(ctx, `
+		SELECT pubkey FROM public.profiles
+		WHERE pubkey = ANY($1) AND wot_updated_at IS NULL`, candidates)
+	if err != nil {
+		return
+	}
+	for rows.Next() {
+		var pk string
+		if rows.Scan(&pk) == nil {
+			missing = append(missing, pk)
+		}
+	}
+	rows.Close()
+	if len(missing) == 0 {
+		return
+	}
+
+	missingSet := make(map[string]struct{}, len(missing))
+	for _, pk := range missing {
+		missingSet[pk] = struct{}{}
+	}
+	foundSet := make(map[string]struct{}, len(missing))
+
+	filter := nostr.Filter{
+		Kinds:   []nostr.Kind{domain.KindNIP85UserAssert},
+		Authors: signers,
+		Tags:    nostr.TagMap{"d": missing},
+		Limit:   len(missing) * len(signers),
+	}
+
+	completedEOSE := false
+	seenRelays := make(map[string]struct{}, len(s.cfg.BrainstormNIP85Relays))
+	for _, rURL := range s.cfg.BrainstormNIP85Relays {
+		if _, dup := seenRelays[rURL]; dup {
+			continue
+		}
+		seenRelays[rURL] = struct{}{}
+		if s.isCircuitOpen(rURL) {
+			continue
+		}
+
+		qCtx, cancel := context.WithTimeout(ctx, s.lookupTimeout())
+		relay, err := nostr.RelayConnect(qCtx, rURL, nostr.RelayOptions{})
+		if err != nil {
+			cancel()
+			s.recordFailure(ctx, rURL, "nip85", err)
+			continue
+		}
+		sub, err := relay.Subscribe(qCtx, filter, nostr.SubscriptionOptions{})
+		if err != nil {
+			relay.Close()
+			cancel()
+			s.recordFailure(ctx, rURL, "nip85", err)
+			continue
+		}
+
+		var received []nostr.Event
+		relayEOSE := false
+	BatchLoop:
+		for {
+			select {
+			case <-qCtx.Done():
+				break BatchLoop
+			case <-sub.EndOfStoredEvents:
+				relayEOSE = true
+				break BatchLoop
+			case ev, ok := <-sub.Events:
+				if !ok {
+					break BatchLoop
+				}
+				if ev.CheckID() && ev.VerifySignature() {
+					received = append(received, ev)
+				}
+			}
+		}
+		sub.Unsub()
+		relay.Close()
+		cancel()
+
+		if relayEOSE {
+			completedEOSE = true
+			s.recordSuccess(ctx, rURL, "nip85")
+		}
+
+		for _, ev := range received {
+			a, pErr := domain.ParseWoTAssertion(ev, s.cfg.ConduitRootObserverPubkey)
+			if pErr != nil {
+				continue
+			}
+			if _, wanted := missingSet[a.SubjectPubkey]; !wanted {
+				continue
 			}
 			pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			_ = s.persistRawAndReconcile(pCtx, ev, relayURL)
+			_ = s.persistRawAndReconcile(pCtx, ev, rURL)
 			pCancel()
+			foundSet[a.SubjectPubkey] = struct{}{}
+			s.clearNegWoT(a.SubjectPubkey)
+		}
+
+		if len(foundSet) >= len(missing) {
+			break
+		}
+	}
+
+	if completedEOSE {
+		for _, pk := range missing {
+			if _, ok := foundSet[pk]; !ok {
+				s.markNegWoT(pk)
+			}
 		}
 	}
 }
@@ -388,15 +820,18 @@ func (s *Service) queryBrainstormLive(ctx context.Context, req SearchRequest) ([
 				}
 				if ev.CheckID() && ev.VerifySignature() {
 					out = append(out, ev)
-					pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-					_ = s.persistRawAndReconcile(pCtx, ev, rURL)
-					pCancel()
 				}
 			}
 		}
 		sub.Unsub()
 		relay.Close()
 		cancel()
+
+		for _, ev := range out {
+			pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			_ = s.persistRawAndReconcile(pCtx, ev, rURL)
+			pCancel()
+		}
 
 		s.recordSuccess(ctx, rURL, "search")
 		if len(out) > 0 {
@@ -414,7 +849,7 @@ func (s *Service) saveCacheAndBuildResult(ctx context.Context, qHash string, req
 	var ids, coords, pubkeys []string
 	wotFiltered := !strings.Contains(strings.ToLower(req.Query), "include:spam")
 
-	for idx, ev := range events {
+	for _, ev := range events {
 		ids = append(ids, ev.ID.Hex())
 		pkHex := ev.PubKey.Hex()
 		pubkeys = appendUnique(pubkeys, pkHex)
@@ -422,17 +857,21 @@ func (s *Service) saveCacheAndBuildResult(ctx context.Context, qHash string, req
 			d, _ := domain.ExtractIndexedTagValues(ev.Tags)
 			coords = appendUnique(coords, fmt.Sprintf("%d:%s:%s", ev.Kind, pkHex, d))
 		}
+	}
+
+	if s.db != nil && wotFiltered && (s.cfg.ConduitRootObserverPubkey == "" || req.ObserverPubkey == s.cfg.ConduitRootObserverPubkey) {
+		s.hydrateMissingWoTBatch(ctx, pubkeys)
 		// When Brainstorm's observer:<ROOT> sort:rank search returns hits, membership in the
 		// result proves the author is inside the observer's Web of Trust even before their
 		// explicit kind:30382 assertion arrives. Seed a conservative rank-ordered floor until 30382 syncs.
-		if s.db != nil && wotFiltered && (s.cfg.ConduitRootObserverPubkey == "" || req.ObserverPubkey == s.cfg.ConduitRootObserverPubkey) {
+		for idx, ev := range events {
 			derivedScore := 0.35 - float64(minInt(idx, 25))*0.01
 			_, _ = s.db.Exec(ctx, `
 				UPDATE public.profiles
 				SET wot_score = GREATEST(wot_score, $2),
 				    wot_source_relay = COALESCE(wot_source_relay, $3)
 				WHERE pubkey = $1 AND wot_updated_at IS NULL`,
-				pkHex, derivedScore, sourceRelay)
+				ev.PubKey.Hex(), derivedScore, sourceRelay)
 		}
 	}
 

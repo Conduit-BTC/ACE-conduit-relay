@@ -106,7 +106,7 @@ func NewKhatruRelay(
 			if !evPKLimiter.Allow("evpk:" + ev.PubKey.Hex()) {
 				return true, "rate-limited: slow down, please"
 			}
-			return enforceConduitWriteRules(ctx, cfg, db, giftWrapLimiter, ipExt, ev)
+			return enforceConduitWriteRules(ctx, cfg, db, bs, giftWrapLimiter, ipExt, ev)
 		},
 	)
 
@@ -234,6 +234,7 @@ func enforceConduitWriteRules(
 	ctx context.Context,
 	cfg *config.Config,
 	db *pgxpool.Pool,
+	bs *brainstorm.Service,
 	giftWrapLimiter *security.RateLimiter,
 	ipExt *security.IPExtractor,
 	ev nostr.Event,
@@ -409,14 +410,34 @@ func enforceConduitWriteRules(
 	var wot float64
 	var policyStatus, role string
 	var capLimit int
-	var subExp *time.Time
+	var subExp, wotUpdatedAt *time.Time
 
-	profErr := db.QueryRow(ctx, `
-		SELECT wot_score, policy_status, role, active_listing_cap, subscription_expires_at
-		FROM public.profiles WHERE pubkey = $1`, authorHex).
-		Scan(&wot, &policyStatus, &role, &capLimit, &subExp)
+	readProfile := func() error {
+		return db.QueryRow(ctx, `
+			SELECT wot_score, policy_status, role, active_listing_cap, subscription_expires_at, wot_updated_at
+			FROM public.profiles WHERE pubkey = $1`, authorHex).
+			Scan(&wot, &policyStatus, &role, &capLimit, &subExp, &wotUpdatedAt)
+	}
+
+	profErr := readProfile()
 	if profErr == nil && policyStatus == "blocked" {
 		return true, "blocked: account suspended under ACE Relay marketplace policy"
+	}
+
+	// On-demand NIP-85 WoT lookup for commerce and profile writes when the author has not yet been hydrated
+	// or falls below the publish threshold locally.
+	if bs != nil && (isCommerceKind || ev.Kind == domain.KindProfile) &&
+		(profErr != nil || wotUpdatedAt == nil || (isCommerceKind && wot < cfg.MinPublishWoT)) {
+		if lookedUpScore, ok := bs.LookupAndReconcileWoT(ctx, authorHex); ok {
+			if reErr := readProfile(); reErr == nil {
+				profErr = nil
+				if policyStatus == "blocked" {
+					return true, "blocked: account suspended under ACE Relay marketplace policy"
+				}
+			} else {
+				wot = lookedUpScore
+			}
+		}
 	}
 
 	if isCommerceKind {

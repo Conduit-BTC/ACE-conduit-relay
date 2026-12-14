@@ -143,7 +143,7 @@ func ParseWoTAssertion(ev nostr.Event, defaultObserver string) (*ParsedWoTAssert
 			if v, err := strconv.Atoi(strings.TrimSpace(tag[1])); err == nil && v >= 0 {
 				out.Muters = v
 			}
-		case "reports", "reports_cnt_recd":
+		case "reports", "reporters", "reports_cnt_recd":
 			if v, err := strconv.Atoi(strings.TrimSpace(tag[1])); err == nil && v >= 0 {
 				out.Reports = v
 			}
