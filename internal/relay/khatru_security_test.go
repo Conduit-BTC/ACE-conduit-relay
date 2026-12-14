@@ -224,6 +224,52 @@ func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
 		t.Fatalf("expected core-commerce kind:30402 product listing to be accepted, got %v", err)
 	}
 
+	// 3c. All additional signed Conduit kinds from kinds-in-conduit must be accepted when validly signed
+	extraConduitKinds := []nostr.Kind{
+		domain.KindLegacyDM,
+		domain.KindSeal,
+		domain.KindChatMessage,
+		domain.KindFileMessage,
+		domain.KindOrderMessage,
+		domain.KindPaymentReceipt,
+		domain.KindZapRequest,
+		domain.KindRelayAuth,
+		domain.KindNIP47Request,
+		domain.KindNIP46Bunker,
+		domain.KindBlossomAuth,
+		domain.KindAppRecommendation,
+		domain.KindAppHandler,
+	}
+	for _, k := range extraConduitKinds {
+		tags := nostr.Tags{{"p", victimPK.Hex()}}
+		if k >= 30000 && k < 40000 {
+			tags = append(tags, nostr.Tag{"d", "conduit-test"})
+		}
+		ev := nostr.Event{
+			PubKey:    userPK,
+			CreatedAt: nostr.Now(),
+			Kind:      k,
+			Tags:      tags,
+			Content:   "signed conduit test payload",
+		}
+		_ = ev.Sign(userSK)
+		if err := clientOff.Publish(ctx, ev); err != nil {
+			t.Fatalf("expected signed Conduit kind:%d to be accepted, got %v", k, err)
+		}
+	}
+
+	// Unsigned event must be rejected even for an allowed kind
+	unsignedEv := nostr.Event{
+		PubKey:    userPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindOrderMessage,
+		Content:   "unsigned rumor",
+	}
+	unsignedEv.ID = unsignedEv.GetID()
+	if err := clientOff.Publish(ctx, unsignedEv); err == nil {
+		t.Fatalf("expected unsigned kind:16 event to be rejected")
+	}
+
 	// 4. RejectConnection must ignore spoofed X-Forwarded-For when TRUSTED_PROXY_CIDRS is empty
 	cfgRate := &config.Config{
 		RelayName:             "ACE Rate Test",

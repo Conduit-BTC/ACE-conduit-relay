@@ -239,9 +239,12 @@ func enforceConduitWriteRules(
 	ipExt *security.IPExtractor,
 	ev nostr.Event,
 ) (bool, string) {
-	// 1. Strict Marketplace & Agentic Commerce Kind Allowlist
+	// 1. Strict Marketplace & Agentic Commerce Kind Allowlist + valid signature check
 	if !allowedMarketplaceKinds[ev.Kind] {
 		return true, fmt.Sprintf("blocked: event kind %d is not accepted on ACE Relay", ev.Kind)
+	}
+	if !ev.CheckID() || !ev.VerifySignature() {
+		return true, "invalid: event must have a valid id and signature"
 	}
 
 	// 2. Cap tag count & individual tag size to prevent GIN index amplification DoS
