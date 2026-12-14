@@ -112,7 +112,8 @@ func (d *Dependencies) handleMerchantProfile(w http.ResponseWriter, r *http.Requ
 	if want("shipping") {
 		sRows, sErr := d.DB.Query(r.Context(), `
 			SELECT coordinate, d_tag, title, service, base_price_amount, base_price_currency,
-			       carrier, countries, regions, duration_min, duration_max, duration_unit, pickup_location, geohash
+			       carrier, countries, regions, duration_min, duration_max, duration_unit, pickup_location, geohash,
+			       constraints_json
 			FROM public.shipping_options
 			WHERE pubkey = $1 ORDER BY service ASC, base_price_amount ASC`, pubkey)
 		var shipList []map[string]any
@@ -123,23 +124,12 @@ func (d *Dependencies) handleMerchantProfile(w http.ResponseWriter, r *http.Requ
 				var carrier, pickupLoc, geo, durUnit *string
 				var durMin, durMax *int
 				var countries, regions []string
-				if sRows.Scan(&coord, &dTag, &title, &svc, &price, &curr, &carrier, &countries, &regions, &durMin, &durMax, &durUnit, &pickupLoc, &geo) == nil {
-					shipList = append(shipList, map[string]any{
-						"coordinate":      coord,
-						"d_tag":           dTag,
-						"title":           title,
-						"service":         svc,
-						"base_price":      price,
-						"currency":        curr,
-						"carrier":         carrier,
-						"countries":       countries,
-						"regions":         regions,
-						"duration_min":    durMin,
-						"duration_max":    durMax,
-						"duration_unit":   durUnit,
-						"pickup_location": pickupLoc,
-						"geohash":         geo,
-					})
+				var constraintsBytes []byte
+				if sRows.Scan(&coord, &dTag, &title, &svc, &price, &curr, &carrier, &countries, &regions, &durMin, &durMax, &durUnit, &pickupLoc, &geo, &constraintsBytes) == nil {
+					shipList = append(shipList, buildMerchantShippingOptionItem(
+						coord, dTag, title, svc, price, curr, carrier, countries, regions,
+						durMin, durMax, durUnit, pickupLoc, geo, constraintsBytes,
+					))
 				}
 			}
 			sRows.Close()
@@ -305,13 +295,15 @@ func (d *Dependencies) handleMerchantTelemetry(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	effectiveTier, effectiveCap := effectiveMerchantQuota(tier, capLimit, subExp, d.Cfg.FreeTierListingCap, time.Now())
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"pubkey": pubkey,
 		"subscription": map[string]any{
-			"tier":               tier,
+			"tier":               effectiveTier,
 			"expires_at":         subExp,
 			"active_listings":    activeCount,
-			"active_listing_cap": capLimit,
+			"active_listing_cap": effectiveCap,
 		},
 		"shopping_readiness": map[string]any{
 			"merchant_shopping_ready": shopReady,
@@ -327,4 +319,80 @@ func (d *Dependencies) handleMerchantTelemetry(w http.ResponseWriter, r *http.Re
 			"discover_feed_eligible": wotScore >= d.Cfg.MinDiscoverWoT,
 		},
 	})
+}
+
+func effectiveMerchantQuota(tier string, storedCap int, subExp *time.Time, freeCap int, now time.Time) (string, int) {
+	t := strings.ToLower(strings.TrimSpace(tier))
+	if t == "" || t == "free" || (subExp != nil && now.After(*subExp)) {
+		return "free", freeCap
+	}
+	if storedCap < freeCap {
+		return t, freeCap
+	}
+	return t, storedCap
+}
+
+func buildMerchantShippingOptionItem(
+	coord, dTag, title, svc string,
+	price float64,
+	curr string,
+	carrier *string,
+	countries, regions []string,
+	durMin, durMax *int,
+	durUnit, pickupLoc, geo *string,
+	constraintsBytes []byte,
+) map[string]any {
+	var constraints map[string]any
+	if len(constraintsBytes) > 0 {
+		_ = json.Unmarshal(constraintsBytes, &constraints)
+	}
+
+	pricingMode := "flat"
+	var basePrice any = price
+	var shippingPolicy map[string]any
+
+	if len(constraints) > 0 {
+		if pm, ok := constraints["pricing_mode"].(string); ok && pm == "calculated" {
+			pricingMode = "calculated"
+			basePrice = nil
+		} else if _, hasPolicy := constraints["conduit_shipping_policy"]; hasPolicy {
+			if pm, _ := constraints["pricing_mode"].(string); pm != "flat" && price == 0 {
+				pricingMode = "calculated"
+				basePrice = nil
+			}
+		}
+		if rawPolicy, ok := constraints["conduit_shipping_policy"].([]any); ok && len(rawPolicy) >= 2 {
+			if jsonStr, ok := rawPolicy[1].(string); ok {
+				var parsed map[string]any
+				if json.Unmarshal([]byte(jsonStr), &parsed) == nil && parsed != nil {
+					shippingPolicy = parsed
+				}
+			}
+		}
+	}
+
+	item := map[string]any{
+		"coordinate":      coord,
+		"d_tag":           dTag,
+		"title":           title,
+		"service":         svc,
+		"pricing_mode":    pricingMode,
+		"base_price":      basePrice,
+		"currency":        curr,
+		"carrier":         carrier,
+		"countries":       countries,
+		"regions":         regions,
+		"duration_min":    durMin,
+		"duration_max":    durMax,
+		"duration_unit":   durUnit,
+		"pickup_location": pickupLoc,
+		"geohash":         geo,
+	}
+	if len(constraints) > 0 {
+		item["constraints"] = constraints
+	}
+	if shippingPolicy != nil {
+		item["shipping_policy"] = shippingPolicy
+	}
+	return item
 }

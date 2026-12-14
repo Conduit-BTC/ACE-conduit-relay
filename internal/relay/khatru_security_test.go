@@ -224,7 +224,7 @@ func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
 		t.Fatalf("expected core-commerce kind:30402 product listing to be accepted, got %v", err)
 	}
 
-	// 3c. All additional signed Conduit kinds from kinds-in-conduit must be accepted when validly signed
+	// 3c. All additional signed Conduit kinds from kinds-in-conduit (plus NIP-47 13194/23195) must be accepted when validly signed
 	extraConduitKinds := []nostr.Kind{
 		domain.KindLegacyDM,
 		domain.KindSeal,
@@ -233,8 +233,9 @@ func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
 		domain.KindOrderMessage,
 		domain.KindPaymentReceipt,
 		domain.KindZapRequest,
-		domain.KindRelayAuth,
+		domain.KindNIP47Info,
 		domain.KindNIP47Request,
+		domain.KindNIP47Response,
 		domain.KindNIP46Bunker,
 		domain.KindBlossomAuth,
 		domain.KindAppRecommendation,
@@ -258,6 +259,18 @@ func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
 		}
 	}
 
+	// NIP-42 kind:22242 MUST be rejected via EVENT (reserved strictly for AUTH)
+	authAsEvent := nostr.Event{
+		PubKey:    userPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindRelayAuth,
+		Tags:      nostr.Tags{{"relay", wsURL}, {"challenge", "abc"}},
+	}
+	_ = authAsEvent.Sign(userSK)
+	if err := clientOff.Publish(ctx, authAsEvent); err == nil {
+		t.Fatalf("expected NIP-42 kind:22242 published as EVENT to be rejected")
+	}
+
 	// Unsigned event must be rejected even for an allowed kind
 	unsignedEv := nostr.Event{
 		PubKey:    userPK,
@@ -268,6 +281,158 @@ func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
 	unsignedEv.ID = unsignedEv.GetID()
 	if err := clientOff.Publish(ctx, unsignedEv); err == nil {
 		t.Fatalf("expected unsigned kind:16 event to be rejected")
+	}
+
+	// 3d. Wallet Connect kind:23194 request + kind:23195 reply exchange between two clients
+	walletSK := nostr.Generate()
+	walletPK := nostr.GetPublicKey(walletSK)
+	walletClient, err := nostr.RelayConnect(ctx, "ws"+strings.TrimPrefix(tsOff.URL, "http"), nostr.RelayOptions{})
+	if err != nil {
+		t.Fatalf("connect walletClient failed: %v", err)
+	}
+	defer walletClient.Close()
+
+	nwcReplySub, err := clientOff.Subscribe(ctx, nostr.Filter{
+		Kinds: []nostr.Kind{domain.KindNIP47Response},
+		Tags:  nostr.TagMap{"p": []string{userPK.Hex()}},
+	}, nostr.SubscriptionOptions{})
+	if err != nil {
+		t.Fatalf("subscribe NWC reply failed: %v", err)
+	}
+	defer nwcReplySub.Unsub()
+	<-nwcReplySub.EndOfStoredEvents
+
+	nwcReq := nostr.Event{
+		PubKey:    userPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindNIP47Request,
+		Tags:      nostr.Tags{{"p", walletPK.Hex()}},
+		Content:   "encrypted-nwc-request",
+	}
+	_ = nwcReq.Sign(userSK)
+	if err := clientOff.Publish(ctx, nwcReq); err != nil {
+		t.Fatalf("publish NWC 23194 request failed: %v", err)
+	}
+	nwcResp := nostr.Event{
+		PubKey:    walletPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindNIP47Response,
+		Tags:      nostr.Tags{{"p", userPK.Hex()}, {"e", nwcReq.ID.Hex()}},
+		Content:   "encrypted-nwc-reply",
+	}
+	_ = nwcResp.Sign(walletSK)
+	if err := walletClient.Publish(ctx, nwcResp); err != nil {
+		t.Fatalf("publish NWC 23195 reply failed: %v", err)
+	}
+	select {
+	case got := <-nwcReplySub.Events:
+		if got.ID != nwcResp.ID {
+			t.Fatalf("unexpected NWC reply id: %s", got.ID.Hex())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for NWC kind:23195 reply broadcast")
+	}
+
+	// 3e. NIP-04 kind:4 legacy DMs MUST require NIP-42 participant auth for reads and broadcasts
+	cfgGiftwrap := &config.Config{
+		RelayName:              "ACE Relay DM Auth",
+		RelayPubkey:            relayPK.Hex(),
+		NIP42AuthEnabled:       true,
+		NIP42AuthMode:          "giftwrap",
+		MaxEventTags:           50,
+		WSConnRateLimitPerMin:  60,
+		WSEventRateLimitPerMin: 60,
+	}
+	rlDM := NewKhatruRelay(cfgGiftwrap, nil, memStore, nil, nil)
+	rlDM.StoreEvent = func(context.Context, nostr.Event) error { return nil }
+	rlDM.ReplaceEvent = func(context.Context, nostr.Event) error { return nil }
+	tsDM := httptest.NewServer(rlDM)
+	defer tsDM.Close()
+	dmWSURL := "ws" + strings.TrimPrefix(tsDM.URL, "http")
+	rlDM.ServiceURL = dmWSURL
+
+	senderSK := nostr.Generate()
+	senderPK := nostr.GetPublicKey(senderSK)
+	recipSK := nostr.Generate()
+	recipPK := nostr.GetPublicKey(recipSK)
+	bystanderSK := nostr.Generate()
+
+	bystanderWS, err := nostr.RelayConnect(ctx, dmWSURL, nostr.RelayOptions{})
+	if err != nil {
+		t.Fatalf("connect bystander failed: %v", err)
+	}
+	defer bystanderWS.Close()
+	time.Sleep(50 * time.Millisecond)
+	_ = bystanderWS.Auth(ctx, func(_ context.Context, authEv *nostr.Event) error { return authEv.Sign(bystanderSK) })
+
+	// Nonparticipant MUST be rejected when subscribing to sender/recipient kind:4 DMs
+	bystanderSub, err := bystanderWS.Subscribe(ctx, nostr.Filter{
+		Kinds: []nostr.Kind{domain.KindLegacyDM},
+		Tags:  nostr.TagMap{"p": []string{recipPK.Hex()}},
+	}, nostr.SubscriptionOptions{})
+	if err == nil {
+		select {
+		case <-bystanderSub.ClosedReason:
+		case <-bystanderSub.EndOfStoredEvents:
+			t.Fatalf("SECURITY FAILURE: nonparticipant subscription to kind:4 DM was allowed")
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for nonparticipant kind:4 rejection")
+		}
+		bystanderSub.Unsub()
+	}
+
+	// Authenticated recipient CAN subscribe and receive live kind:4 DM broadcast
+	recipWS, err := nostr.RelayConnect(ctx, dmWSURL, nostr.RelayOptions{})
+	if err != nil {
+		t.Fatalf("connect recip failed: %v", err)
+	}
+	defer recipWS.Close()
+	time.Sleep(50 * time.Millisecond)
+	if err := recipWS.Auth(ctx, func(_ context.Context, authEv *nostr.Event) error { return authEv.Sign(recipSK) }); err != nil {
+		t.Fatalf("recip NIP-42 AUTH failed: %v", err)
+	}
+	recipSub, err := recipWS.Subscribe(ctx, nostr.Filter{
+		Kinds: []nostr.Kind{domain.KindLegacyDM},
+		Tags:  nostr.TagMap{"p": []string{recipPK.Hex()}},
+	}, nostr.SubscriptionOptions{})
+	if err != nil {
+		t.Fatalf("authenticated recipient kind:4 subscribe failed: %v", err)
+	}
+	defer recipSub.Unsub()
+	<-recipSub.EndOfStoredEvents
+
+	dmEv := nostr.Event{
+		PubKey:    senderPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindLegacyDM,
+		Tags:      nostr.Tags{{"p", recipPK.Hex()}},
+		Content:   "ciphertext?iv=abc",
+	}
+	_ = dmEv.Sign(senderSK)
+	if err := bystanderWS.Publish(ctx, dmEv); err != nil {
+		t.Fatalf("publish signed kind:4 DM failed: %v", err)
+	}
+	select {
+	case got := <-recipSub.Events:
+		if got.ID != dmEv.ID {
+			t.Fatalf("unexpected DM id received by recipient: %s", got.ID.Hex())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected authenticated recipient to receive kind:4 DM broadcast")
+	}
+
+	// 3f. effectiveListingCap uses configured free cap for legacy free profiles and expired paid profiles
+	now := time.Now()
+	past := now.Add(-time.Hour)
+	future := now.Add(time.Hour)
+	if got := effectiveListingCap("free", 10, nil, 25, now); got != 25 {
+		t.Fatalf("expected free profile with storedCap=10 to get 25, got %d", got)
+	}
+	if got := effectiveListingCap("pro", 250, &past, 25, now); got != 25 {
+		t.Fatalf("expected expired pro profile to fall back to 25, got %d", got)
+	}
+	if got := effectiveListingCap("pro", 250, &future, 25, now); got != 250 {
+		t.Fatalf("expected active pro profile to keep 250, got %d", got)
 	}
 
 	// 4. RejectConnection must ignore spoofed X-Forwarded-For when TRUSTED_PROXY_CIDRS is empty

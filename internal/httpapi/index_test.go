@@ -166,12 +166,50 @@ func TestAcceptedMarketplaceKindsExposeCommerceAllowlist(t *testing.T) {
 	for _, info := range infos {
 		seen[int(info.Kind)] = true
 	}
-	for _, kind := range []int{0, 3, 4, 5, 13, 14, 15, 16, 17, 1059, 1985, 9734, 9735, 10002, 10050, 10063, 11316, 11317, 22242, 23194, 24133, 24242, 25910, 30078, 30382, 30402, 30405, 30406, 30409, 30410, 31922, 31923, 31924, 31925, 31989, 31990} {
+	for _, kind := range []int{0, 3, 4, 5, 13, 14, 15, 16, 17, 1059, 1985, 9734, 9735, 10002, 10050, 10063, 11316, 11317, 13194, 23194, 23195, 24133, 24242, 25910, 30078, 30382, 30402, 30405, 30406, 30409, 30410, 31922, 31923, 31924, 31925, 31989, 31990} {
 		if !seen[kind] {
 			t.Fatalf("expected kind %d in exported allowlist", kind)
 		}
 	}
 	if seen[1] {
 		t.Fatalf("general social kind 1 must remain outside the commerce allowlist")
+	}
+	if seen[22242] {
+		t.Fatalf("NIP-42 kind 22242 must remain outside the EVENT publish allowlist")
+	}
+}
+
+func TestMerchantShippingCalculatedVsFreeFlatAndEffectiveQuota(t *testing.T) {
+	policyConstraints := []byte(`{"pricing_mode":"calculated","conduit_shipping_policy":["2","{\"version\":2,\"currency\":\"SATS\",\"domestic\":{\"rules\":[{\"country\":\"US\",\"bands\":[{\"maxWeightGrams\":5000,\"priceMinor\":5000}]}]}}"]}`)
+	calcItem := buildMerchantShippingOptionItem(
+		"30406:abc:conduit-shipping-policy", "conduit-shipping-policy", "Standard shipping", "standard",
+		0, "SATS", nil, []string{"US"}, nil, nil, nil, nil, nil, nil, policyConstraints,
+	)
+	if calcItem["pricing_mode"] != "calculated" || calcItem["base_price"] != nil {
+		t.Fatalf("expected calculated shipping option with nil base_price, got mode=%v base_price=%v", calcItem["pricing_mode"], calcItem["base_price"])
+	}
+	if calcItem["shipping_policy"] == nil || calcItem["constraints"] == nil {
+		t.Fatalf("expected calculated shipping option to expose shipping_policy and constraints")
+	}
+
+	freeItem := buildMerchantShippingOptionItem(
+		"30406:abc:free-pickup", "free-pickup", "Free pickup", "pickup",
+		0, "SATS", nil, []string{"US"}, nil, nil, nil, nil, nil, nil, []byte(`{}`),
+	)
+	if freeItem["pricing_mode"] != "flat" || freeItem["base_price"] != float64(0) {
+		t.Fatalf("expected explicit free flat shipping to keep base_price=0, got mode=%v base_price=%v", freeItem["pricing_mode"], freeItem["base_price"])
+	}
+
+	now := time.Now()
+	past := now.Add(-time.Hour)
+	future := now.Add(time.Hour)
+	if tier, capVal := effectiveMerchantQuota("free", 10, nil, 25, now); tier != "free" || capVal != 25 {
+		t.Fatalf("expected legacy free profile cap=10 to resolve to (free, 25), got (%s, %d)", tier, capVal)
+	}
+	if tier, capVal := effectiveMerchantQuota("pro", 250, &past, 25, now); tier != "free" || capVal != 25 {
+		t.Fatalf("expected expired pro profile to resolve to (free, 25), got (%s, %d)", tier, capVal)
+	}
+	if tier, capVal := effectiveMerchantQuota("pro", 250, &future, 25, now); tier != "pro" || capVal != 250 {
+		t.Fatalf("expected active pro profile to preserve (pro, 250), got (%s, %d)", tier, capVal)
 	}
 }

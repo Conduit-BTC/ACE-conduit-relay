@@ -24,6 +24,7 @@ const (
 	KindBlossomServerList nostr.Kind = 10063
 	KindCtxVMServer       nostr.Kind = 11316
 	KindCtxVMToolsList    nostr.Kind = 11317
+	KindNIP47Info         nostr.Kind = 13194
 	KindRelayAuth         nostr.Kind = 22242
 	KindNIP47Request      nostr.Kind = 23194
 	KindNIP47Response     nostr.Kind = 23195
@@ -102,6 +103,7 @@ type ParsedShippingOption struct {
 	Title             string
 	Description       string
 	Service           string
+	HasFlatPrice      bool
 	BasePriceAmount   float64
 	BasePriceCurrency string
 	Carrier           string

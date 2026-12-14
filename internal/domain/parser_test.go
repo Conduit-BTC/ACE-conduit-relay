@@ -258,6 +258,30 @@ func TestParserHardening_FirstDTagDuplicateBoothSKUAndNumericBounds(t *testing.T
 	if parsedPolicy.BasePriceCurrency != "SATS" || len(parsedPolicy.Countries) != 2 {
 		t.Fatalf("unexpected parsed shipping policy: %+v", parsedPolicy)
 	}
+	if parsedPolicy.HasFlatPrice || parsedPolicy.Constraints["pricing_mode"] != "calculated" {
+		t.Fatalf("expected policy-only shipping option to have HasFlatPrice=false and pricing_mode=calculated, got HasFlatPrice=%v mode=%v",
+			parsedPolicy.HasFlatPrice, parsedPolicy.Constraints["pricing_mode"])
+	}
+
+	freeFlatShipEv := nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Now(),
+		Kind:      KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "free-flat"},
+			{"title", "Free local pickup"},
+			{"price", "0", "SATS"},
+			{"country", "US", "us", "CA", "CA"},
+		},
+	}
+	_ = freeFlatShipEv.Sign(sk)
+	parsedFreeFlat, err := ParseShippingOption(freeFlatShipEv)
+	if err != nil {
+		t.Fatalf("expected explicit free flat shipping to parse, got %v", err)
+	}
+	if !parsedFreeFlat.HasFlatPrice || parsedFreeFlat.BasePriceAmount != 0 || len(parsedFreeFlat.Countries) != 2 {
+		t.Fatalf("unexpected explicit free flat shipping: %+v", parsedFreeFlat)
+	}
 
 	badPolicyShipEv := nostr.Event{
 		PubKey:    pk,

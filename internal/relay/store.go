@@ -35,7 +35,7 @@ func (s *PostgresStore) DeleteByID(ctx context.Context, id nostr.ID) error {
 
 func (s *PostgresStore) QueryStored(ctx context.Context, filter nostr.Filter) iter.Seq[nostr.Event] {
 	return func(yield func(nostr.Event) bool) {
-		if filter.LimitZero {
+		if s == nil || s.db == nil || filter.LimitZero {
 			return
 		}
 		sqlStr, args := buildFilterSQL("SELECT id, pubkey, created_at, kind, tags, content, sig FROM public.nostr_events", filter, true)

@@ -26,6 +26,8 @@ func ParseShippingOption(ev nostr.Event) (*ParsedShippingOption, error) {
 	}
 
 	var hasPrice, hasShippingPolicy, sawD bool
+	seenCountries := make(map[string]struct{})
+	seenRegions := make(map[string]struct{})
 	for _, tag := range ev.Tags {
 		if len(tag) < 2 {
 			continue
@@ -58,13 +60,19 @@ func ParseShippingOption(ev nostr.Event) (*ParsedShippingOption, error) {
 		case "country":
 			for _, c := range tag[1:] {
 				if cc := strings.ToUpper(strings.TrimSpace(c)); cc != "" {
-					out.Countries = appendUniqueStr(out.Countries, cc)
+					if _, dup := seenCountries[cc]; !dup {
+						seenCountries[cc] = struct{}{}
+						out.Countries = append(out.Countries, cc)
+					}
 				}
 			}
 		case "region":
 			for _, r := range tag[1:] {
 				if rc := strings.ToUpper(strings.TrimSpace(r)); rc != "" {
-					out.Regions = appendUniqueStr(out.Regions, rc)
+					if _, dup := seenRegions[rc]; !dup {
+						seenRegions[rc] = struct{}{}
+						out.Regions = append(out.Regions, rc)
+					}
 				}
 			}
 		case "duration":
@@ -105,6 +113,14 @@ func ParseShippingOption(ev nostr.Event) (*ParsedShippingOption, error) {
 
 	if strings.TrimSpace(out.DTag) == "" || out.Title == "" || (!hasPrice && !hasShippingPolicy) {
 		return nil, fmt.Errorf("kind:30406 requires d, title, and price or conduit_shipping_policy tags")
+	}
+	out.HasFlatPrice = hasPrice
+	if hasShippingPolicy {
+		if hasPrice {
+			out.Constraints["pricing_mode"] = "flat"
+		} else {
+			out.Constraints["pricing_mode"] = "calculated"
+		}
 	}
 	out.Coordinate = fmt.Sprintf("30406:%s:%s", pk, out.DTag)
 	return out, nil

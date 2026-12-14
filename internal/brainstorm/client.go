@@ -397,6 +397,7 @@ PullLoop:
 			break PullLoop
 		case ev, ok := <-sub.Events:
 			if !ok {
+				pullErr = fmt.Errorf("relay %s closed before end of stored events", relayURL)
 				break PullLoop
 			}
 			if ev.CheckID() && ev.VerifySignature() {
@@ -456,8 +457,110 @@ func (s *Service) lookupTimeout() time.Duration {
 	return 3 * time.Second
 }
 
+type fetchedRelayEvent struct {
+	relayURL string
+	ev       nostr.Event
+}
+
+func (s *Service) fetchNIP85AssertionsAcrossRelays(ctx context.Context, filter nostr.Filter) ([]fetchedRelayEvent, bool) {
+	relays := make([]string, 0, len(s.cfg.BrainstormNIP85Relays))
+	seenRelays := make(map[string]struct{}, len(s.cfg.BrainstormNIP85Relays))
+	for _, rURL := range s.cfg.BrainstormNIP85Relays {
+		if _, dup := seenRelays[rURL]; dup {
+			continue
+		}
+		seenRelays[rURL] = struct{}{}
+		if s.isCircuitOpen(rURL) {
+			continue
+		}
+		relays = append(relays, rURL)
+	}
+	if len(relays) == 0 {
+		return nil, false
+	}
+
+	budgetCtx, budgetCancel := context.WithTimeout(ctx, s.lookupTimeout())
+	defer budgetCancel()
+
+	var (
+		mu            sync.Mutex
+		collected     []fetchedRelayEvent
+		completedEOSE bool
+		wg            sync.WaitGroup
+	)
+	for _, rURL := range relays {
+		wg.Add(1)
+		go func(relayURL string) {
+			defer wg.Done()
+			relay, err := nostr.RelayConnect(budgetCtx, relayURL, nostr.RelayOptions{})
+			if err != nil {
+				s.recordFailure(ctx, relayURL, "nip85", err)
+				return
+			}
+			sub, err := relay.Subscribe(budgetCtx, filter, nostr.SubscriptionOptions{})
+			if err != nil {
+				relay.Close()
+				s.recordFailure(ctx, relayURL, "nip85", err)
+				return
+			}
+
+			var local []fetchedRelayEvent
+			relayEOSE := false
+		FetchLoop:
+			for {
+				select {
+				case <-budgetCtx.Done():
+					break FetchLoop
+				case <-sub.EndOfStoredEvents:
+					relayEOSE = true
+					break FetchLoop
+				case ev, ok := <-sub.Events:
+					if !ok {
+						break FetchLoop
+					}
+					if ev.CheckID() && ev.VerifySignature() {
+						local = append(local, fetchedRelayEvent{relayURL: relayURL, ev: ev})
+					}
+				}
+			}
+			sub.Unsub()
+			relay.Close()
+
+			if relayEOSE {
+				s.recordSuccess(ctx, relayURL, "nip85")
+			}
+
+			mu.Lock()
+			if relayEOSE {
+				completedEOSE = true
+			}
+			collected = append(collected, local...)
+			mu.Unlock()
+		}(rURL)
+	}
+	wg.Wait()
+	return collected, completedEOSE
+}
+
+func selectMissingWoTBatch(candidates []string, missingInDB map[string]struct{}, maxBatch int) []string {
+	if maxBatch <= 0 || len(candidates) == 0 || len(missingInDB) == 0 {
+		return nil
+	}
+	out := make([]string, 0, minInt(len(missingInDB), maxBatch))
+	for _, pk := range candidates {
+		if _, need := missingInDB[pk]; need {
+			out = append(out, pk)
+			if len(out) >= maxBatch {
+				break
+			}
+		}
+	}
+	return out
+}
+
 // LookupAndReconcileWoT queries configured NIP-85 relays on demand for a subject's kind:30382
-// assertion from trusted signers, reconciles it into Postgres, and caches negative misses briefly.
+// assertion from trusted signers, reconciles all assertions across relays into Postgres,
+// and caches negative misses briefly.
 func (s *Service) LookupAndReconcileWoT(ctx context.Context, subjectHex string) (float64, bool) {
 	if s == nil || s.cfg == nil {
 		return 0, false
@@ -481,90 +584,40 @@ func (s *Service) LookupAndReconcileWoT(ctx context.Context, subjectHex string) 
 		Limit:   len(signers),
 	}
 
-	completedEOSE := false
-	seenRelays := make(map[string]struct{}, len(s.cfg.BrainstormNIP85Relays))
-	for _, rURL := range s.cfg.BrainstormNIP85Relays {
-		if _, dup := seenRelays[rURL]; dup {
+	collected, completedEOSE := s.fetchNIP85AssertionsAcrossRelays(ctx, filter)
+
+	var found bool
+	var bestScore float64
+	var bestEventID string
+	bestCreatedAt := int64(-1)
+	for _, item := range collected {
+		a, pErr := domain.ParseWoTAssertion(item.ev, s.cfg.ConduitRootObserverPubkey)
+		if pErr != nil || a.SubjectPubkey != subject {
 			continue
 		}
-		seenRelays[rURL] = struct{}{}
-		if s.isCircuitOpen(rURL) {
-			continue
+		if s.db != nil || s.reconciler != nil {
+			pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			_ = s.persistRawAndReconcile(pCtx, item.ev, item.relayURL)
+			pCancel()
 		}
+		evID := item.ev.ID.Hex()
+		if !found || a.CreatedAt > bestCreatedAt || (a.CreatedAt == bestCreatedAt && evID < bestEventID) {
+			bestScore = a.Score
+			bestCreatedAt = a.CreatedAt
+			bestEventID = evID
+			found = true
+		}
+	}
 
-		qCtx, cancel := context.WithTimeout(ctx, s.lookupTimeout())
-		relay, err := nostr.RelayConnect(qCtx, rURL, nostr.RelayOptions{})
-		if err != nil {
-			cancel()
-			s.recordFailure(ctx, rURL, "nip85", err)
-			continue
-		}
-		sub, err := relay.Subscribe(qCtx, filter, nostr.SubscriptionOptions{})
-		if err != nil {
-			relay.Close()
-			cancel()
-			s.recordFailure(ctx, rURL, "nip85", err)
-			continue
-		}
-
-		var received []nostr.Event
-		relayEOSE := false
-	LookupLoop:
-		for {
-			select {
-			case <-qCtx.Done():
-				break LookupLoop
-			case <-sub.EndOfStoredEvents:
-				relayEOSE = true
-				break LookupLoop
-			case ev, ok := <-sub.Events:
-				if !ok {
-					break LookupLoop
-				}
-				if ev.CheckID() && ev.VerifySignature() {
-					received = append(received, ev)
-				}
+	if found {
+		s.clearNegWoT(subject)
+		if s.db != nil {
+			var storedScore float64
+			if s.db.QueryRow(ctx, `SELECT wot_score FROM public.profiles WHERE pubkey = $1`, subject).Scan(&storedScore) == nil {
+				return storedScore, true
 			}
 		}
-		sub.Unsub()
-		relay.Close()
-		cancel()
-
-		if relayEOSE {
-			completedEOSE = true
-			s.recordSuccess(ctx, rURL, "nip85")
-		}
-
-		var found bool
-		var bestScore float64
-		bestCreatedAt := int64(-1)
-		for _, ev := range received {
-			a, pErr := domain.ParseWoTAssertion(ev, s.cfg.ConduitRootObserverPubkey)
-			if pErr != nil || a.SubjectPubkey != subject {
-				continue
-			}
-			if s.db != nil || s.reconciler != nil {
-				pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				_ = s.persistRawAndReconcile(pCtx, ev, rURL)
-				pCancel()
-			}
-			if !found || a.CreatedAt > bestCreatedAt {
-				bestScore = a.Score
-				bestCreatedAt = a.CreatedAt
-				found = true
-			}
-		}
-
-		if found {
-			s.clearNegWoT(subject)
-			if s.db != nil {
-				var storedScore float64
-				if s.db.QueryRow(ctx, `SELECT wot_score FROM public.profiles WHERE pubkey = $1`, subject).Scan(&storedScore) == nil {
-					return storedScore, true
-				}
-			}
-			return bestScore, true
-		}
+		return bestScore, true
 	}
 
 	if completedEOSE {
@@ -582,21 +635,23 @@ func (s *Service) hydrateMissingWoTBatch(ctx context.Context, pubkeys []string) 
 		return
 	}
 
-	candidates := make([]string, 0, minInt(len(pubkeys), 50))
+	candidates := make([]string, 0, len(pubkeys))
+	seenCand := make(map[string]struct{}, len(pubkeys))
 	for _, raw := range pubkeys {
 		pk := strings.ToLower(strings.TrimSpace(raw))
+		if _, dup := seenCand[pk]; dup {
+			continue
+		}
 		if nostr.IsValid32ByteHex(pk) && !s.isNegWoTCached(pk) {
+			seenCand[pk] = struct{}{}
 			candidates = append(candidates, pk)
-			if len(candidates) >= 50 {
-				break
-			}
 		}
 	}
 	if len(candidates) == 0 {
 		return
 	}
 
-	var missing []string
+	missingInDB := make(map[string]struct{})
 	rows, err := s.db.Query(ctx, `
 		SELECT pubkey FROM public.profiles
 		WHERE pubkey = ANY($1) AND wot_updated_at IS NULL`, candidates)
@@ -606,10 +661,12 @@ func (s *Service) hydrateMissingWoTBatch(ctx context.Context, pubkeys []string) 
 	for rows.Next() {
 		var pk string
 		if rows.Scan(&pk) == nil {
-			missing = append(missing, pk)
+			missingInDB[pk] = struct{}{}
 		}
 	}
 	rows.Close()
+
+	missing := selectMissingWoTBatch(candidates, missingInDB, 50)
 	if len(missing) == 0 {
 		return
 	}
@@ -627,78 +684,20 @@ func (s *Service) hydrateMissingWoTBatch(ctx context.Context, pubkeys []string) 
 		Limit:   len(missing) * len(signers),
 	}
 
-	completedEOSE := false
-	seenRelays := make(map[string]struct{}, len(s.cfg.BrainstormNIP85Relays))
-	for _, rURL := range s.cfg.BrainstormNIP85Relays {
-		if _, dup := seenRelays[rURL]; dup {
+	collected, completedEOSE := s.fetchNIP85AssertionsAcrossRelays(ctx, filter)
+	for _, item := range collected {
+		a, pErr := domain.ParseWoTAssertion(item.ev, s.cfg.ConduitRootObserverPubkey)
+		if pErr != nil {
 			continue
 		}
-		seenRelays[rURL] = struct{}{}
-		if s.isCircuitOpen(rURL) {
+		if _, wanted := missingSet[a.SubjectPubkey]; !wanted {
 			continue
 		}
-
-		qCtx, cancel := context.WithTimeout(ctx, s.lookupTimeout())
-		relay, err := nostr.RelayConnect(qCtx, rURL, nostr.RelayOptions{})
-		if err != nil {
-			cancel()
-			s.recordFailure(ctx, rURL, "nip85", err)
-			continue
-		}
-		sub, err := relay.Subscribe(qCtx, filter, nostr.SubscriptionOptions{})
-		if err != nil {
-			relay.Close()
-			cancel()
-			s.recordFailure(ctx, rURL, "nip85", err)
-			continue
-		}
-
-		var received []nostr.Event
-		relayEOSE := false
-	BatchLoop:
-		for {
-			select {
-			case <-qCtx.Done():
-				break BatchLoop
-			case <-sub.EndOfStoredEvents:
-				relayEOSE = true
-				break BatchLoop
-			case ev, ok := <-sub.Events:
-				if !ok {
-					break BatchLoop
-				}
-				if ev.CheckID() && ev.VerifySignature() {
-					received = append(received, ev)
-				}
-			}
-		}
-		sub.Unsub()
-		relay.Close()
-		cancel()
-
-		if relayEOSE {
-			completedEOSE = true
-			s.recordSuccess(ctx, rURL, "nip85")
-		}
-
-		for _, ev := range received {
-			a, pErr := domain.ParseWoTAssertion(ev, s.cfg.ConduitRootObserverPubkey)
-			if pErr != nil {
-				continue
-			}
-			if _, wanted := missingSet[a.SubjectPubkey]; !wanted {
-				continue
-			}
-			pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			_ = s.persistRawAndReconcile(pCtx, ev, rURL)
-			pCancel()
-			foundSet[a.SubjectPubkey] = struct{}{}
-			s.clearNegWoT(a.SubjectPubkey)
-		}
-
-		if len(foundSet) >= len(missing) {
-			break
-		}
+		pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = s.persistRawAndReconcile(pCtx, item.ev, item.relayURL)
+		pCancel()
+		foundSet[a.SubjectPubkey] = struct{}{}
+		s.clearNegWoT(a.SubjectPubkey)
 	}
 
 	if completedEOSE {
