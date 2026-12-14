@@ -235,4 +235,42 @@ func TestParserHardening_FirstDTagDuplicateBoothSKUAndNumericBounds(t *testing.T
 	if _, err := ParseShippingOption(badShipEv); err == nil {
 		t.Fatalf("expected invalid shipping duration unit to be rejected")
 	}
+
+	// 5. Conduit weight-table shipping policy (kind:30406) without a top-level price tag must parse cleanly
+	policyShipEv := nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Now(),
+		Kind:      KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "conduit-shipping-policy"},
+			{"title", "Standard shipping"},
+			{"country", "US", "CA"},
+			{"service", "standard"},
+			{"conduit_shipping_policy", "2", `{"version":2,"title":"Standard shipping","originCountry":"US","currency":"SATS","domestic":{"rules":[{"country":"US","bands":[{"maxWeightGrams":5000,"priceMinor":5000}]}]}}`},
+		},
+		Content: "Standard shipping.",
+	}
+	_ = policyShipEv.Sign(sk)
+	parsedPolicy, err := ParseShippingOption(policyShipEv)
+	if err != nil {
+		t.Fatalf("expected conduit_shipping_policy kind:30406 without price tag to parse, got %v", err)
+	}
+	if parsedPolicy.BasePriceCurrency != "SATS" || len(parsedPolicy.Countries) != 2 {
+		t.Fatalf("unexpected parsed shipping policy: %+v", parsedPolicy)
+	}
+
+	badPolicyShipEv := nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Now(),
+		Kind:      KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "conduit-shipping-policy"},
+			{"title", "Broken policy"},
+			{"conduit_shipping_policy", "2", `{not-json`},
+		},
+	}
+	_ = badPolicyShipEv.Sign(sk)
+	if _, err := ParseShippingOption(badPolicyShipEv); err == nil {
+		t.Fatalf("expected malformed conduit_shipping_policy JSON to be rejected")
+	}
 }

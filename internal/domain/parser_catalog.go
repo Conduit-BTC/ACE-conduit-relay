@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strconv"
@@ -24,7 +25,7 @@ func ParseShippingOption(ev nostr.Event) (*ParsedShippingOption, error) {
 		CreatedAt:         int64(ev.CreatedAt),
 	}
 
-	var hasPrice, sawD bool
+	var hasPrice, hasShippingPolicy, sawD bool
 	for _, tag := range ev.Tags {
 		if len(tag) < 2 {
 			continue
@@ -82,13 +83,28 @@ func ParseShippingOption(ev nostr.Event) (*ParsedShippingOption, error) {
 			out.PickupLocation = tag[1]
 		case "g":
 			out.Geohash = tag[1]
+		case "conduit_shipping_policy":
+			if len(tag) < 3 || strings.TrimSpace(tag[2]) == "" {
+				return nil, fmt.Errorf("invalid conduit_shipping_policy tag")
+			}
+			var policyObj map[string]any
+			if err := json.Unmarshal([]byte(tag[2]), &policyObj); err != nil || policyObj == nil {
+				return nil, fmt.Errorf("invalid conduit_shipping_policy payload")
+			}
+			hasShippingPolicy = true
+			out.Constraints[tag[0]] = tag[1:]
+			if !hasPrice {
+				if cur := strings.ToUpper(strField(policyObj, "currency")); cur != "" {
+					out.BasePriceCurrency = cur
+				}
+			}
 		case "weight-min", "weight-max", "dim-min", "dim-max", "price-weight", "price-volume", "price-distance":
 			out.Constraints[tag[0]] = tag[1:]
 		}
 	}
 
-	if strings.TrimSpace(out.DTag) == "" || out.Title == "" || !hasPrice {
-		return nil, fmt.Errorf("kind:30406 requires d, title, and price tags")
+	if strings.TrimSpace(out.DTag) == "" || out.Title == "" || (!hasPrice && !hasShippingPolicy) {
+		return nil, fmt.Errorf("kind:30406 requires d, title, and price or conduit_shipping_policy tags")
 	}
 	out.Coordinate = fmt.Sprintf("30406:%s:%s", pk, out.DTag)
 	return out, nil

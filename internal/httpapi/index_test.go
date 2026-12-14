@@ -166,7 +166,7 @@ func TestAcceptedMarketplaceKindsExposeCommerceAllowlist(t *testing.T) {
 	for _, info := range infos {
 		seen[int(info.Kind)] = true
 	}
-	for _, kind := range []int{0, 3, 5, 1059, 1985, 11316, 11317, 25910, 30382, 30402, 30405, 30406, 30409, 30410, 31922, 31923, 31924, 31925} {
+	for _, kind := range []int{0, 3, 5, 1059, 1985, 11316, 11317, 25910, 30078, 30382, 30402, 30405, 30406, 30409, 30410, 31922, 31923, 31924, 31925} {
 		if !seen[kind] {
 			t.Fatalf("expected kind %d in exported allowlist", kind)
 		}

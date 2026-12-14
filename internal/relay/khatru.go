@@ -252,12 +252,24 @@ func enforceConduitWriteRules(
 		return true, fmt.Sprintf("invalid: event exceeds maximum tag count (%d)", maxTags)
 	}
 	for _, t := range ev.Tags {
-		if len(t) > 16 {
+		maxElems := 16
+		maxElemLen := 4096
+		if len(t) > 0 {
+			switch {
+			case ev.Kind == domain.KindShippingOption && (t[0] == "country" || t[0] == "region"):
+				maxElems = 260
+			case ev.Kind == domain.KindShippingOption && t[0] == "conduit_shipping_policy":
+				maxElemLen = 65536
+			case ev.Kind == domain.KindProductListing && t[0] == "conduit_shipping_adjustments":
+				maxElemLen = 16384
+			}
+		}
+		if len(t) > maxElems {
 			return true, "invalid: tag tuple has too many elements"
 		}
 		for _, elem := range t {
-			if len(elem) > 4096 {
-				return true, "invalid: tag element exceeds 4096 bytes"
+			if len(elem) > maxElemLen {
+				return true, fmt.Sprintf("invalid: tag element exceeds %d bytes", maxElemLen)
 			}
 		}
 	}

@@ -29,6 +29,7 @@ var acceptedMarketplaceKindInfos = []MarketplaceKindInfo{
 	{Kind: int(domain.KindCtxVMServer), Name: "ContextVM server", Description: "CEP-6 server announcement; relay key only"},
 	{Kind: int(domain.KindCtxVMToolsList), Name: "ContextVM tools", Description: "CEP-6 tools announcement; relay key only"},
 	{Kind: int(domain.KindCtxVMEphemeral), Name: "ContextVM transport", Description: "CEP-8 ephemeral MCP JSON-RPC transport"},
+	{Kind: int(domain.KindAppData), Name: "App data", Description: "NIP-78 merchant and shopper app settings"},
 	{Kind: int(domain.KindNIP85UserAssert), Name: "WoT assertion", Description: "NIP-85 assertion; trusted Brainstorm signers only"},
 	{Kind: int(domain.KindProductListing), Name: "Product listing", Description: "NIP-99/Open Markets product or service"},
 	{Kind: int(domain.KindProductCollection), Name: "Product collection", Description: "NIP-99/Open Markets collection"},

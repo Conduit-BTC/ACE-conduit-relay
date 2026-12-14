@@ -163,6 +163,67 @@ func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
 		t.Fatalf("expected malformed kind:0 JSON to be rejected")
 	}
 
+	// 3b. Conduit merchant kinds (kind:30078 app data, kind:30406 weight-table policy with >16 countries & >4KB JSON, kind:30402 listing) must be accepted
+	appDataEv := nostr.Event{
+		PubKey:    userPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindAppData,
+		Tags:      nostr.Tags{{"d", "conduit/shopper-presets"}},
+		Content:   `{"presets":[]}`,
+	}
+	_ = appDataEv.Sign(userSK)
+	if err := clientOff.Publish(ctx, appDataEv); err != nil {
+		t.Fatalf("expected kind:30078 app data to be accepted, got %v", err)
+	}
+
+	countryTag := nostr.Tag{"country"}
+	for i := 0; i < 20; i++ {
+		countryTag = append(countryTag, string([]byte{'A' + byte(i/26), 'A' + byte(i%26)}))
+	}
+	bigPolicyJSON := `{"version":2,"currency":"SATS","pad":"` + strings.Repeat("x", 5000) + `"}`
+	policyEv := nostr.Event{
+		PubKey:    userPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "conduit-shipping-policy"},
+			{"title", "Global shipping"},
+			countryTag,
+			{"service", "standard"},
+			{"conduit_shipping_policy", "2", bigPolicyJSON},
+		},
+		Content: "Weight-table shipping policy",
+	}
+	_ = policyEv.Sign(userSK)
+	if err := clientOff.Publish(ctx, policyEv); err != nil {
+		t.Fatalf("expected core-commerce kind:30406 weight-table shipping policy to be accepted, got %v", err)
+	}
+
+	listingEv := nostr.Event{
+		PubKey:    userPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindProductListing,
+		Tags: nostr.Tags{
+			{"d", "demo-mug"},
+			{"title", "Demo Mug"},
+			{"price", "21000", "SATS"},
+			{"type", "simple", "physical"},
+			{"checkout_public_zaps", "true"},
+			{"checkout_zap_message_policy", "generic_only"},
+			{"summary", "A plain white mug."},
+			{"stock", "10"},
+			{"weight", "350", "g"},
+			{"shipping_option", "30406:" + userPK.Hex() + ":conduit-shipping-policy"},
+			{"image", "https://example.com/mug.jpg"},
+			{"t", "mug"},
+		},
+		Content: "A plain white mug.",
+	}
+	_ = listingEv.Sign(userSK)
+	if err := clientOff.Publish(ctx, listingEv); err != nil {
+		t.Fatalf("expected core-commerce kind:30402 product listing to be accepted, got %v", err)
+	}
+
 	// 4. RejectConnection must ignore spoofed X-Forwarded-For when TRUSTED_PROXY_CIDRS is empty
 	cfgRate := &config.Config{
 		RelayName:             "ACE Rate Test",

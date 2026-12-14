@@ -21,6 +21,7 @@ const (
 	KindNIP47Response     nostr.Kind = 23195
 	KindCtxVMEphemeral    nostr.Kind = 25910
 	KindNIP98HTTPAuth     nostr.Kind = 27235
+	KindAppData           nostr.Kind = 30078
 	KindNIP85UserAssert   nostr.Kind = 30382
 	KindProductListing    nostr.Kind = 30402
 	KindProductCollection nostr.Kind = 30405
