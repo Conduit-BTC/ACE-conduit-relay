@@ -434,6 +434,9 @@ func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
 	if got := effectiveListingCap("pro", 250, &future, 25, now); got != 250 {
 		t.Fatalf("expected active pro profile to keep 250, got %d", got)
 	}
+	if got := effectiveListingCap("starter", 15, &future, 25, now); got != 15 {
+		t.Fatalf("expected active paid tier with cap below free tier to keep 15, got %d", got)
+	}
 
 	// 4. RejectConnection must ignore spoofed X-Forwarded-For when TRUSTED_PROXY_CIDRS is empty
 	cfgRate := &config.Config{

@@ -498,7 +498,7 @@ func effectiveListingCap(tier string, storedCap int, subExp *time.Time, freeCap 
 	if t == "" || t == "free" || (subExp != nil && now.After(*subExp)) {
 		return freeCap
 	}
-	if storedCap < freeCap {
+	if storedCap <= 0 {
 		return freeCap
 	}
 	return storedCap

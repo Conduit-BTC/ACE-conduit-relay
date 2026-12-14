@@ -212,4 +212,7 @@ func TestMerchantShippingCalculatedVsFreeFlatAndEffectiveQuota(t *testing.T) {
 	if tier, capVal := effectiveMerchantQuota("pro", 250, &future, 25, now); tier != "pro" || capVal != 250 {
 		t.Fatalf("expected active pro profile to preserve (pro, 250), got (%s, %d)", tier, capVal)
 	}
+	if tier, capVal := effectiveMerchantQuota("starter", 15, &future, 25, now); tier != "starter" || capVal != 15 {
+		t.Fatalf("expected active paid tier with cap below free tier to preserve (starter, 15), got (%s, %d)", tier, capVal)
+	}
 }
