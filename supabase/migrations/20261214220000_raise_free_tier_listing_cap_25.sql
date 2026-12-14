@@ -13,6 +13,13 @@ SET active_listing_cap = 25
 WHERE subscription_tier = 'free'
   AND active_listing_cap < 25;
 
+UPDATE public.monetization_rulesets
+SET rules_json = jsonb_set(rules_json, '{tiers,free,active_listing_cap}', '25'::jsonb, FALSE),
+    updated_at = NOW()
+WHERE id = 'ace-default-v1'
+  AND version = 1
+  AND rules_json #>> '{tiers,free,active_listing_cap}' = '10';
+
 CREATE OR REPLACE FUNCTION private.sync_profile_from_entitlement()
 RETURNS TRIGGER
 LANGUAGE plpgsql

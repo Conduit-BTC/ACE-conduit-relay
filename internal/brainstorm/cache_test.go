@@ -274,3 +274,208 @@ func TestSelectMissingWoTBatch_ScoredAuthorsDoNotCrowdOutUnscored(t *testing.T) 
 		t.Fatalf("expected result order preserved for trailing unscored authors")
 	}
 }
+
+func TestPullNIP85Pages_PaginatesOverflowAndTimestampTiesWithoutSkipping(t *testing.T) {
+	signerSK := nostr.Generate()
+	signerPK := nostr.GetPublicKey(signerSK)
+
+	now := nostr.Now()
+	sinceTS := int64(now) - 500
+	var allEvents []nostr.Event
+
+	makeAssert := func(ts nostr.Timestamp, rank string) nostr.Event {
+		subj := nostr.GetPublicKey(nostr.Generate())
+		ev := nostr.Event{
+			PubKey:    signerPK,
+			CreatedAt: ts,
+			Kind:      domain.KindNIP85UserAssert,
+			Tags:      nostr.Tags{{"d", subj.Hex()}, {"rank", rank}},
+		}
+		_ = ev.Sign(signerSK)
+		return ev
+	}
+
+	// 1. Score drop older than the 60s overlap window from the newest events
+	olderDrop := makeAssert(now-300, "1")
+	allEvents = append(allEvents, olderDrop)
+
+	// 2. Six events sharing the exact same tied timestamp (exceeds page limit of 4)
+	tiedTS := now - 120
+	var tiedIDs []nostr.ID
+	for i := 0; i < 6; i++ {
+		ev := makeAssert(tiedTS, fmt.Sprintf("%d", 20+i))
+		allEvents = append(allEvents, ev)
+		tiedIDs = append(tiedIDs, ev.ID)
+	}
+
+	// 3. Five newer events across distinct timestamps
+	for i := 0; i < 5; i++ {
+		allEvents = append(allEvents, makeAssert(now-nostr.Timestamp(10-i*2), fmt.Sprintf("%d", 70+i)))
+	}
+
+	// Serve events newest-first honoring Since, Until, and Limit just like a real NIP-01 relay
+	mockRelay := khatru.NewRelay()
+	mockRelay.QueryStored = func(_ context.Context, filter nostr.Filter) iter.Seq[nostr.Event] {
+		return func(yield func(nostr.Event) bool) {
+			var matched []nostr.Event
+			for _, ev := range allEvents {
+				if filter.Matches(ev) {
+					matched = append(matched, ev)
+				}
+			}
+			// Sort newest-first (CreatedAt desc, ID asc)
+			for i := 0; i < len(matched); i++ {
+				for j := i + 1; j < len(matched); j++ {
+					if matched[j].CreatedAt > matched[i].CreatedAt ||
+						(matched[j].CreatedAt == matched[i].CreatedAt && matched[j].ID.Hex() < matched[i].ID.Hex()) {
+						matched[i], matched[j] = matched[j], matched[i]
+					}
+				}
+			}
+			sent := 0
+			for _, ev := range matched {
+				if filter.Limit > 0 && sent >= filter.Limit {
+					break
+				}
+				sent++
+				if !yield(ev) {
+					return
+				}
+			}
+		}
+	}
+	ts := httptest.NewServer(mockRelay)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	svc := NewService(&config.Config{BrainstormTimeout: 3 * time.Second}, nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Use page limit=4 so 12 events require multiple pages and trigger the tied-timestamp expansion
+	baseFilter := buildNIP85SyncFilter([]nostr.PubKey{signerPK}, sinceTS)
+	baseFilter.Limit = 4
+
+	got, maxTS, complete, err := svc.pullNIP85Pages(ctx, wsURL, baseFilter, sinceTS, 10, 32)
+	if err != nil {
+		t.Fatalf("pullNIP85Pages failed: %v", err)
+	}
+	if !complete {
+		t.Fatalf("expected pullNIP85Pages to complete full range")
+	}
+	if len(got) != len(allEvents) {
+		t.Fatalf("expected all %d assertions (including tied events and older drop), got %d", len(allEvents), len(got))
+	}
+	seen := make(map[nostr.ID]bool, len(got))
+	for _, ev := range got {
+		seen[ev.ID] = true
+	}
+	if !seen[olderDrop.ID] {
+		t.Fatalf("older score drop outside 60s overlap was skipped")
+	}
+	for _, id := range tiedIDs {
+		if !seen[id] {
+			t.Fatalf("tied-timestamp assertion %s was skipped", id.Hex())
+		}
+	}
+	if maxTS != int64(now-2) {
+		t.Fatalf("expected maxTS=%d, got %d", int64(now-2), maxTS)
+	}
+
+	// Verify incomplete pagination (maxPages=1) reports complete=false so cursor is not advanced
+	_, _, partialComplete, pErr := svc.pullNIP85Pages(ctx, wsURL, baseFilter, sinceTS, 1, 32)
+	if pErr != nil {
+		t.Fatalf("unexpected error on page-capped pull: %v", pErr)
+	}
+	if partialComplete {
+		t.Fatalf("expected complete=false when maxPages is exhausted before draining range")
+	}
+}
+
+func TestResolveCategoryCoords_CoversAllConfiguredKeywordsIncludingLaterTerms(t *testing.T) {
+	merchSK := nostr.Generate()
+	merchPK := nostr.GetPublicKey(merchSK)
+
+	coffeeEv := nostr.Event{
+		PubKey:    merchPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindProductListing,
+		Tags: nostr.Tags{
+			{"d", "house-coffee"},
+			{"title", "Single Origin Coffee"},
+			{"price", "20000", "SATS"},
+		},
+		Content: "Fresh roasted coffee",
+	}
+	_ = coffeeEv.Sign(merchSK)
+
+	teaEv := nostr.Event{
+		PubKey:    merchPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindProductListing,
+		Tags: nostr.Tags{
+			{"d", "oolong-tea"},
+			{"title", "High Mountain Oolong Tea"},
+			{"price", "15000", "SATS"},
+		},
+		Content: "Loose leaf tea",
+	}
+	_ = teaEv.Sign(merchSK)
+
+	// Mock Brainstorm NIP-50 relay using logical AND over non-directive search terms
+	mockRelay := khatru.NewRelay()
+	mockRelay.QueryStored = func(_ context.Context, filter nostr.Filter) iter.Seq[nostr.Event] {
+		return func(yield func(nostr.Event) bool) {
+			var keywords []string
+			for _, tok := range strings.Fields(strings.ToLower(filter.Search)) {
+				if strings.HasPrefix(tok, "observer:") || strings.HasPrefix(tok, "sort:") {
+					continue
+				}
+				keywords = append(keywords, tok)
+			}
+			for _, ev := range []nostr.Event{coffeeEv, teaEv} {
+				hay := strings.ToLower(ev.Content)
+				allMatch := len(keywords) > 0
+				for _, kw := range keywords {
+					if !strings.Contains(hay, kw) {
+						allMatch = false
+						break
+					}
+				}
+				if allMatch {
+					if !yield(ev) {
+						return
+					}
+				}
+			}
+		}
+	}
+	ts := httptest.NewServer(mockRelay)
+	defer ts.Close()
+
+	cfg := &config.Config{
+		ConduitRootObserverPubkey: "9d92077c5e35af76f7b1cd84738000b7bafb43d20b0a26c18fe29fa838d27146",
+		BrainstormSearchRelays:    []string{"ws" + strings.TrimPrefix(ts.URL, "http")},
+		BrainstormTimeout:         3 * time.Second,
+	}
+	svc := NewService(cfg, nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Matches supabase/seed.sql coffee-tea query where "tea" is the 5th keyword
+	coords := svc.resolveCategoryCoords(ctx, "coffee beans espresso roast tea honey cacao")
+	wantCoffee := fmt.Sprintf("30402:%s:house-coffee", merchPK.Hex())
+	wantTea := fmt.Sprintf("30402:%s:oolong-tea", merchPK.Hex())
+	foundCoffee, foundTea := false, false
+	for _, c := range coords {
+		if c == wantCoffee {
+			foundCoffee = true
+		}
+		if c == wantTea {
+			foundTea = true
+		}
+	}
+	if !foundCoffee || !foundTea {
+		t.Fatalf("expected both coffee and 5th-keyword tea listings in category fallback cache, got %v", coords)
+	}
+}

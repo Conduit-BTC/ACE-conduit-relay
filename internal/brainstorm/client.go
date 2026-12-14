@@ -171,39 +171,7 @@ func (s *Service) preloadCategories(ctx context.Context) {
 	rows.Close()
 
 	for _, c := range cats {
-		var coords []string
-		res, err := s.Search(ctx, SearchRequest{
-			Scope:          "category",
-			Query:          c.q,
-			ObserverPubkey: s.cfg.ConduitRootObserverPubkey,
-			MinWoT:         s.cfg.MinDiscoverWoT,
-			Limit:          60,
-		})
-		if err == nil && len(res.Coordinates) > 0 {
-			coords = res.Coordinates
-		} else if terms := strings.Fields(c.q); len(terms) > 1 {
-			// Brainstorm NIP-50 treats multi-word queries as logical AND, so fall back to per-term union.
-			for i, term := range terms {
-				if i >= 4 || len(coords) >= 60 {
-					break
-				}
-				tRes, tErr := s.Search(ctx, SearchRequest{
-					Scope:          "category",
-					Query:          term,
-					ObserverPubkey: s.cfg.ConduitRootObserverPubkey,
-					MinWoT:         s.cfg.MinDiscoverWoT,
-					Limit:          20,
-				})
-				if tErr == nil {
-					for _, coord := range tRes.Coordinates {
-						coords = appendUnique(coords, coord)
-						if len(coords) >= 60 {
-							break
-						}
-					}
-				}
-			}
-		}
+		coords := s.resolveCategoryCoords(ctx, c.q)
 		if len(coords) > 0 {
 			_, _ = s.db.Exec(ctx, `
 				UPDATE public.category_feeds
@@ -211,6 +179,84 @@ func (s *Service) preloadCategories(ctx context.Context) {
 				WHERE slug = $1`, c.slug, coords)
 		}
 	}
+}
+
+func (s *Service) resolveCategoryCoords(ctx context.Context, query string) []string {
+	res, err := s.Search(ctx, SearchRequest{
+		Scope:          "category",
+		Query:          query,
+		ObserverPubkey: s.cfg.ConduitRootObserverPubkey,
+		MinWoT:         s.cfg.MinDiscoverWoT,
+		Limit:          60,
+	})
+	if err == nil && len(res.Coordinates) > 0 {
+		return res.Coordinates
+	}
+	terms := uniqueSearchTerms(query)
+	if len(terms) <= 1 {
+		return nil
+	}
+	// Brainstorm NIP-50 treats multi-word queries as logical AND, so query every configured term
+	// and round-robin merge into the cache so later keywords are never crowded out.
+	termLists := make([][]string, 0, len(terms))
+	for _, term := range terms {
+		tRes, tErr := s.Search(ctx, SearchRequest{
+			Scope:          "category",
+			Query:          term,
+			ObserverPubkey: s.cfg.ConduitRootObserverPubkey,
+			MinWoT:         s.cfg.MinDiscoverWoT,
+			Limit:          20,
+		})
+		if tErr == nil && len(tRes.Coordinates) > 0 {
+			termLists = append(termLists, tRes.Coordinates)
+		}
+	}
+	return mergeCategoryTermCoords(termLists, 60)
+}
+
+func uniqueSearchTerms(query string) []string {
+	raw := strings.Fields(query)
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, term := range raw {
+		key := strings.ToLower(term)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, term)
+	}
+	return out
+}
+
+func mergeCategoryTermCoords(termLists [][]string, maxCoords int) []string {
+	if maxCoords <= 0 || len(termLists) == 0 {
+		return nil
+	}
+	coords := make([]string, 0, maxCoords)
+	seen := make(map[string]struct{}, maxCoords)
+	for depth := 0; len(coords) < maxCoords; depth++ {
+		progressed := false
+		for _, list := range termLists {
+			if depth >= len(list) {
+				continue
+			}
+			progressed = true
+			coord := list[depth]
+			if _, dup := seen[coord]; dup {
+				continue
+			}
+			seen[coord] = struct{}{}
+			coords = append(coords, coord)
+			if len(coords) >= maxCoords {
+				break
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	return coords
 }
 
 func (s *Service) trustedSignerPubKeys() []nostr.PubKey {
@@ -321,6 +367,12 @@ func (s *Service) runSyncPass(ctx context.Context) {
 	}
 }
 
+const (
+	defaultNIP85SyncPageLimit = 400
+	maxNIP85SyncPages         = 25
+	maxNIP85TiePageLimit      = 4096
+)
+
 func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers []nostr.PubKey, useMemoryCursor bool) error {
 	var sinceTS int64
 	if useMemoryCursor {
@@ -331,11 +383,12 @@ func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers [
 		_ = s.db.QueryRow(ctx, `SELECT COALESCE(last_cursor_ts, 0) FROM public.relay_sync_state WHERE relay_url = $1`, relayURL).Scan(&sinceTS)
 	}
 
-	maxTS, err := s.pullRelayFilter(ctx, relayURL, buildNIP85SyncFilter(signers, sinceTS), sinceTS)
+	baseFilter := buildNIP85SyncFilter(signers, sinceTS)
+	_, maxTS, complete, err := s.pullNIP85Pages(ctx, relayURL, baseFilter, sinceTS, maxNIP85SyncPages, maxNIP85TiePageLimit)
 	if err != nil {
 		return err
 	}
-	if maxTS > sinceTS {
+	if complete && maxTS > sinceTS {
 		if useMemoryCursor {
 			s.mu.Lock()
 			if maxTS > s.nip85Cursors[relayURL] {
@@ -347,6 +400,127 @@ func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers [
 		}
 	}
 	return nil
+}
+
+func (s *Service) pullNIP85Pages(ctx context.Context, relayURL string, baseFilter nostr.Filter, sinceTS int64, maxPages, maxTieLimit int) ([]nostr.Event, int64, bool, error) {
+	baseLimit := baseFilter.Limit
+	if baseLimit <= 0 {
+		baseLimit = defaultNIP85SyncPageLimit
+		baseFilter.Limit = baseLimit
+	}
+	if maxPages <= 0 {
+		maxPages = maxNIP85SyncPages
+	}
+	if maxTieLimit < baseLimit {
+		maxTieLimit = baseLimit
+	}
+
+	relay, err := nostr.RelayConnect(ctx, relayURL, nostr.RelayOptions{})
+	if err != nil {
+		return nil, sinceTS, false, err
+	}
+	defer relay.Close()
+
+	filter := baseFilter
+	seenIDs := make(map[nostr.ID]struct{})
+	var toReconcile []nostr.Event
+	highestTS := sinceTS
+	complete := false
+	var pullErr error
+
+	for page := 0; page < maxPages; page++ {
+		sub, err := relay.Subscribe(ctx, filter, nostr.SubscriptionOptions{})
+		if err != nil {
+			pullErr = err
+			break
+		}
+
+		rawCount := 0
+		pageMinTS := int64(0)
+		pageMaxTS := int64(0)
+		haveTS := false
+		pageErr := error(nil)
+
+	PageLoop:
+		for {
+			select {
+			case <-ctx.Done():
+				pageErr = ctx.Err()
+				break PageLoop
+			case <-sub.EndOfStoredEvents:
+				break PageLoop
+			case ev, ok := <-sub.Events:
+				if !ok {
+					pageErr = fmt.Errorf("relay %s closed before end of stored events", relayURL)
+					break PageLoop
+				}
+				rawCount++
+				ts := int64(ev.CreatedAt)
+				if !haveTS || ts < pageMinTS {
+					pageMinTS = ts
+				}
+				if !haveTS || ts > pageMaxTS {
+					pageMaxTS = ts
+				}
+				haveTS = true
+				if ev.CheckID() && ev.VerifySignature() {
+					if ts > highestTS {
+						highestTS = ts
+					}
+					if _, dup := seenIDs[ev.ID]; !dup {
+						seenIDs[ev.ID] = struct{}{}
+						toReconcile = append(toReconcile, ev)
+					}
+				}
+			}
+		}
+		sub.Unsub()
+
+		if pageErr != nil {
+			pullErr = pageErr
+			break
+		}
+
+		// Fewer than Limit events before EOSE means the requested window is completely drained.
+		if rawCount < filter.Limit {
+			complete = true
+			break
+		}
+		if filter.Since > 0 && pageMinTS < int64(filter.Since) {
+			complete = true
+			break
+		}
+		if pageMinTS <= 0 {
+			break
+		}
+
+		// Page hit Limit: walk backward cleanly while preserving timestamp ties at pageMinTS.
+		if pageMinTS < pageMaxTS {
+			filter.Until = nostr.Timestamp(pageMinTS)
+			filter.Limit = baseLimit
+		} else {
+			// Every event in the page shared the exact same CreatedAt timestamp; widen Limit
+			// so all tied events at pageMinTS are retrieved without skipping any.
+			if filter.Limit >= maxTieLimit {
+				pullErr = fmt.Errorf("nip85 sync timestamp tie at %d exceeded limit %d on %s", pageMinTS, maxTieLimit, relayURL)
+				break
+			}
+			nextLimit := filter.Limit * 2
+			if nextLimit > maxTieLimit {
+				nextLimit = maxTieLimit
+			}
+			filter.Until = nostr.Timestamp(pageMinTS)
+			filter.Limit = nextLimit
+		}
+	}
+
+	for _, ev := range toReconcile {
+		pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = s.persistRawAndReconcile(pCtx, ev, relayURL)
+		pCancel()
+	}
+
+	return toReconcile, highestTS, complete, pullErr
 }
 
 func (s *Service) syncSearchRelay(ctx context.Context, relayURL string) error {

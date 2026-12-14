@@ -326,8 +326,8 @@ func effectiveMerchantQuota(tier string, storedCap int, subExp *time.Time, freeC
 	if t == "" || t == "free" || (subExp != nil && now.After(*subExp)) {
 		return "free", freeCap
 	}
-	if storedCap <= 0 {
-		return t, freeCap
+	if storedCap < 0 {
+		return t, 0
 	}
 	return t, storedCap
 }
