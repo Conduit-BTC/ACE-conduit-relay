@@ -52,7 +52,7 @@ erDiagram
         boolean merchant_shopping_ready "Generated readiness flag"
         text role "buyer | merchant | organizer | admin"
         text subscription_tier "Synced from subscriber_entitlements"
-        integer active_listing_cap "Synced quota (e.g. 10 / 250 / 5000)"
+        integer active_listing_cap "Synced quota (e.g. 25 / 250 / 5000)"
         timestamptz subscription_expires_at "Synced active expiry"
         text policy_status "allowed | flagged | blocked"
     }
@@ -109,7 +109,7 @@ erDiagram
 ```
 
 ### Automatic Trigger Synchronization (`private.sync_profile_from_entitlement`)
-Whenever ACE Relay (via L402 / ContextVM) **or** an operator in **Supabase Studio Table Editor** inserts or updates a row in `public.subscriber_entitlements`, the PostgreSQL trigger `trg_sync_profile_entitlement` (`private.sync_profile_from_entitlement()`, pinned with `SET search_path = ''`) automatically recalculates the highest active unexpired entitlement for that `pubkey` and updates `profiles.subscription_tier`, `profiles.active_listing_cap`, and `profiles.subscription_expires_at` — or reverts the account cleanly to `'free'` (`cap = 10`) when `status` is changed to `'revoked'` or `'paused'`.
+Whenever ACE Relay (via L402 / ContextVM) **or** an operator in **Supabase Studio Table Editor** inserts, updates, or deletes a row in `public.subscriber_entitlements`, the PostgreSQL trigger `trg_sync_profile_entitlement` (`private.sync_profile_from_entitlement()`, pinned with `SET search_path = ''`) automatically recalculates the highest active unexpired entitlement for that `pubkey` and updates `profiles.subscription_tier`, `profiles.active_listing_cap`, and `profiles.subscription_expires_at` — or reverts the account cleanly to `'free'` (`cap = 25`) when `status` is changed to `'revoked'` or `'paused'` or the entitlement is deleted.
 
 ### Common Admin SQL Controls in Supabase Studio
 
@@ -147,7 +147,7 @@ flowchart LR
 
     subgraph PublicTables["Public Catalog Tables (RLS Enabled)"]
         Cat["profiles, marketplace_listings, shipping_options,<br/>calendar_occurrences, event_markets, merchant_booths,<br/>booth_offers, v_verified_event_catalog (security_invoker),<br/>category_feeds, entity_tags, social_signals, paid_placements"]
-        Events["nostr_events<br/>(RLS filters out kind:1059 gift wraps!)"]
+        Events["nostr_events<br/>(RLS filters out kind:1059, kind:4 & 13–17 private messages!)"]
     end
 
     subgraph PrivateLedger["Protected Internal & Money Tables (RLS Enabled)"]
@@ -155,7 +155,7 @@ flowchart LR
     end
 
     Anon -->|"SELECT allowed/active rows only"| Cat
-    Anon -->|"SELECT public kinds only (NO 1059)"| Events
+    Anon -->|"SELECT public kinds only (NO 1059 / 4 / 13–17)"| Events
     Anon -.->|"DENIED (0 rows)"| Sec
 
     AppRole -->|"Full CRUD via conduit_relay_service RLS"| Cat
@@ -169,7 +169,7 @@ flowchart LR
 
 | # | Table / View | Purpose | PostgREST (`anon`/`authenticated`) Policy |
 | :--- | :--- | :--- | :--- |
-| 1 | `public.nostr_events` | Raw signed Nostr event store (replaceable & addressable partial unique indexes) | `SELECT` public kinds only (**blocks `kind: 1059`**) |
+| 1 | `public.nostr_events` | Raw signed Nostr event store (replaceable & addressable partial unique indexes) | `SELECT` public kinds only (**blocks `kind: 1059`, `4`, and `13`–`17`**) |
 | 2 | `public.event_deletions` | NIP-09 (`kind: 5`) tombstones preventing pruned items from resurrecting | `SELECT` only |
 | 3 | `public.profiles` | Enriched user/merchant profiles, shopping readiness, WoT score & synced tier cap | `SELECT` where `policy_status = 'allowed'` |
 | 4 | `public.wot_assertions_cache` | Multi-observer NIP-85 (`kind: 30382`) trust assertions cache | `SELECT` only |

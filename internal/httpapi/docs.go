@@ -188,10 +188,11 @@ var docsTemplate = template.Must(template.New("docs").Funcs(template.FuncMap{
           <tr><td>NIP-01</td><td>Standard <code>EVENT</code>, <code>REQ</code>, <code>CLOSE</code>, <code>EOSE</code>, and <code>NOTICE</code> relay flow with marketplace write admission.</td></tr>
           <tr><td>NIP-09</td><td>Author-only event deletion.</td></tr>
           <tr><td>NIP-11</td><td>Relay metadata document at the WebSocket origin.</td></tr>
-          <tr><td>NIP-42</td><td>{{if .NIP42Enabled}}Enabled in <code>{{.NIP42Mode}}</code> mode. AUTH events must use the exact canonical relay URL <code>{{.RelayServiceURL}}</code>.{{else}}Disabled by relay configuration.{{end}}</td></tr>
+          <tr><td>NIP-42</td><td>{{if .NIP42Enabled}}Enabled in <code>{{.NIP42Mode}}</code> mode. AUTH events (<code>kind: 22242</code>) must use the exact canonical relay URL <code>{{.RelayServiceURL}}</code> and are accepted only via WebSocket <code>AUTH</code> (rejected as ordinary <code>EVENT</code> writes).{{else}}Disabled by relay configuration.{{end}}</td></tr>
           <tr><td>NIP-45</td><td>Event <code>COUNT</code> support with read-authentication and filter bounds.</td></tr>
+          <tr><td>NIP-47</td><td>Nostr Wallet Connect info (<code>kind: 13194</code>), request (<code>kind: 23194</code>), and reply (<code>kind: 23195</code>) transport events are accepted when validly signed.</td></tr>
           <tr><td>NIP-50</td><td>Search filters use the Brainstorm/cache/PostgreSQL pipeline. <code>observer:me</code> is available after NIP-42 authentication.</td></tr>
-          <tr><td>NIP-59</td><td>Stored and live kind:1059 gift-wrap reads are restricted to the authenticated recipient.</td></tr>
+          <tr><td>NIP-04 / NIP-17 / NIP-59</td><td>Stored and live reads of <code>kind: 1059</code> gift wraps are restricted to the NIP-42 authenticated <code>#p</code> recipient; private direct-message and order kinds (<code>4</code>, <code>13</code>, <code>14</code>, <code>15</code>, <code>16</code>, <code>17</code>) require NIP-42 sender or <code>#p</code> recipient authentication for both queries and live broadcasts.</td></tr>
           <tr><td>ContextVM</td><td>CEP-6 kinds 11316/11317 announce server and tool metadata; CEP-8 encrypted or plaintext JSON-RPC uses ephemeral kind:25910.</td></tr>
         </tbody>
       </table>
@@ -214,8 +215,8 @@ var docsTemplate = template.Must(template.New("docs").Funcs(template.FuncMap{
       <h2>Operational limits and data-authority rules</h2>
       <ul>
         <li>REST responses are display snapshots and are not checkout authority. Buyers must re-query live kind:30402, 30406, 30410, and deletion events over WebSocket before payment.</li>
-        <li>Marketplace writes are subject to schema validation, moderation state, Brainstorm WoT minimums, rate limits, and subscription listing caps.</li>
-        <li>Filters, tag counts, event size, connection rates, event rates, search rates, and payment-invoice creation are bounded to reduce spam and denial-of-service impact.</li>
+        <li>Marketplace writes are subject to signature verification, schema validation, moderation state, Brainstorm WoT minimums (with on-demand NIP-85 <code>kind: 30382</code> hydration across configured NIP-85 relays), rate limits, and effective subscription listing caps (default 25 active listings on the free tier; active paid entitlements preserve their granted cap).</li>
+        <li>Filters, tag counts, event size, connection rates, event rates, search rates, and payment-invoice creation are bounded to reduce spam and denial-of-service impact. Specialized Conduit commerce tags allow up to 260 entries for <code>kind: 30406</code> <code>country</code>/<code>region</code> tags, 64 KB for <code>conduit_shipping_policy</code> JSON, and 16 KB for <code>kind: 30402</code> <code>conduit_shipping_adjustments</code>.</li>
         <li>ContextVM kind:11316 and kind:11317 writes are accepted only from the relay pubkey; kind:30382 WoT assertions are accepted only from configured trusted Brainstorm signers.</li>
         <li>L402 invoice minting is available only when the operator configures a real LNBits invoice key or NWC URI.</li>
       </ul>
