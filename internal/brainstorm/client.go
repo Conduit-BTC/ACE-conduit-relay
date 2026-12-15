@@ -923,10 +923,10 @@ func (s *Service) fetchNIP85AssertionsAcrossRelays(ctx context.Context, filter n
 	defer budgetCancel()
 
 	var (
-		mu            sync.Mutex
-		collected     []fetchedRelayEvent
-		completedEOSE bool
-		wg            sync.WaitGroup
+		mu        sync.Mutex
+		collected []fetchedRelayEvent
+		eoseCount int
+		wg        sync.WaitGroup
 	)
 	for _, rURL := range relays {
 		wg.Add(1)
@@ -972,14 +972,14 @@ func (s *Service) fetchNIP85AssertionsAcrossRelays(ctx context.Context, filter n
 
 			mu.Lock()
 			if relayEOSE {
-				completedEOSE = true
+				eoseCount++
 			}
 			collected = append(collected, local...)
 			mu.Unlock()
 		}(rURL)
 	}
 	wg.Wait()
-	return collected, completedEOSE
+	return collected, eoseCount == len(relays)
 }
 
 func (s *Service) effectiveWoTHydrateChunkSize() int {
@@ -1104,7 +1104,7 @@ func (s *Service) LookupAndReconcileWoT(ctx context.Context, subjectHex string) 
 
 	collected, completedEOSE := s.fetchNIP85AssertionsAcrossRelays(ctx, filter)
 
-	var found bool
+	var found, persistSucceeded bool
 	var bestScore float64
 	var bestEventID string
 	bestCreatedAt := int64(-1)
@@ -1113,9 +1113,11 @@ func (s *Service) LookupAndReconcileWoT(ctx context.Context, subjectHex string) 
 		if pErr != nil || a.SubjectPubkey != subject {
 			continue
 		}
-		if s.db != nil || s.reconciler != nil {
+		if s.db != nil || s.reconciler != nil || s.persistFn != nil {
 			pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			_ = s.persistRawAndReconcile(pCtx, item.ev, item.relayURL)
+			if s.persistRawAndReconcile(pCtx, item.ev, item.relayURL) == nil {
+				persistSucceeded = true
+			}
 			pCancel()
 		}
 		evID := item.ev.ID.Hex()
@@ -1129,7 +1131,7 @@ func (s *Service) LookupAndReconcileWoT(ctx context.Context, subjectHex string) 
 
 	if found {
 		s.clearNegWoT(subject)
-		if s.db != nil {
+		if persistSucceeded && s.db != nil {
 			var storedScore float64
 			if s.db.QueryRow(ctx, `SELECT wot_score FROM public.profiles WHERE pubkey = $1`, subject).Scan(&storedScore) == nil {
 				return storedScore, true
@@ -1221,8 +1223,21 @@ func (s *Service) hydrateMissingWoTAuthors(ctx context.Context, candidates []str
 		}
 
 		collected, completedEOSE := s.fetchNIP85AssertionsAcrossRelays(ctx, filter)
+		observedOnRelay := make(map[string]struct{}, len(chunk))
+		for _, item := range collected {
+			a, pErr := domain.ParseWoTAssertion(item.ev, s.cfg.ConduitRootObserverPubkey)
+			if pErr != nil {
+				continue
+			}
+			if _, wanted := chunkSet[a.SubjectPubkey]; wanted {
+				observedOnRelay[a.SubjectPubkey] = struct{}{}
+			}
+		}
+
+		interrupted := false
 		for _, item := range collected {
 			if ctx.Err() != nil {
+				interrupted = true
 				break
 			}
 			a, pErr := domain.ParseWoTAssertion(item.ev, s.cfg.ConduitRootObserverPubkey)
@@ -1241,12 +1256,16 @@ func (s *Service) hydrateMissingWoTAuthors(ctx context.Context, candidates []str
 					hydrated = append(hydrated, a.SubjectPubkey)
 				}
 				s.clearNegWoT(a.SubjectPubkey)
+			} else if pCtx.Err() != nil || ctx.Err() != nil {
+				interrupted = true
 			}
 		}
 
-		if completedEOSE {
+		// Only negative-cache confirmed misses from an uninterrupted EOSE lookup where no relay
+		// returned a valid assertion for the subject (never poison negWoTCache on save errors/timeouts).
+		if completedEOSE && !interrupted && ctx.Err() == nil {
 			for _, pk := range chunk {
-				if _, ok := foundSet[pk]; !ok {
+				if _, seenAssertion := observedOnRelay[pk]; !seenAssertion {
 					s.markNegWoT(pk)
 				}
 			}

@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"fiatjaf.com/nostr"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/db"
 	relaypkg "github.com/Conduit-BTC/ACE-conduit-relay/internal/relay"
 )
 
@@ -194,6 +196,10 @@ func TestCategoryKeywordWholeTokenMatching_RejectsSubstringCollisions(t *testing
 	if strings.Contains(strings.ToUpper(categorySQLMembershipClause), "ILIKE") {
 		t.Fatalf("categorySQLMembershipClause must not use substring ILIKE: %s", categorySQLMembershipClause)
 	}
+	if !strings.Contains(categorySQLMembershipClause, "lower(btrim(cat)) = lower(btrim(kw))") ||
+		!strings.Contains(categorySQLMembershipClause, "cat_tok = lower(btrim(kw))") {
+		t.Fatalf("categorySQLMembershipClause must lowercase kw when comparing normalized category tags: %s", categorySQLMembershipClause)
+	}
 	if matchesCategoryKeywordsWholeToken("Ribeye Steak Grass Fed", []string{"beef", "meat"}, pantryTerms) {
 		t.Fatalf("'Ribeye Steak' must NOT match 'tea' category keyword as a substring")
 	}
@@ -202,6 +208,52 @@ func TestCategoryKeywordWholeTokenMatching_RejectsSubstringCollisions(t *testing
 	}
 	if !matchesCategoryKeywordsWholeToken("Yixing Clay Gaiwan", []string{"loose-leaf-tea"}, pantryTerms) {
 		t.Fatalf("expected normalized category tag 'loose-leaf-tea' to match 'tea' token")
+	}
+	if !matchesCategoryKeywordsWholeToken("Signing Device", []string{"coldcard"}, []string{"Coldcard", "Jade", "SeedSigner"}) {
+		t.Fatalf("expected lowercase 'coldcard' category tag to match mixed-case 'Coldcard' category keyword")
+	}
+
+	// When DATABASE_URL is available, execute categorySQLMembershipClause directly against PostgreSQL
+	// to verify lowercase tag 'coldcard' matches capitalized keyword 'Coldcard' and 'Ribeye Steak' rejects 'tea'.
+	if dbURL := strings.TrimSpace(os.Getenv("DATABASE_URL")); dbURL != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		pool, err := db.NewPool(ctx, &config.Config{DatabaseURL: dbURL, DBPoolMode: "transaction", DBMaxConns: 4})
+		if err != nil {
+			t.Fatalf("NewPool failed: %v", err)
+		}
+		defer pool.Close()
+
+		evalSQL := `
+			WITH sample(coordinate, search_tsv, categories, p1, p3, p4, p5, p6) AS (
+				VALUES ($8::text, to_tsvector('english', $9::text), $10::text[], $1::float8, $3::text, $4::text, $5::text, $6::int)
+			)
+			SELECT ` + categorySQLMembershipClause + `
+			FROM sample AS ml`
+
+		var coldcardMatched bool
+		if err := pool.QueryRow(ctx, evalSQL,
+			0.0, []string{}, "", "signing device", "%signing device%", 24,
+			[]string{"Coldcard", "Jade", "SeedSigner"},
+			"30402:test:signing-device", "Signing Device", []string{"coldcard"},
+		).Scan(&coldcardMatched); err != nil {
+			t.Fatalf("PostgreSQL categorySQLMembershipClause query failed: %v", err)
+		}
+		if !coldcardMatched {
+			t.Fatalf("PostgreSQL categorySQLMembershipClause failed to match lowercase tag 'coldcard' against mixed-case keyword 'Coldcard'")
+		}
+
+		var steakMatched bool
+		if err := pool.QueryRow(ctx, evalSQL,
+			0.0, []string{}, "", "steak", "%steak%", 24,
+			[]string{"coffee", "beans", "espresso", "roast", "tea", "honey", "cacao"},
+			"30402:test:ribeye", "Ribeye Steak", []string{"beef"},
+		).Scan(&steakMatched); err != nil {
+			t.Fatalf("PostgreSQL categorySQLMembershipClause steak check failed: %v", err)
+		}
+		if steakMatched {
+			t.Fatalf("PostgreSQL categorySQLMembershipClause falsely matched 'Ribeye Steak' for 'tea'")
+		}
 	}
 }
 

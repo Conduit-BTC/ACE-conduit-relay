@@ -871,3 +871,64 @@ func TestCategoryResolutionAndQuerySpecificSearch_ForwardsCountryMinWoTAndFindsD
 		t.Fatalf("expected shared upstream category budget (350ms) to bound search well under route timeout, took %v", elapsed)
 	}
 }
+
+func TestHydrateMissingWoTAuthors_InterruptedSaveDoesNotPoisonNegCache(t *testing.T) {
+	signerSK := nostr.Generate()
+	signerPK := nostr.GetPublicKey(signerSK)
+	merchPK := nostr.GetPublicKey(nostr.Generate()).Hex()
+
+	assertEv := nostr.Event{
+		PubKey:    signerPK,
+		CreatedAt: nostr.Now() - 5,
+		Kind:      domain.KindNIP85UserAssert,
+		Tags:      nostr.Tags{{"d", merchPK}, {"rank", "80"}},
+	}
+	_ = assertEv.Sign(signerSK)
+
+	mockRelay := khatru.NewRelay()
+	mockRelay.QueryStored = func(_ context.Context, filter nostr.Filter) iter.Seq[nostr.Event] {
+		return func(yield func(nostr.Event) bool) {
+			if filter.Matches(assertEv) {
+				_ = yield(assertEv)
+			}
+		}
+	}
+	ts := httptest.NewServer(mockRelay)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	svc := NewService(&config.Config{
+		ConduitRootObserverPubkey: "9d92077c5e35af76f7b1cd84738000b7bafb43d20b0a26c18fe29fa838d27146",
+		BrainstormNIP85Relays:     []string{wsURL},
+		BrainstormTrustedSigners:  []string{signerPK.Hex()},
+		BrainstormTimeout:         2 * time.Second,
+	}, nil, nil)
+
+	// Simulate persistence timing out after the relay already returned a valid 0.80 assertion and EOSE
+	var failPersist atomic.Bool
+	failPersist.Store(true)
+	svc.persistFn = func(pCtx context.Context, _ nostr.Event, _ string) error {
+		if failPersist.Load() {
+			<-pCtx.Done()
+			return pCtx.Err()
+		}
+		return nil
+	}
+
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer shortCancel()
+	_ = svc.hydrateMissingWoTAuthors(shortCtx, []string{merchPK}, map[string]struct{}{merchPK: {}}, []nostr.PubKey{signerPK})
+
+	if svc.isNegWoTCached(merchPK) {
+		t.Fatalf("returned assertion whose DB save timed out must NOT be cached as a negative WoT miss")
+	}
+
+	// Subsequent publish-time LookupAndReconcileWoT must succeed rather than being blocked by negWoTCache
+	failPersist.Store(false)
+	pubCtx, pubCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer pubCancel()
+	score, ok := svc.LookupAndReconcileWoT(pubCtx, merchPK)
+	if !ok || score < 0.79 {
+		t.Fatalf("expected publish-time LookupAndReconcileWoT to succeed with score ~0.80, got score=%v ok=%v", score, ok)
+	}
+}

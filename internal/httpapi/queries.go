@@ -165,7 +165,7 @@ const categorySQLMembershipClause = `(
 		                 SELECT 1
 		                 FROM unnest(ml.categories) AS cat,
 		                      regexp_split_to_table(lower(cat), '[^a-z0-9]+') AS cat_tok
-		                 WHERE lower(btrim(cat)) = kw OR cat_tok = kw
+		                 WHERE lower(btrim(cat)) = lower(btrim(kw)) OR cat_tok = lower(btrim(kw))
 		             )
 		      )
 		  )`
