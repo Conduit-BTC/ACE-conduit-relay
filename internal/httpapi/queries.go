@@ -151,9 +151,64 @@ func mergeUniqueStrings(primary, secondary []string) []string {
 	return out
 }
 
+// categorySQLMembershipClause matches category membership strictly via:
+//  1. explicit shortlist/Brainstorm candidate coordinates ($2), OR
+//  2. whole-token PostgreSQL full-text search on `search_tsv` ($7), OR
+//  3. exact/whole-token match against `ml.categories` tags ($7) — never substring ILIKE on listing prose,
+//     preventing words like "steak" from matching category keyword "tea".
+const categorySQLMembershipClause = `(
+		      ml.coordinate = ANY($2::text[])
+		      OR EXISTS (
+		          SELECT 1 FROM unnest($7::text[]) AS kw
+		          WHERE ml.search_tsv @@ plainto_tsquery('english', kw)
+		             OR EXISTS (
+		                 SELECT 1
+		                 FROM unnest(ml.categories) AS cat,
+		                      regexp_split_to_table(lower(cat), '[^a-z0-9]+') AS cat_tok
+		                 WHERE lower(btrim(cat)) = kw OR cat_tok = kw
+		             )
+		      )
+		  )`
+
+// matchesCategoryKeywordsWholeToken mirrors categorySQLMembershipClause in Go for unit testing.
+func matchesCategoryKeywordsWholeToken(text string, categories []string, catTerms []string) bool {
+	if len(catTerms) == 0 {
+		return false
+	}
+	termSet := make(map[string]struct{}, len(catTerms))
+	for _, kw := range catTerms {
+		k := strings.ToLower(strings.TrimSpace(kw))
+		if k != "" {
+			termSet[k] = struct{}{}
+		}
+	}
+	splitTokens := func(s string) []string {
+		return strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+			return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+		})
+	}
+	for _, tok := range splitTokens(text) {
+		if _, ok := termSet[tok]; ok {
+			return true
+		}
+	}
+	for _, cat := range categories {
+		normCat := strings.ToLower(strings.TrimSpace(cat))
+		if _, ok := termSet[normCat]; ok {
+			return true
+		}
+		for _, tok := range splitTokens(normCat) {
+			if _, ok := termSet[tok]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // queryCategoryProductsBySearch evaluates category membership (preloaded/Brainstorm candidate coordinates
-// OR any configured category keyword) together with the shopper's text query and eligibility predicates
-// before applying LIMIT, so matches ranked past the 60-item browse cache are never lost.
+// OR any configured category keyword as a whole token) together with the shopper's text query and
+// eligibility predicates before applying LIMIT, so matches ranked past the 60-item browse cache are never lost.
 func (d *Dependencies) queryCategoryProductsBySearch(
 	ctx context.Context,
 	seedCoords []string,
@@ -175,10 +230,6 @@ func (d *Dependencies) queryCategoryProductsBySearch(
 		return []map[string]any{}
 	}
 
-	catPatterns := make([]string, 0, len(catTerms))
-	for _, term := range catTerms {
-		catPatterns = append(catPatterns, "%"+security.EscapeILIKE(term)+"%")
-	}
 	qLike := "%" + security.EscapeILIKE(q) + "%"
 
 	rows, err := d.DB.Query(ctx, `
@@ -189,20 +240,7 @@ func (d *Dependencies) queryCategoryProductsBySearch(
 		FROM public.marketplace_listings ml
 		JOIN public.profiles p ON p.pubkey = ml.pubkey
 		WHERE `+db.EligibleListingWhereSQL("$1", "$3")+`
-		  AND (
-		      ml.coordinate = ANY($2::text[])
-		      OR EXISTS (
-		          SELECT 1 FROM unnest($7::text[]) AS kw
-		          WHERE ml.search_tsv @@ plainto_tsquery('english', kw)
-		      )
-		      OR EXISTS (
-		          SELECT 1 FROM unnest($8::text[]) AS pat
-		          WHERE ml.title ILIKE pat ESCAPE '\'
-		             OR ml.summary ILIKE pat ESCAPE '\'
-		             OR ml.content ILIKE pat ESCAPE '\'
-		             OR EXISTS (SELECT 1 FROM unnest(ml.categories) AS cat WHERE cat ILIKE pat ESCAPE '\')
-		      )
-		  )
+		  AND `+categorySQLMembershipClause+`
 		  AND (
 		      ml.search_tsv @@ websearch_to_tsquery('english', $4)
 		      OR ml.title ILIKE $5 ESCAPE '\'
@@ -217,7 +255,7 @@ func (d *Dependencies) queryCategoryProductsBySearch(
 		  p.wot_score DESC,
 		  ml.event_created_at DESC
 		LIMIT $6`,
-		minWoT, nonNilStrs(seedCoords), country, q, qLike, limit, nonNilStrs(catTerms), nonNilStrs(catPatterns))
+		minWoT, nonNilStrs(seedCoords), country, q, qLike, limit, nonNilStrs(catTerms))
 	if err != nil {
 		return []map[string]any{}
 	}

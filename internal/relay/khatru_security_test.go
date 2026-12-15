@@ -2,15 +2,21 @@ package relay
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/khatru"
+	"fiatjaf.com/nostr/nip44"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/payments"
 )
 
 func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
@@ -470,5 +476,151 @@ func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
 	}
 	if !blocked {
 		t.Fatalf("SECURITY FAILURE: rotating spoofed X-Forwarded-For bypassed WebSocket RejectConnection rate limiter")
+	}
+}
+
+func TestNWCProvider_CreateAndLookupInvoiceAgainstGiftWrapACERelay(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	relaySK := nostr.Generate()
+	relayPK := nostr.GetPublicKey(relaySK)
+	cfg := &config.Config{
+		RelayName:              "ACE NWC GiftWrap Test",
+		RelayPrivkey:           nostr.HexEncodeToString(relaySK[:]),
+		RelayPubkey:            relayPK.Hex(),
+		NIP42AuthEnabled:       true,
+		NIP42AuthMode:          "giftwrap",
+		WSConnRateLimitPerMin:  300,
+		WSEventRateLimitPerMin: 600,
+		MaxEventTags:           64,
+		FreeTierListingCap:     25,
+	}
+	memStore := &PostgresStore{}
+	rl := NewKhatruRelay(cfg, nil, memStore, nil, nil)
+	rl.StoreEvent = func(context.Context, nostr.Event) error { return nil }
+	rl.ReplaceEvent = func(context.Context, nostr.Event) error { return nil }
+	srv := httptest.NewServer(rl)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	cfg.RelayServiceURL = wsURL
+
+	walletSK := nostr.Generate()
+	walletPK := nostr.GetPublicKey(walletSK)
+	clientSK := nostr.Generate()
+
+	// Connect mock wallet service to ACE in giftwrap mode and authenticate via NIP-42
+	walletWS, err := nostr.RelayConnect(ctx, wsURL, nostr.RelayOptions{})
+	if err != nil {
+		t.Fatalf("wallet connect failed: %v", err)
+	}
+	defer walletWS.Close()
+	time.Sleep(50 * time.Millisecond)
+	if err := walletWS.Auth(ctx, func(_ context.Context, authEv *nostr.Event) error {
+		return authEv.Sign(walletSK)
+	}); err != nil {
+		t.Fatalf("wallet NIP-42 auth failed: %v", err)
+	}
+
+	reqSub, err := walletWS.Subscribe(ctx, nostr.Filter{
+		Kinds: []nostr.Kind{domain.KindNIP47Request},
+		Tags:  nostr.TagMap{"p": []string{walletPK.Hex()}},
+	}, nostr.SubscriptionOptions{})
+	if err != nil {
+		t.Fatalf("wallet subscribe kind:23194 failed: %v", err)
+	}
+	defer reqSub.Unsub()
+	<-reqSub.EndOfStoredEvents
+
+	preimageHex := strings.Repeat("ab", 32)
+	preimageBytes, _ := hex.DecodeString(preimageHex)
+	hashSum := sha256.Sum256(preimageBytes)
+	paymentHash := hex.EncodeToString(hashSum[:])
+
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case reqEv, ok := <-reqSub.Events:
+				if !ok {
+					return
+				}
+				convKey, err := nip44.GenerateConversationKey(reqEv.PubKey, walletSK)
+				if err != nil {
+					continue
+				}
+				plain, err := nip44.Decrypt(reqEv.Content, convKey)
+				if err != nil {
+					continue
+				}
+				var reqMap map[string]any
+				_ = json.Unmarshal([]byte(plain), &reqMap)
+				method, _ := reqMap["method"].(string)
+
+				var respPayload map[string]any
+				switch method {
+				case "make_invoice":
+					respPayload = map[string]any{
+						"result_type": "make_invoice",
+						"result": map[string]any{
+							"invoice":      "lnbc2500n1ptestinvoice",
+							"payment_hash": paymentHash,
+						},
+					}
+				case "lookup_invoice":
+					respPayload = map[string]any{
+						"result_type": "lookup_invoice",
+						"result": map[string]any{
+							"state":        "settled",
+							"settled_at":   float64(time.Now().Unix()),
+							"preimage":     preimageHex,
+							"payment_hash": paymentHash,
+							"amount":       float64(250000),
+						},
+					}
+				}
+				respBytes, _ := json.Marshal(respPayload)
+				encResp, _ := nip44.Encrypt(string(respBytes), convKey)
+				reply := nostr.Event{
+					PubKey:    walletPK,
+					CreatedAt: nostr.Now(),
+					Kind:      domain.KindNIP47Response,
+					Tags: nostr.Tags{
+						{"p", reqEv.PubKey.Hex()},
+						{"e", reqEv.ID.Hex()},
+						{"encryption", "nip44_v2"},
+					},
+					Content: encResp,
+				}
+				_ = reply.Sign(walletSK)
+				_ = walletWS.Publish(ctx, reply)
+			}
+		}
+	}()
+
+	nwcURI := "nostr+walletconnect://" + walletPK.Hex() +
+		"?relay=" + url.QueryEscape(wsURL) +
+		"&secret=" + nostr.HexEncodeToString(clientSK[:])
+	provider, err := payments.NewNWCProvider(nwcURI)
+	if err != nil {
+		t.Fatalf("NewNWCProvider failed: %v", err)
+	}
+
+	inv, err := provider.CreateInvoice(ctx, 250, "Pro upgrade", 600)
+	if err != nil {
+		t.Fatalf("CreateInvoice against giftwrap ACE Relay failed: %v", err)
+	}
+	if inv.Bolt11 != "lnbc2500n1ptestinvoice" || inv.PaymentHash != paymentHash {
+		t.Fatalf("unexpected invoice result: %+v", inv)
+	}
+
+	status, err := provider.LookupInvoice(ctx, paymentHash)
+	if err != nil {
+		t.Fatalf("LookupInvoice against giftwrap ACE Relay failed: %v", err)
+	}
+	if !status.Settled || status.Preimage != preimageHex || status.AmountSats != 250 {
+		t.Fatalf("unexpected LookupInvoice status: %+v", status)
 	}
 }

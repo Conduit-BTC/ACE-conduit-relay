@@ -189,6 +189,22 @@ func TestHydrateCategoryProducts_EmptyCandidateSetReturnsEmpty(t *testing.T) {
 	}
 }
 
+func TestCategoryKeywordWholeTokenMatching_RejectsSubstringCollisions(t *testing.T) {
+	pantryTerms := []string{"coffee", "beans", "espresso", "roast", "tea", "honey", "cacao"}
+	if strings.Contains(strings.ToUpper(categorySQLMembershipClause), "ILIKE") {
+		t.Fatalf("categorySQLMembershipClause must not use substring ILIKE: %s", categorySQLMembershipClause)
+	}
+	if matchesCategoryKeywordsWholeToken("Ribeye Steak Grass Fed", []string{"beef", "meat"}, pantryTerms) {
+		t.Fatalf("'Ribeye Steak' must NOT match 'tea' category keyword as a substring")
+	}
+	if !matchesCategoryKeywordsWholeToken("High Mountain Oolong Tea", nil, pantryTerms) {
+		t.Fatalf("expected 'High Mountain Oolong Tea' to match 'tea' whole token")
+	}
+	if !matchesCategoryKeywordsWholeToken("Yixing Clay Gaiwan", []string{"loose-leaf-tea"}, pantryTerms) {
+		t.Fatalf("expected normalized category tag 'loose-leaf-tea' to match 'tea' token")
+	}
+}
+
 func TestMerchantShippingCalculatedVsFreeFlatAndEffectiveQuota(t *testing.T) {
 	policyConstraints := []byte(`{"pricing_mode":"calculated","conduit_shipping_policy":["2","{\"version\":2,\"currency\":\"SATS\",\"domestic\":{\"rules\":[{\"country\":\"US\",\"bands\":[{\"maxWeightGrams\":5000,\"priceMinor\":5000}]}]}}"]}`)
 	calcItem := buildMerchantShippingOptionItem(

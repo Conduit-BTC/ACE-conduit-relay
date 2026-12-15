@@ -826,4 +826,48 @@ func TestCategoryResolutionAndQuerySpecificSearch_ForwardsCountryMinWoTAndFindsD
 	if len(coldCoords) != 0 {
 		t.Fatalf("expected 0 coords on empty relay without DB, got %v", coldCoords)
 	}
+
+	// 3. Slow upstream + slow persistence across 7 terms must finish within the shared category budget
+	// so the parent HTTP request deadline stays intact for the local PostgreSQL query.
+	slowRelay := khatru.NewRelay()
+	slowRelay.QueryStored = func(rCtx context.Context, _ nostr.Filter) iter.Seq[nostr.Event] {
+		return func(yield func(nostr.Event) bool) {
+			select {
+			case <-rCtx.Done():
+				return
+			case <-time.After(250 * time.Millisecond):
+			}
+			_ = yield(oolongEv)
+		}
+	}
+	slowTS := httptest.NewServer(slowRelay)
+	defer slowTS.Close()
+
+	slowSvc := NewService(&config.Config{
+		ConduitRootObserverPubkey: "9d92077c5e35af76f7b1cd84738000b7bafb43d20b0a26c18fe29fa838d27146",
+		BrainstormSearchRelays:    []string{"ws" + strings.TrimPrefix(slowTS.URL, "http")},
+		BrainstormTimeout:         2 * time.Second,
+		MinDiscoverWoT:            0.02,
+	}, nil, nil)
+	slowSvc.categorySearchBudget = 350 * time.Millisecond
+	slowSvc.persistFn = func(pCtx context.Context, _ nostr.Event, _ string) error {
+		select {
+		case <-pCtx.Done():
+			return pCtx.Err()
+		case <-time.After(300 * time.Millisecond):
+			return nil
+		}
+	}
+
+	routeCtx, routeCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer routeCancel()
+	start := time.Now()
+	_, _ = slowSvc.SearchCategoryWithQuery(routeCtx, "coffee beans espresso roast tea honey cacao", "oolong", "US", 0.0, 24)
+	elapsed := time.Since(start)
+	if routeCtx.Err() != nil {
+		t.Fatalf("route context expired during upstream category search (elapsed=%v)", elapsed)
+	}
+	if elapsed > 800*time.Millisecond {
+		t.Fatalf("expected shared upstream category budget (350ms) to bound search well under route timeout, took %v", elapsed)
+	}
 }

@@ -138,4 +138,23 @@ func TestResolveListingShippableDestinations_CalculatedPolicyVsFlatRate(t *testi
 	if len(intlPlusDomestic) != 1 || intlPlusDomestic[0] != "*" {
 		t.Fatalf("expected international_only + US domestic option to combine to [*], got %v", intlPlusDomestic)
 	}
+
+	// 8. International-only fallback paired with explicit US local pickup retains US in both publish orders
+	intlRow := resolvedShippingOptionRow{
+		service:     "standard",
+		countries:   []string{"CA"},
+		constraints: []byte(`{"pricing_mode":"calculated","destination_scope":"international_only","origin_country":"US","conduit_shipping_policy":["2","{}"]}`),
+	}
+	usPickupRow := resolvedShippingOptionRow{
+		service:   "pickup",
+		countries: []string{"US"},
+	}
+	order1, _, pickup1 := resolveListingShippableDestinations([]resolvedShippingOptionRow{intlRow, usPickupRow})
+	order2, _, pickup2 := resolveListingShippableDestinations([]resolvedShippingOptionRow{usPickupRow, intlRow})
+	if !pickup1 || len(order1) != 1 || order1[0] != "*" {
+		t.Fatalf("expected [intl_only(US), pickup(US)] to retain US and resolve to [*], got %v (pickup=%v)", order1, pickup1)
+	}
+	if !pickup2 || len(order2) != 1 || order2[0] != "*" {
+		t.Fatalf("expected [pickup(US), intl_only(US)] to retain US and resolve to [*], got %v (pickup=%v)", order2, pickup2)
+	}
 }

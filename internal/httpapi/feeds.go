@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"time"
@@ -224,7 +225,9 @@ func (d *Dependencies) handleCategoryFeed(w http.ResponseWriter, r *http.Request
 	if qFilter != "" {
 		var queryCoords []string
 		if d.BS != nil {
-			qCoords, qSource := d.BS.SearchCategoryWithQuery(r.Context(), bsQuery, qFilter, loc.Country, minWoT, max(60, limit))
+			bsCtx, bsCancel := context.WithTimeout(r.Context(), 5*time.Second)
+			qCoords, qSource := d.BS.SearchCategoryWithQuery(bsCtx, bsQuery, qFilter, loc.Country, minWoT, max(60, limit))
+			bsCancel()
 			queryCoords = qCoords
 			if qSource != "" {
 				source = qSource
@@ -234,7 +237,9 @@ func (d *Dependencies) handleCategoryFeed(w http.ResponseWriter, r *http.Request
 		products = d.queryCategoryProductsBySearch(r.Context(), seedCoords, bsQuery, qFilter, loc.Country, minWoT, limit)
 	} else {
 		if len(cachedCoords) == 0 && d.BS != nil {
-			coords, resolvedSource := d.BS.ResolveCategoryCoordinatesForRequest(r.Context(), bsQuery, loc.Country, minWoT, max(60, limit))
+			bsCtx, bsCancel := context.WithTimeout(r.Context(), 5*time.Second)
+			coords, resolvedSource := d.BS.ResolveCategoryCoordinatesForRequest(bsCtx, bsQuery, loc.Country, minWoT, max(60, limit))
+			bsCancel()
 			cachedCoords = coords
 			if resolvedSource != "" {
 				source = resolvedSource

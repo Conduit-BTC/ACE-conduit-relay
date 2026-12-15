@@ -155,8 +155,7 @@ func (r *Reconciler) refreshMerchantShippingDerivedState(ctx context.Context, me
 		                          SELECT 1
 		                          FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref_c
 		                          JOIN public.shipping_options so_cov ON so_cov.coordinate = (ref_c->>'coordinate')
-		                          WHERE so_cov.service <> 'pickup'
-		                            AND COALESCE(so_cov.constraints_json->>'destination_scope', '') <> 'international_only'
+		                          WHERE COALESCE(so_cov.constraints_json->>'destination_scope', '') <> 'international_only'
 		                            AND (
 		                                upper(btrim(so_intl.constraints_json->>'origin_country')) = ANY(so_cov.countries)
 		                                OR EXISTS (
@@ -278,6 +277,9 @@ func resolveListingShippableDestinations(options []resolvedShippingOptionRow) ([
 
 		if opt.service == "pickup" {
 			supportsPickup = true
+			for _, cc := range optCountries {
+				deliveryCovered[cc] = struct{}{}
+			}
 			continue
 		}
 

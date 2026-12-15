@@ -68,15 +68,17 @@ type Service struct {
 	nip85Backfills      map[string]*nip85BackfillState
 	nip85PageLimit      int
 	nip85MaxPages       int
-	wotHydrateChunkSize int
+	wotHydrateChunkSize  int
 	wotHydrateMaxPerCall int
-	persistFn           func(ctx context.Context, ev nostr.Event, originRelay string) error
+	categorySearchBudget time.Duration
+	persistFn            func(ctx context.Context, ev nostr.Event, originRelay string) error
 }
 
 const (
-	negWoTCooldownTTL         = 3 * time.Minute
-	defaultWoTHydrateChunk    = 50
-	defaultWoTHydrateMaxBatch = 200
+	negWoTCooldownTTL            = 3 * time.Minute
+	defaultWoTHydrateChunk       = 50
+	defaultWoTHydrateMaxBatch    = 200
+	defaultCategorySearchBudget  = 4 * time.Second
 )
 
 func NewService(cfg *config.Config, db *pgxpool.Pool, reconciler *reconcile.Reconciler) *Service {
@@ -211,8 +213,16 @@ func (s *Service) ResolveCategoryCoordinates(ctx context.Context, query string) 
 	return s.ResolveCategoryCoordinatesForRequest(ctx, query, "", s.cfg.MinDiscoverWoT, 60)
 }
 
+func (s *Service) effectiveCategorySearchBudget() time.Duration {
+	if s != nil && s.categorySearchBudget > 0 {
+		return s.categorySearchBudget
+	}
+	return defaultCategorySearchBudget
+}
+
 // ResolveCategoryCoordinatesForRequest resolves category coordinates using the caller's shopper country,
-// minimum WoT floor, and candidate limit across both the full query and per-keyword fallback paths.
+// minimum WoT floor, and candidate limit across both the full query and per-keyword fallback paths,
+// bounded by a single shared upstream budget shorter than the HTTP route deadline.
 func (s *Service) ResolveCategoryCoordinatesForRequest(ctx context.Context, query, country string, minWoT float64, limit int) ([]string, string) {
 	if s == nil || s.cfg == nil {
 		return nil, "category_empty"
@@ -220,7 +230,10 @@ func (s *Service) ResolveCategoryCoordinatesForRequest(ctx context.Context, quer
 	if limit <= 0 {
 		limit = 60
 	}
-	res, err := s.Search(ctx, SearchRequest{
+	budgetCtx, cancel := context.WithTimeout(ctx, s.effectiveCategorySearchBudget())
+	defer cancel()
+
+	res, err := s.Search(budgetCtx, SearchRequest{
 		Scope:          "category",
 		Query:          query,
 		Country:        country,
@@ -232,7 +245,7 @@ func (s *Service) ResolveCategoryCoordinatesForRequest(ctx context.Context, quer
 		return res.Coordinates, res.Source
 	}
 	terms := uniqueSearchTerms(query)
-	if len(terms) <= 1 {
+	if len(terms) <= 1 || budgetCtx.Err() != nil {
 		if err == nil && res != nil {
 			return nil, res.Source
 		}
@@ -242,29 +255,68 @@ func (s *Service) ResolveCategoryCoordinatesForRequest(ctx context.Context, quer
 	if limit > perTermLimit {
 		perTermLimit = limit
 	}
+	var resMu sync.Mutex
+	termResults := make([][]string, len(terms))
+	termSources := make([]string, len(terms))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for idx, term := range terms {
+		if budgetCtx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func(i int, kw string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-budgetCtx.Done():
+				return
+			}
+			tRes, tErr := s.Search(budgetCtx, SearchRequest{
+				Scope:          "category",
+				Query:          kw,
+				Country:        country,
+				ObserverPubkey: s.cfg.ConduitRootObserverPubkey,
+				MinWoT:         minWoT,
+				Limit:          perTermLimit,
+			})
+			if tErr == nil && len(tRes.Coordinates) > 0 {
+				resMu.Lock()
+				termResults[i] = tRes.Coordinates
+				termSources[i] = tRes.Source
+				resMu.Unlock()
+			}
+		}(idx, term)
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-budgetCtx.Done():
+	}
+
+	resMu.Lock()
 	termLists := make([][]string, 0, len(terms))
 	source := "category_term_union"
-	for _, term := range terms {
-		tRes, tErr := s.Search(ctx, SearchRequest{
-			Scope:          "category",
-			Query:          term,
-			Country:        country,
-			ObserverPubkey: s.cfg.ConduitRootObserverPubkey,
-			MinWoT:         minWoT,
-			Limit:          perTermLimit,
-		})
-		if tErr == nil && len(tRes.Coordinates) > 0 {
-			termLists = append(termLists, tRes.Coordinates)
-			if tRes.Source != "" {
-				source = tRes.Source
+	for i := range terms {
+		if len(termResults[i]) > 0 {
+			termLists = append(termLists, termResults[i])
+			if termSources[i] != "" {
+				source = termSources[i]
 			}
 		}
 	}
+	resMu.Unlock()
 	return mergeCategoryTermCoords(termLists, limit), source
 }
 
 // SearchCategoryWithQuery executes a query-specific category search (<category term> + <q>)
-// using the caller's country and minWoT floor before capping candidates.
+// using the caller's country and minWoT floor within a single shared upstream budget so
+// local PostgreSQL queries always retain headroom inside the HTTP route deadline.
 func (s *Service) SearchCategoryWithQuery(ctx context.Context, categoryQuery, shopperQuery, country string, minWoT float64, limit int) ([]string, string) {
 	if s == nil || s.cfg == nil {
 		return nil, "category_query"
@@ -276,10 +328,16 @@ func (s *Service) SearchCategoryWithQuery(ctx context.Context, categoryQuery, sh
 	if limit <= 0 {
 		limit = 60
 	}
+	budgetCtx, cancel := context.WithTimeout(ctx, s.effectiveCategorySearchBudget())
+	defer cancel()
+
 	terms := uniqueSearchTerms(categoryQuery)
 	if len(terms) <= 1 {
-		combined := strings.TrimSpace(categoryQuery + " " + q)
-		res, err := s.Search(ctx, SearchRequest{
+		combined := q
+		if len(terms) == 1 && !strings.EqualFold(terms[0], q) {
+			combined = terms[0] + " " + q
+		}
+		res, err := s.Search(budgetCtx, SearchRequest{
 			Scope:          "category",
 			Query:          combined,
 			Country:        country,
@@ -293,24 +351,66 @@ func (s *Service) SearchCategoryWithQuery(ctx context.Context, categoryQuery, sh
 		return nil, "category_query"
 	}
 
+	var resMu sync.Mutex
+	termResults := make([][]string, len(terms))
+	termSources := make([]string, len(terms))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for idx, term := range terms {
+		if budgetCtx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func(i int, kw string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-budgetCtx.Done():
+				return
+			}
+			combined := kw + " " + q
+			if strings.EqualFold(kw, q) {
+				combined = q
+			}
+			tRes, tErr := s.Search(budgetCtx, SearchRequest{
+				Scope:          "category",
+				Query:          combined,
+				Country:        country,
+				ObserverPubkey: s.cfg.ConduitRootObserverPubkey,
+				MinWoT:         minWoT,
+				Limit:          limit,
+			})
+			if tErr == nil && len(tRes.Coordinates) > 0 {
+				resMu.Lock()
+				termResults[i] = tRes.Coordinates
+				termSources[i] = tRes.Source
+				resMu.Unlock()
+			}
+		}(idx, term)
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-budgetCtx.Done():
+	}
+
+	resMu.Lock()
 	termLists := make([][]string, 0, len(terms))
 	source := "category_query_union"
-	for _, term := range terms {
-		tRes, tErr := s.Search(ctx, SearchRequest{
-			Scope:          "category",
-			Query:          term + " " + q,
-			Country:        country,
-			ObserverPubkey: s.cfg.ConduitRootObserverPubkey,
-			MinWoT:         minWoT,
-			Limit:          limit,
-		})
-		if tErr == nil && len(tRes.Coordinates) > 0 {
-			termLists = append(termLists, tRes.Coordinates)
-			if tRes.Source != "" {
-				source = tRes.Source
+	for i := range terms {
+		if len(termResults[i]) > 0 {
+			termLists = append(termLists, termResults[i])
+			if termSources[i] != "" {
+				source = termSources[i]
 			}
 		}
 	}
+	resMu.Unlock()
 	return mergeCategoryTermCoords(termLists, max(limit, 100)), source
 }
 
@@ -1122,6 +1222,9 @@ func (s *Service) hydrateMissingWoTAuthors(ctx context.Context, candidates []str
 
 		collected, completedEOSE := s.fetchNIP85AssertionsAcrossRelays(ctx, filter)
 		for _, item := range collected {
+			if ctx.Err() != nil {
+				break
+			}
 			a, pErr := domain.ParseWoTAssertion(item.ev, s.cfg.ConduitRootObserverPubkey)
 			if pErr != nil {
 				continue
@@ -1129,7 +1232,7 @@ func (s *Service) hydrateMissingWoTAuthors(ctx context.Context, candidates []str
 			if _, wanted := chunkSet[a.SubjectPubkey]; !wanted {
 				continue
 			}
-			pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			pCtx, pCancel := context.WithTimeout(ctx, 3*time.Second)
 			saveErr := s.persistRawAndReconcile(pCtx, item.ev, item.relayURL)
 			pCancel()
 			if saveErr == nil {
@@ -1270,7 +1373,10 @@ func (s *Service) queryBrainstormLive(ctx context.Context, req SearchRequest) ([
 		cancel()
 
 		for _, ev := range out {
-			pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			if ctx.Err() != nil {
+				break
+			}
+			pCtx, pCancel := context.WithTimeout(ctx, 3*time.Second)
 			_ = s.persistRawAndReconcile(pCtx, ev, rURL)
 			pCancel()
 		}
@@ -1304,12 +1410,15 @@ func (s *Service) saveCacheAndBuildResult(ctx context.Context, qHash string, req
 		}
 	}
 
-	if s.db != nil && wotFiltered && (s.cfg.ConduitRootObserverPubkey == "" || req.ObserverPubkey == s.cfg.ConduitRootObserverPubkey) {
+	if s.db != nil && ctx.Err() == nil && wotFiltered && (s.cfg.ConduitRootObserverPubkey == "" || req.ObserverPubkey == s.cfg.ConduitRootObserverPubkey) {
 		s.hydrateMissingWoTBatch(ctx, pubkeys)
 		// When Brainstorm's observer:<ROOT> sort:rank search returns hits, membership in the
 		// result proves the author is inside the observer's Web of Trust even before their
 		// explicit kind:30382 assertion arrives. Seed a conservative rank-ordered floor until 30382 syncs.
 		for idx, ev := range events {
+			if ctx.Err() != nil {
+				break
+			}
 			derivedScore := 0.35 - float64(minInt(idx, 25))*0.01
 			_, _ = s.db.Exec(ctx, `
 				UPDATE public.profiles
