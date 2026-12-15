@@ -92,12 +92,12 @@ func (r *Reconciler) ReconcileProfile(ctx context.Context, ev nostr.Event, _ str
 
 func (r *Reconciler) ReconcileWoTAssertion(ctx context.Context, ev nostr.Event, sourceRelay string) error {
 	if !r.IsTrustedAssertionSigner(ev) {
-		return fmt.Errorf("untrusted NIP-85 assertion signer %s", ev.PubKey.Hex())
+		return fmt.Errorf("%w: untrusted NIP-85 assertion signer %s", ErrPermanentRejection, ev.PubKey.Hex())
 	}
 
 	a, err := domain.ParseWoTAssertion(ev, r.cfg.ConduitRootObserverPubkey)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrPermanentRejection, err)
 	}
 	rawJSON := marshalJSONStr(ev)
 

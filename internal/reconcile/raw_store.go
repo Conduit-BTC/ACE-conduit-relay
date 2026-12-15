@@ -2,6 +2,7 @@ package reconcile
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"fiatjaf.com/nostr"
@@ -10,6 +11,16 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// ErrPermanentRejection marks deterministic input/policy rejections (such as an untrusted
+// NIP-85 signer or malformed event payload) that will never succeed on retry.
+var ErrPermanentRejection = errors.New("permanent event rejection")
+
+// IsPermanentRejection reports whether err represents a deterministic input/policy rejection
+// rather than a transient persistence or network failure.
+func IsPermanentRejection(err error) bool {
+	return errors.Is(err, ErrPermanentRejection)
+}
+
 // SaveRawAndReconcile persists a verified Nostr event into `public.nostr_events` using NIP-01
 // replaceable/addressable conflict rules, then runs domain reconciliation when the event won
 // storage or matches the current stored winner (repairing any interrupted projection while
@@ -17,7 +28,7 @@ import (
 func SaveRawAndReconcile(ctx context.Context, db *pgxpool.Pool, r *Reconciler, ev nostr.Event, originRelay string) error {
 	if r != nil {
 		if ev.Kind == domain.KindNIP85UserAssert && !r.IsTrustedAssertionSigner(ev) {
-			return fmt.Errorf("untrusted NIP-85 assertion signer %s", ev.PubKey.Hex())
+			return fmt.Errorf("%w: untrusted NIP-85 assertion signer %s", ErrPermanentRejection, ev.PubKey.Hex())
 		}
 		if r.IsEventTombstoned(ctx, ev) {
 			return nil

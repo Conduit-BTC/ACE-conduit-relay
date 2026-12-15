@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -48,26 +49,46 @@ type relayHealth struct {
 	openUntil time.Time
 }
 
-type Service struct {
-	cfg          *config.Config
-	db           *pgxpool.Pool
-	reconciler   *reconcile.Reconciler
-	mu           sync.RWMutex
-	breaker      map[string]*relayHealth
-	negWoTCache  map[string]time.Time
-	nip85Cursors map[string]int64
+type nip85BackfillState struct {
+	windowSinceTS int64
+	windowMaxTS   int64
+	nextUntil     nostr.Timestamp
+	nextLimit     int
 }
 
-const negWoTCooldownTTL = 3 * time.Minute
+type Service struct {
+	cfg                 *config.Config
+	db                  *pgxpool.Pool
+	reconciler          *reconcile.Reconciler
+	mu                  sync.RWMutex
+	breaker             map[string]*relayHealth
+	negWoTCache         map[string]time.Time
+	wotAttemptedAt      map[string]time.Time
+	nip85Cursors        map[string]int64
+	nip85Backfills      map[string]*nip85BackfillState
+	nip85PageLimit      int
+	nip85MaxPages       int
+	wotHydrateChunkSize int
+	wotHydrateMaxPerCall int
+	persistFn           func(ctx context.Context, ev nostr.Event, originRelay string) error
+}
+
+const (
+	negWoTCooldownTTL         = 3 * time.Minute
+	defaultWoTHydrateChunk    = 50
+	defaultWoTHydrateMaxBatch = 200
+)
 
 func NewService(cfg *config.Config, db *pgxpool.Pool, reconciler *reconcile.Reconciler) *Service {
 	return &Service{
-		cfg:          cfg,
-		db:           db,
-		reconciler:   reconciler,
-		breaker:      make(map[string]*relayHealth),
-		negWoTCache:  make(map[string]time.Time),
-		nip85Cursors: make(map[string]int64),
+		cfg:            cfg,
+		db:             db,
+		reconciler:     reconciler,
+		breaker:        make(map[string]*relayHealth),
+		negWoTCache:    make(map[string]time.Time),
+		wotAttemptedAt: make(map[string]time.Time),
+		nip85Cursors:   make(map[string]int64),
+		nip85Backfills: make(map[string]*nip85BackfillState),
 	}
 }
 
@@ -171,7 +192,7 @@ func (s *Service) preloadCategories(ctx context.Context) {
 	rows.Close()
 
 	for _, c := range cats {
-		coords := s.resolveCategoryCoords(ctx, c.q)
+		coords, _ := s.ResolveCategoryCoordinates(ctx, c.q)
 		if len(coords) > 0 {
 			_, _ = s.db.Exec(ctx, `
 				UPDATE public.category_feeds
@@ -181,7 +202,12 @@ func (s *Service) preloadCategories(ctx context.Context) {
 	}
 }
 
-func (s *Service) resolveCategoryCoords(ctx context.Context, query string) []string {
+// ResolveCategoryCoordinates executes the category query and falls back to round-robin
+// per-keyword union when Brainstorm's multi-word AND query returns no results.
+func (s *Service) ResolveCategoryCoordinates(ctx context.Context, query string) ([]string, string) {
+	if s == nil || s.cfg == nil {
+		return nil, "category_empty"
+	}
 	res, err := s.Search(ctx, SearchRequest{
 		Scope:          "category",
 		Query:          query,
@@ -190,15 +216,19 @@ func (s *Service) resolveCategoryCoords(ctx context.Context, query string) []str
 		Limit:          60,
 	})
 	if err == nil && len(res.Coordinates) > 0 {
-		return res.Coordinates
+		return res.Coordinates, res.Source
 	}
 	terms := uniqueSearchTerms(query)
 	if len(terms) <= 1 {
-		return nil
+		if err == nil && res != nil {
+			return nil, res.Source
+		}
+		return nil, "category_empty"
 	}
 	// Brainstorm NIP-50 treats multi-word queries as logical AND, so query every configured term
 	// and round-robin merge into the cache so later keywords are never crowded out.
 	termLists := make([][]string, 0, len(terms))
+	source := "category_term_union"
 	for _, term := range terms {
 		tRes, tErr := s.Search(ctx, SearchRequest{
 			Scope:          "category",
@@ -209,9 +239,12 @@ func (s *Service) resolveCategoryCoords(ctx context.Context, query string) []str
 		})
 		if tErr == nil && len(tRes.Coordinates) > 0 {
 			termLists = append(termLists, tRes.Coordinates)
+			if tRes.Source != "" {
+				source = tRes.Source
+			}
 		}
 	}
-	return mergeCategoryTermCoords(termLists, 60)
+	return mergeCategoryTermCoords(termLists, 60), source
 }
 
 func uniqueSearchTerms(query string) []string {
@@ -373,6 +406,20 @@ const (
 	maxNIP85TiePageLimit      = 4096
 )
 
+func (s *Service) effectiveNIP85PageLimit() int {
+	if s != nil && s.nip85PageLimit > 0 {
+		return s.nip85PageLimit
+	}
+	return defaultNIP85SyncPageLimit
+}
+
+func (s *Service) effectiveNIP85MaxPages() int {
+	if s != nil && s.nip85MaxPages > 0 {
+		return s.nip85MaxPages
+	}
+	return maxNIP85SyncPages
+}
+
 func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers []nostr.PubKey, useMemoryCursor bool) error {
 	var sinceTS int64
 	if useMemoryCursor {
@@ -383,30 +430,67 @@ func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers [
 		_ = s.db.QueryRow(ctx, `SELECT COALESCE(last_cursor_ts, 0) FROM public.relay_sync_state WHERE relay_url = $1`, relayURL).Scan(&sinceTS)
 	}
 
-	baseFilter := buildNIP85SyncFilter(signers, sinceTS)
-	_, maxTS, complete, err := s.pullNIP85Pages(ctx, relayURL, baseFilter, sinceTS, maxNIP85SyncPages, maxNIP85TiePageLimit)
+	baseLimit := s.effectiveNIP85PageLimit()
+	maxPages := s.effectiveNIP85MaxPages()
+
+	var cp *nip85BackfillState
+	s.mu.RLock()
+	if existing := s.nip85Backfills[relayURL]; existing != nil && existing.windowSinceTS == sinceTS {
+		cpCopy := *existing
+		cp = &cpCopy
+	}
+	s.mu.RUnlock()
+
+	startFilter := buildNIP85SyncFilter(signers, sinceTS)
+	startFilter.Limit = baseLimit
+	windowMaxTS := sinceTS
+	if cp != nil {
+		startFilter.Until = cp.nextUntil
+		if cp.nextLimit > 0 {
+			startFilter.Limit = cp.nextLimit
+		}
+		if cp.windowMaxTS > windowMaxTS {
+			windowMaxTS = cp.windowMaxTS
+		}
+	}
+
+	_, maxTS, nextUntil, nextLimit, complete, err := s.pullNIP85Pages(ctx, relayURL, startFilter, baseLimit, windowMaxTS, maxPages, maxNIP85TiePageLimit)
+	if !complete && nextUntil > 0 {
+		s.mu.Lock()
+		if s.nip85Backfills == nil {
+			s.nip85Backfills = make(map[string]*nip85BackfillState)
+		}
+		s.nip85Backfills[relayURL] = &nip85BackfillState{
+			windowSinceTS: sinceTS,
+			windowMaxTS:   maxTS,
+			nextUntil:     nextUntil,
+			nextLimit:     nextLimit,
+		}
+		s.mu.Unlock()
+	}
 	if err != nil {
 		return err
 	}
-	if complete && maxTS > sinceTS {
-		if useMemoryCursor {
-			s.mu.Lock()
-			if maxTS > s.nip85Cursors[relayURL] {
-				s.nip85Cursors[relayURL] = maxTS
-			}
-			s.mu.Unlock()
-		} else if s.db != nil {
+	if complete {
+		s.mu.Lock()
+		delete(s.nip85Backfills, relayURL)
+		if useMemoryCursor && maxTS > s.nip85Cursors[relayURL] {
+			s.nip85Cursors[relayURL] = maxTS
+		}
+		s.mu.Unlock()
+		if !useMemoryCursor && s.db != nil && maxTS > sinceTS {
 			s.saveSyncCursor(ctx, relayURL, "nip85", maxTS)
 		}
 	}
 	return nil
 }
 
-func (s *Service) pullNIP85Pages(ctx context.Context, relayURL string, baseFilter nostr.Filter, sinceTS int64, maxPages, maxTieLimit int) ([]nostr.Event, int64, bool, error) {
-	baseLimit := baseFilter.Limit
+func (s *Service) pullNIP85Pages(ctx context.Context, relayURL string, startFilter nostr.Filter, baseLimit int, windowMaxTS int64, maxPages, maxTieLimit int) ([]nostr.Event, int64, nostr.Timestamp, int, bool, error) {
 	if baseLimit <= 0 {
 		baseLimit = defaultNIP85SyncPageLimit
-		baseFilter.Limit = baseLimit
+	}
+	if startFilter.Limit <= 0 {
+		startFilter.Limit = baseLimit
 	}
 	if maxPages <= 0 {
 		maxPages = maxNIP85SyncPages
@@ -417,14 +501,14 @@ func (s *Service) pullNIP85Pages(ctx context.Context, relayURL string, baseFilte
 
 	relay, err := nostr.RelayConnect(ctx, relayURL, nostr.RelayOptions{})
 	if err != nil {
-		return nil, sinceTS, false, err
+		return nil, windowMaxTS, startFilter.Until, startFilter.Limit, false, err
 	}
 	defer relay.Close()
 
-	filter := baseFilter
+	filter := startFilter
 	seenIDs := make(map[nostr.ID]struct{})
 	var toReconcile []nostr.Event
-	highestTS := sinceTS
+	highestTS := windowMaxTS
 	complete := false
 	var pullErr error
 
@@ -514,13 +598,23 @@ func (s *Service) pullNIP85Pages(ctx context.Context, relayURL string, baseFilte
 		}
 	}
 
+	var writeErr error
 	for _, ev := range toReconcile {
 		pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		_ = s.persistRawAndReconcile(pCtx, ev, relayURL)
+		pErr := s.persistRawAndReconcile(pCtx, ev, relayURL)
 		pCancel()
+		if pErr != nil && !reconcile.IsPermanentRejection(pErr) {
+			if writeErr == nil {
+				writeErr = pErr
+			}
+		}
+	}
+	if writeErr != nil {
+		// Do not advance the forward cursor or skip past failed events in the backfill checkpoint.
+		return toReconcile, windowMaxTS, startFilter.Until, startFilter.Limit, false, writeErr
 	}
 
-	return toReconcile, highestTS, complete, pullErr
+	return toReconcile, highestTS, filter.Until, filter.Limit, complete, pullErr
 }
 
 func (s *Service) syncSearchRelay(ctx context.Context, relayURL string) error {
@@ -716,6 +810,84 @@ func (s *Service) fetchNIP85AssertionsAcrossRelays(ctx context.Context, filter n
 	return collected, completedEOSE
 }
 
+func (s *Service) effectiveWoTHydrateChunkSize() int {
+	if s != nil && s.wotHydrateChunkSize > 0 {
+		return s.wotHydrateChunkSize
+	}
+	return defaultWoTHydrateChunk
+}
+
+func (s *Service) effectiveWoTHydrateMaxPerCall() int {
+	if s != nil && s.wotHydrateMaxPerCall > 0 {
+		return s.wotHydrateMaxPerCall
+	}
+	return defaultWoTHydrateMaxBatch
+}
+
+func (s *Service) markWoTAttempted(pubkeys []string) {
+	now := time.Now()
+	s.mu.Lock()
+	if s.wotAttemptedAt == nil {
+		s.wotAttemptedAt = make(map[string]time.Time)
+	}
+	if len(s.wotAttemptedAt) > 10000 {
+		cutoff := now.Add(-6 * time.Hour)
+		for k, ts := range s.wotAttemptedAt {
+			if ts.Before(cutoff) {
+				delete(s.wotAttemptedAt, k)
+			}
+		}
+	}
+	for _, pk := range pubkeys {
+		s.wotAttemptedAt[pk] = now
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) selectMissingWoTBatchFair(candidates []string, missingInDB map[string]struct{}, maxBatch int) []string {
+	if maxBatch <= 0 || len(candidates) == 0 || len(missingInDB) == 0 {
+		return nil
+	}
+	type rankedCandidate struct {
+		pk       string
+		origIdx  int
+		lastSeen time.Time
+	}
+	s.mu.RLock()
+	ranked := make([]rankedCandidate, 0, len(missingInDB))
+	for idx, pk := range candidates {
+		if _, need := missingInDB[pk]; !need {
+			continue
+		}
+		ranked = append(ranked, rankedCandidate{
+			pk:       pk,
+			origIdx:  idx,
+			lastSeen: s.wotAttemptedAt[pk],
+		})
+	}
+	s.mu.RUnlock()
+
+	// Unattempted authors (zero lastSeen) go first, then least-recently-attempted authors,
+	// preserving original search rank as tie-breaker so repeated misses never starve later hits.
+	sort.Slice(ranked, func(i, j int) bool {
+		a, b := ranked[i], ranked[j]
+		if a.lastSeen.IsZero() != b.lastSeen.IsZero() {
+			return a.lastSeen.IsZero()
+		}
+		if !a.lastSeen.Equal(b.lastSeen) {
+			return a.lastSeen.Before(b.lastSeen)
+		}
+		return a.origIdx < b.origIdx
+	})
+
+	limit := minInt(len(ranked), maxBatch)
+	out := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		out = append(out, ranked[i].pk)
+	}
+	return out
+}
+
 func selectMissingWoTBatch(candidates []string, missingInDB map[string]struct{}, maxBatch int) []string {
 	if maxBatch <= 0 || len(candidates) == 0 || len(missingInDB) == 0 {
 		return nil
@@ -840,47 +1012,72 @@ func (s *Service) hydrateMissingWoTBatch(ctx context.Context, pubkeys []string) 
 	}
 	rows.Close()
 
-	missing := selectMissingWoTBatch(candidates, missingInDB, 50)
-	if len(missing) == 0 {
-		return
+	s.hydrateMissingWoTAuthors(ctx, candidates, missingInDB, signers)
+}
+
+func (s *Service) hydrateMissingWoTAuthors(ctx context.Context, candidates []string, missingInDB map[string]struct{}, signers []nostr.PubKey) []string {
+	maxPerCall := s.effectiveWoTHydrateMaxPerCall()
+	chunkSize := s.effectiveWoTHydrateChunkSize()
+	selected := s.selectMissingWoTBatchFair(candidates, missingInDB, maxPerCall)
+	if len(selected) == 0 {
+		return nil
 	}
 
-	missingSet := make(map[string]struct{}, len(missing))
-	for _, pk := range missing {
-		missingSet[pk] = struct{}{}
-	}
-	foundSet := make(map[string]struct{}, len(missing))
-
-	filter := nostr.Filter{
-		Kinds:   []nostr.Kind{domain.KindNIP85UserAssert},
-		Authors: signers,
-		Tags:    nostr.TagMap{"d": missing},
-		Limit:   len(missing) * len(signers),
-	}
-
-	collected, completedEOSE := s.fetchNIP85AssertionsAcrossRelays(ctx, filter)
-	for _, item := range collected {
-		a, pErr := domain.ParseWoTAssertion(item.ev, s.cfg.ConduitRootObserverPubkey)
-		if pErr != nil {
-			continue
+	var hydrated []string
+	for start := 0; start < len(selected); start += chunkSize {
+		if ctx.Err() != nil {
+			break
 		}
-		if _, wanted := missingSet[a.SubjectPubkey]; !wanted {
-			continue
+		end := start + chunkSize
+		if end > len(selected) {
+			end = len(selected)
 		}
-		pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		_ = s.persistRawAndReconcile(pCtx, item.ev, item.relayURL)
-		pCancel()
-		foundSet[a.SubjectPubkey] = struct{}{}
-		s.clearNegWoT(a.SubjectPubkey)
-	}
+		chunk := selected[start:end]
+		s.markWoTAttempted(chunk)
 
-	if completedEOSE {
-		for _, pk := range missing {
-			if _, ok := foundSet[pk]; !ok {
-				s.markNegWoT(pk)
+		chunkSet := make(map[string]struct{}, len(chunk))
+		for _, pk := range chunk {
+			chunkSet[pk] = struct{}{}
+		}
+		foundSet := make(map[string]struct{}, len(chunk))
+
+		filter := nostr.Filter{
+			Kinds:   []nostr.Kind{domain.KindNIP85UserAssert},
+			Authors: signers,
+			Tags:    nostr.TagMap{"d": chunk},
+			Limit:   len(chunk) * len(signers),
+		}
+
+		collected, completedEOSE := s.fetchNIP85AssertionsAcrossRelays(ctx, filter)
+		for _, item := range collected {
+			a, pErr := domain.ParseWoTAssertion(item.ev, s.cfg.ConduitRootObserverPubkey)
+			if pErr != nil {
+				continue
+			}
+			if _, wanted := chunkSet[a.SubjectPubkey]; !wanted {
+				continue
+			}
+			pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			saveErr := s.persistRawAndReconcile(pCtx, item.ev, item.relayURL)
+			pCancel()
+			if saveErr == nil {
+				if _, seen := foundSet[a.SubjectPubkey]; !seen {
+					foundSet[a.SubjectPubkey] = struct{}{}
+					hydrated = append(hydrated, a.SubjectPubkey)
+				}
+				s.clearNegWoT(a.SubjectPubkey)
+			}
+		}
+
+		if completedEOSE {
+			for _, pk := range chunk {
+				if _, ok := foundSet[pk]; !ok {
+					s.markNegWoT(pk)
+				}
 			}
 		}
 	}
+	return hydrated
 }
 
 // Search executes the 4-tier resilient search pipeline:
@@ -1015,6 +1212,9 @@ func (s *Service) queryBrainstormLive(ctx context.Context, req SearchRequest) ([
 }
 
 func (s *Service) persistRawAndReconcile(ctx context.Context, ev nostr.Event, originRelay string) error {
+	if s != nil && s.persistFn != nil {
+		return s.persistFn(ctx, ev, originRelay)
+	}
 	return reconcile.SaveRawAndReconcile(ctx, s.db, s.reconciler, ev, originRelay)
 }
 

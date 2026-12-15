@@ -10,6 +10,132 @@ import (
 	"fiatjaf.com/nostr"
 )
 
+type conduitShippingPolicyBand struct {
+	MaxWeightGrams *float64 `json:"maxWeightGrams"`
+	PriceMinor     *float64 `json:"priceMinor"`
+}
+
+type conduitShippingPolicyRule struct {
+	Country   string                      `json:"country"`
+	Countries []string                    `json:"countries"`
+	Regions   []string                    `json:"regions"`
+	Bands     []conduitShippingPolicyBand `json:"bands"`
+	Enabled   *bool                       `json:"enabled"`
+}
+
+type conduitShippingPolicyFallback struct {
+	Enabled    *bool                       `json:"enabled"`
+	Bands      []conduitShippingPolicyBand `json:"bands"`
+	PriceMinor *float64                    `json:"priceMinor"`
+}
+
+type conduitShippingPolicySection struct {
+	Enabled   *bool                          `json:"enabled"`
+	Worldwide bool                           `json:"worldwide"`
+	Country   string                         `json:"country"`
+	Countries []string                       `json:"countries"`
+	Rules     []conduitShippingPolicyRule    `json:"rules"`
+	Zones     []conduitShippingPolicyRule    `json:"zones"`
+	Bands     []conduitShippingPolicyBand    `json:"bands"`
+	Fallback  *conduitShippingPolicyFallback `json:"fallback"`
+}
+
+type conduitShippingPolicyPayload struct {
+	Version       int                           `json:"version"`
+	Title         string                        `json:"title"`
+	OriginCountry string                        `json:"originCountry"`
+	Currency      string                        `json:"currency"`
+	Worldwide     bool                          `json:"worldwide"`
+	Countries     []string                      `json:"countries"`
+	Domestic      *conduitShippingPolicySection `json:"domestic"`
+	International *conduitShippingPolicySection `json:"international"`
+	Zones         []conduitShippingPolicyRule   `json:"zones"`
+	Rules         []conduitShippingPolicyRule   `json:"rules"`
+}
+
+func boolEnabled(b *bool) bool {
+	return b == nil || *b
+}
+
+func extractConduitPolicyDestinations(policy conduitShippingPolicyPayload) (countries, regions []string, worldwide bool) {
+	seenC := make(map[string]struct{})
+	seenR := make(map[string]struct{})
+	addCountry := func(raw string) {
+		c := strings.ToUpper(strings.TrimSpace(raw))
+		if c == "" {
+			return
+		}
+		if c == "*" || c == "WORLDWIDE" {
+			worldwide = true
+			return
+		}
+		if _, dup := seenC[c]; !dup {
+			seenC[c] = struct{}{}
+			countries = append(countries, c)
+		}
+	}
+	addRegion := func(raw string) {
+		rg := strings.ToUpper(strings.TrimSpace(raw))
+		if rg == "" {
+			return
+		}
+		if _, dup := seenR[rg]; !dup {
+			seenR[rg] = struct{}{}
+			regions = append(regions, rg)
+		}
+	}
+	addRules := func(rules []conduitShippingPolicyRule) {
+		for _, rule := range rules {
+			if !boolEnabled(rule.Enabled) {
+				continue
+			}
+			addCountry(rule.Country)
+			for _, c := range rule.Countries {
+				addCountry(c)
+			}
+			for _, rg := range rule.Regions {
+				addRegion(rg)
+			}
+		}
+	}
+	addSection := func(sec *conduitShippingPolicySection, fallbackOrigin string) {
+		if sec == nil || !boolEnabled(sec.Enabled) {
+			return
+		}
+		if sec.Worldwide {
+			worldwide = true
+		}
+		if sec.Fallback != nil && boolEnabled(sec.Fallback.Enabled) && (len(sec.Fallback.Bands) > 0 || sec.Fallback.PriceMinor != nil) {
+			if fallbackOrigin == "" {
+				worldwide = true
+			} else {
+				addCountry(fallbackOrigin)
+			}
+		}
+		addCountry(sec.Country)
+		for _, c := range sec.Countries {
+			addCountry(c)
+		}
+		addRules(sec.Rules)
+		addRules(sec.Zones)
+		if len(sec.Bands) > 0 && fallbackOrigin != "" {
+			addCountry(fallbackOrigin)
+		}
+	}
+
+	if policy.Worldwide {
+		worldwide = true
+	}
+	for _, c := range policy.Countries {
+		addCountry(c)
+	}
+	addSection(policy.Domestic, policy.OriginCountry)
+	addSection(policy.International, "")
+	addRules(policy.Rules)
+	addRules(policy.Zones)
+	return countries, regions, worldwide
+}
+
 func ParseShippingOption(ev nostr.Event) (*ParsedShippingOption, error) {
 	if ev.Kind != KindShippingOption {
 		return nil, fmt.Errorf("expected kind 30406, got %d", ev.Kind)
@@ -25,9 +151,33 @@ func ParseShippingOption(ev nostr.Event) (*ParsedShippingOption, error) {
 		CreatedAt:         int64(ev.CreatedAt),
 	}
 
-	var hasPrice, hasShippingPolicy, sawD bool
+	var hasPrice, hasShippingPolicy, policyWorldwide, sawD bool
 	seenCountries := make(map[string]struct{})
 	seenRegions := make(map[string]struct{})
+	addCountry := func(raw string) {
+		cc := strings.ToUpper(strings.TrimSpace(raw))
+		if cc == "" {
+			return
+		}
+		if cc == "*" || cc == "WORLDWIDE" {
+			policyWorldwide = true
+			return
+		}
+		if _, dup := seenCountries[cc]; !dup {
+			seenCountries[cc] = struct{}{}
+			out.Countries = append(out.Countries, cc)
+		}
+	}
+	addRegion := func(raw string) {
+		rc := strings.ToUpper(strings.TrimSpace(raw))
+		if rc == "" {
+			return
+		}
+		if _, dup := seenRegions[rc]; !dup {
+			seenRegions[rc] = struct{}{}
+			out.Regions = append(out.Regions, rc)
+		}
+	}
 	for _, tag := range ev.Tags {
 		if len(tag) < 2 {
 			continue
@@ -59,21 +209,11 @@ func ParseShippingOption(ev nostr.Event) (*ParsedShippingOption, error) {
 			out.Carrier = tag[1]
 		case "country":
 			for _, c := range tag[1:] {
-				if cc := strings.ToUpper(strings.TrimSpace(c)); cc != "" {
-					if _, dup := seenCountries[cc]; !dup {
-						seenCountries[cc] = struct{}{}
-						out.Countries = append(out.Countries, cc)
-					}
-				}
+				addCountry(c)
 			}
 		case "region":
 			for _, r := range tag[1:] {
-				if rc := strings.ToUpper(strings.TrimSpace(r)); rc != "" {
-					if _, dup := seenRegions[rc]; !dup {
-						seenRegions[rc] = struct{}{}
-						out.Regions = append(out.Regions, rc)
-					}
-				}
+				addRegion(r)
 			}
 		case "duration":
 			if len(tag) >= 4 {
@@ -99,12 +239,26 @@ func ParseShippingOption(ev nostr.Event) (*ParsedShippingOption, error) {
 			if err := json.Unmarshal([]byte(tag[2]), &policyObj); err != nil || policyObj == nil {
 				return nil, fmt.Errorf("invalid conduit_shipping_policy payload")
 			}
+			var typedPolicy conduitShippingPolicyPayload
+			if err := json.Unmarshal([]byte(tag[2]), &typedPolicy); err != nil {
+				return nil, fmt.Errorf("invalid conduit_shipping_policy schema")
+			}
 			hasShippingPolicy = true
 			out.Constraints[tag[0]] = tag[1:]
 			if !hasPrice {
-				if cur := strings.ToUpper(strField(policyObj, "currency")); cur != "" {
+				if cur := strings.ToUpper(strings.TrimSpace(typedPolicy.Currency)); cur != "" {
 					out.BasePriceCurrency = cur
 				}
+			}
+			pCountries, pRegions, pWorld := extractConduitPolicyDestinations(typedPolicy)
+			if pWorld {
+				policyWorldwide = true
+			}
+			for _, c := range pCountries {
+				addCountry(c)
+			}
+			for _, rg := range pRegions {
+				addRegion(rg)
 			}
 		case "weight-min", "weight-max", "dim-min", "dim-max", "price-weight", "price-volume", "price-distance":
 			out.Constraints[tag[0]] = tag[1:]
@@ -121,6 +275,16 @@ func ParseShippingOption(ev nostr.Event) (*ParsedShippingOption, error) {
 		} else {
 			out.Constraints["pricing_mode"] = "calculated"
 		}
+		switch {
+		case policyWorldwide:
+			out.Constraints["destination_scope"] = "worldwide"
+		case len(out.Countries) > 0:
+			out.Constraints["destination_scope"] = "countries"
+		default:
+			out.Constraints["destination_scope"] = "unresolved"
+		}
+	} else if policyWorldwide {
+		out.Constraints["destination_scope"] = "worldwide"
 	}
 	out.Coordinate = fmt.Sprintf("30406:%s:%s", pk, out.DTag)
 	return out, nil

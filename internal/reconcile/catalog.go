@@ -2,6 +2,7 @@ package reconcile
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 
 	"fiatjaf.com/nostr"
@@ -112,7 +113,15 @@ func (r *Reconciler) refreshMerchantShippingDerivedState(ctx context.Context, me
 		            SELECT 1
 		            FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
 		            JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
-		            WHERE so.service <> 'pickup' AND cardinality(so.countries) = 0
+		            WHERE so.service <> 'pickup'
+		              AND (
+		                  so.constraints_json->>'destination_scope' = 'worldwide'
+		                  OR (
+		                      cardinality(so.countries) = 0
+		                      AND COALESCE(so.constraints_json->>'pricing_mode', '') <> 'calculated'
+		                      AND NOT (so.constraints_json ? 'conduit_shipping_policy')
+		                  )
+		              )
 		        ) THEN ARRAY['*']::text[]
 		        ELSE COALESCE(
 		            (SELECT array_agg(DISTINCT c ORDER BY c)
@@ -176,6 +185,54 @@ func (r *Reconciler) refreshMerchantShippingDerivedState(ctx context.Context, me
 		           ELSE FALSE END`, merchantPubkey)
 }
 
+type resolvedShippingOptionRow struct {
+	service     string
+	countries   []string
+	regions     []string
+	constraints []byte
+}
+
+func resolveListingShippableDestinations(options []resolvedShippingOptionRow) ([]string, []string, bool) {
+	if len(options) == 0 {
+		return []string{"__NONE__"}, nil, false
+	}
+	var shipCountries, shipRegions []string
+	var supportsPickup, hasUnrestrictedDelivery bool
+	for _, opt := range options {
+		if opt.service == "pickup" {
+			supportsPickup = true
+		} else {
+			var constraints map[string]any
+			if len(opt.constraints) > 0 {
+				_ = json.Unmarshal(opt.constraints, &constraints)
+			}
+			destScope, _ := constraints["destination_scope"].(string)
+			pricingMode, _ := constraints["pricing_mode"].(string)
+			_, hasPolicy := constraints["conduit_shipping_policy"]
+			isCalculatedPolicy := pricingMode == "calculated" || hasPolicy
+			if destScope == "worldwide" || (!isCalculatedPolicy && len(opt.countries) == 0) {
+				hasUnrestrictedDelivery = true
+			}
+		}
+		for _, c := range opt.countries {
+			shipCountries = appendUnique(shipCountries, c)
+		}
+		for _, rg := range opt.regions {
+			shipRegions = appendUnique(shipRegions, rg)
+		}
+	}
+	if hasUnrestrictedDelivery {
+		return []string{"*"}, shipRegions, supportsPickup
+	}
+	if len(shipCountries) == 0 {
+		if supportsPickup {
+			return nil, shipRegions, true
+		}
+		return []string{"__NONE__"}, shipRegions, false
+	}
+	return shipCountries, shipRegions, supportsPickup
+}
+
 func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, originRelay string) error {
 	pl, err := domain.ParseProductListing(ev)
 	if err != nil {
@@ -200,46 +257,24 @@ func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, origi
 		for _, ref := range pl.ShippingRefs {
 			coords = append(coords, ref.Coordinate)
 		}
-		var matchedOptions int
-		var hasUnrestrictedDelivery bool
+		var matched []resolvedShippingOptionRow
 		rows, qErr := r.db.Query(ctx, `
-			SELECT service, countries, regions
+			SELECT service, countries, regions, COALESCE(constraints_json, '{}'::jsonb)
 			FROM public.shipping_options
 			WHERE coordinate = ANY($1)`, coords)
 		if qErr == nil {
 			for rows.Next() {
-				var svc string
-				var cs, rs []string
-				if rows.Scan(&svc, &cs, &rs) == nil {
-					matchedOptions++
-					if svc == "pickup" {
-						supportsPickup = true
-					} else if len(cs) == 0 {
-						hasUnrestrictedDelivery = true
-					}
-					for _, c := range cs {
-						shipCountries = appendUnique(shipCountries, c)
-					}
-					for _, rg := range rs {
-						shipRegions = appendUnique(shipRegions, rg)
-					}
+				var row resolvedShippingOptionRow
+				if rows.Scan(&row.service, &row.countries, &row.regions, &row.constraints) == nil {
+					matched = append(matched, row)
 				}
 			}
 			rows.Close()
 		}
-		if hasUnrestrictedDelivery {
-			shipCountries = []string{"*"}
-		} else if matchedOptions == 0 {
-			// Distinguish unresolved/deleted shipping_option references from unrestricted worldwide delivery
-			shipCountries = []string{"__NONE__"}
-		} else if len(shipCountries) == 0 && supportsPickup {
-			// Countryless pickup-only option: leave shippable_countries empty (same as location-based pickup
-			// listings) rather than snapshotting mutable profile service_areas or emitting '*'.
-			shipCountries = nil
-		}
+		shipCountries, shipRegions, supportsPickup = resolveListingShippableDestinations(matched)
 
 		hasSizeOrWeight := pl.WeightValue != nil || strings.TrimSpace(pl.Dimensions) != ""
-		hasResolvedShippingOrLocation := strings.TrimSpace(pl.Location) != "" || matchedOptions > 0
+		hasResolvedShippingOrLocation := strings.TrimSpace(pl.Location) != "" || len(matched) > 0
 		hasValidFulfillment = hasSizeOrWeight && hasResolvedShippingOrLocation
 	}
 

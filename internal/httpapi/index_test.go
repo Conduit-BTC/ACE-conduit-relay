@@ -166,7 +166,7 @@ func TestAcceptedMarketplaceKindsExposeCommerceAllowlist(t *testing.T) {
 	for _, info := range infos {
 		seen[int(info.Kind)] = true
 	}
-	for _, kind := range []int{0, 3, 4, 5, 13, 14, 15, 16, 17, 1059, 1985, 9734, 9735, 10002, 10050, 10063, 11316, 11317, 13194, 23194, 23195, 24133, 24242, 25910, 30078, 30382, 30402, 30405, 30406, 30409, 30410, 31922, 31923, 31924, 31925, 31989, 31990} {
+	for _, kind := range []int{0, 3, 4, 5, 13, 14, 15, 16, 17, 1059, 1985, 9734, 9735, 10002, 10050, 10063, 11316, 11317, 13194, 23194, 23195, 24133, 25910, 30078, 30382, 30402, 30405, 30406, 30409, 30410, 31922, 31923, 31924, 31925, 31989, 31990} {
 		if !seen[kind] {
 			t.Fatalf("expected kind %d in exported allowlist", kind)
 		}
@@ -174,8 +174,18 @@ func TestAcceptedMarketplaceKindsExposeCommerceAllowlist(t *testing.T) {
 	if seen[1] {
 		t.Fatalf("general social kind 1 must remain outside the commerce allowlist")
 	}
-	if seen[22242] {
-		t.Fatalf("NIP-42 kind 22242 must remain outside the EVENT publish allowlist")
+	if seen[22242] || seen[24242] {
+		t.Fatalf("auth credential kinds 22242 and 24242 must remain outside the EVENT publish allowlist")
+	}
+}
+
+func TestHydrateCategoryProducts_EmptyCandidateSetReturnsEmpty(t *testing.T) {
+	deps := &Dependencies{}
+	if got := deps.hydrateCategoryProducts(context.Background(), nil, "oolong", "US", 0.02, 24); len(got) != 0 {
+		t.Fatalf("expected empty category candidate set to return 0 products, got %d", len(got))
+	}
+	if got := deps.hydrateCategoryProducts(context.Background(), []string{}, "", "US", 0.02, 24); len(got) != 0 {
+		t.Fatalf("expected empty category candidate slice to return 0 products, got %d", len(got))
 	}
 }
 

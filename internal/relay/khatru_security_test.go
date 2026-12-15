@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/khatru"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
 )
@@ -237,7 +238,6 @@ func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
 		domain.KindNIP47Request,
 		domain.KindNIP47Response,
 		domain.KindNIP46Bunker,
-		domain.KindBlossomAuth,
 		domain.KindAppRecommendation,
 		domain.KindAppHandler,
 	}
@@ -259,16 +259,21 @@ func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
 		}
 	}
 
-	// NIP-42 kind:22242 MUST be rejected via EVENT (reserved strictly for AUTH)
-	authAsEvent := nostr.Event{
-		PubKey:    userPK,
-		CreatedAt: nostr.Now(),
-		Kind:      domain.KindRelayAuth,
-		Tags:      nostr.Tags{{"relay", wsURL}, {"challenge", "abc"}},
-	}
-	_ = authAsEvent.Sign(userSK)
-	if err := clientOff.Publish(ctx, authAsEvent); err == nil {
-		t.Fatalf("expected NIP-42 kind:22242 published as EVENT to be rejected")
+	// NIP-42 kind:22242 and Blossom HTTP auth kind:24242 MUST be rejected via EVENT and never broadcast
+	for _, credKind := range []nostr.Kind{domain.KindRelayAuth, domain.KindBlossomAuth} {
+		credEv := nostr.Event{
+			PubKey:    userPK,
+			CreatedAt: nostr.Now(),
+			Kind:      credKind,
+			Tags:      nostr.Tags{{"t", "upload"}, {"expiration", "9999999999"}},
+		}
+		_ = credEv.Sign(userSK)
+		if err := clientOff.Publish(ctx, credEv); err == nil {
+			t.Fatalf("expected auth credential kind:%d published as EVENT to be rejected", credKind)
+		}
+		if !rlOff.PreventBroadcast(&khatru.WebSocket{}, nostr.Filter{Kinds: []nostr.Kind{credKind}}, credEv) {
+			t.Fatalf("expected PreventBroadcast to unconditionally block auth credential kind:%d", credKind)
+		}
 	}
 
 	// Unsigned event must be rejected even for an allowed kind

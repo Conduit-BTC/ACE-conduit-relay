@@ -3,6 +3,7 @@ package brainstorm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"fiatjaf.com/nostr/khatru"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/reconcile"
 	"github.com/coder/websocket"
 )
 
@@ -356,7 +358,7 @@ func TestPullNIP85Pages_PaginatesOverflowAndTimestampTiesWithoutSkipping(t *test
 	baseFilter := buildNIP85SyncFilter([]nostr.PubKey{signerPK}, sinceTS)
 	baseFilter.Limit = 4
 
-	got, maxTS, complete, err := svc.pullNIP85Pages(ctx, wsURL, baseFilter, sinceTS, 10, 32)
+	got, maxTS, _, _, complete, err := svc.pullNIP85Pages(ctx, wsURL, baseFilter, 4, sinceTS, 10, 32)
 	if err != nil {
 		t.Fatalf("pullNIP85Pages failed: %v", err)
 	}
@@ -382,13 +384,75 @@ func TestPullNIP85Pages_PaginatesOverflowAndTimestampTiesWithoutSkipping(t *test
 		t.Fatalf("expected maxTS=%d, got %d", int64(now-2), maxTS)
 	}
 
-	// Verify incomplete pagination (maxPages=1) reports complete=false so cursor is not advanced
-	_, _, partialComplete, pErr := svc.pullNIP85Pages(ctx, wsURL, baseFilter, sinceTS, 1, 32)
-	if pErr != nil {
-		t.Fatalf("unexpected error on page-capped pull: %v", pErr)
+	// Verify multi-pass capped backfill resumes from saved checkpoint until the oldest assertion is reached
+	multiSvc := NewService(&config.Config{BrainstormTimeout: 3 * time.Second}, nil, nil)
+	multiSvc.nip85PageLimit = 3
+	multiSvc.nip85MaxPages = 1
+
+	var observedUntil []nostr.Timestamp
+	var fetchedOlderDrop atomic.Bool
+	trackRelay := khatru.NewRelay()
+	trackRelay.QueryStored = func(_ context.Context, filter nostr.Filter) iter.Seq[nostr.Event] {
+		observedUntil = append(observedUntil, filter.Until)
+		return func(yield func(nostr.Event) bool) {
+			var matched []nostr.Event
+			for _, ev := range allEvents {
+				if filter.Matches(ev) {
+					matched = append(matched, ev)
+				}
+			}
+			for i := 0; i < len(matched); i++ {
+				for j := i + 1; j < len(matched); j++ {
+					if matched[j].CreatedAt > matched[i].CreatedAt ||
+						(matched[j].CreatedAt == matched[i].CreatedAt && matched[j].ID.Hex() < matched[i].ID.Hex()) {
+						matched[i], matched[j] = matched[j], matched[i]
+					}
+				}
+			}
+			sent := 0
+			for _, ev := range matched {
+				if filter.Limit > 0 && sent >= filter.Limit {
+					break
+				}
+				sent++
+				if ev.ID == olderDrop.ID {
+					fetchedOlderDrop.Store(true)
+				}
+				if !yield(ev) {
+					return
+				}
+			}
+		}
 	}
-	if partialComplete {
-		t.Fatalf("expected complete=false when maxPages is exhausted before draining range")
+	trackTS := httptest.NewServer(trackRelay)
+	defer trackTS.Close()
+	trackURL := "ws" + strings.TrimPrefix(trackTS.URL, "http")
+
+	completedPass := 0
+	for pass := 1; pass <= 10; pass++ {
+		if err := multiSvc.syncNIP85Relay(ctx, trackURL, []nostr.PubKey{signerPK}, true); err != nil {
+			t.Fatalf("pass %d failed: %v", pass, err)
+		}
+		multiSvc.mu.RLock()
+		cur := multiSvc.nip85Cursors[trackURL]
+		cp := multiSvc.nip85Backfills[trackURL]
+		multiSvc.mu.RUnlock()
+		if cp == nil {
+			if cur != int64(now-2) {
+				t.Fatalf("expected forward cursor %d after backfill completion, got %d", int64(now-2), cur)
+			}
+			completedPass = pass
+			break
+		}
+		if cur != 0 {
+			t.Fatalf("forward cursor must not advance while backfill checkpoint is active (pass %d, cur=%d)", pass, cur)
+		}
+	}
+	if completedPass < 2 {
+		t.Fatalf("expected multi-pass backfill to span multiple passes, finished on pass %d", completedPass)
+	}
+	if !fetchedOlderDrop.Load() {
+		t.Fatalf("multi-pass capped backfill never reached the oldest assertion")
 	}
 }
 
@@ -463,7 +527,7 @@ func TestResolveCategoryCoords_CoversAllConfiguredKeywordsIncludingLaterTerms(t 
 	defer cancel()
 
 	// Matches supabase/seed.sql coffee-tea query where "tea" is the 5th keyword
-	coords := svc.resolveCategoryCoords(ctx, "coffee beans espresso roast tea honey cacao")
+	coords, _ := svc.ResolveCategoryCoordinates(ctx, "coffee beans espresso roast tea honey cacao")
 	wantCoffee := fmt.Sprintf("30402:%s:house-coffee", merchPK.Hex())
 	wantTea := fmt.Sprintf("30402:%s:oolong-tea", merchPK.Hex())
 	foundCoffee, foundTea := false, false
@@ -477,5 +541,186 @@ func TestResolveCategoryCoords_CoversAllConfiguredKeywordsIncludingLaterTerms(t 
 	}
 	if !foundCoffee || !foundTea {
 		t.Fatalf("expected both coffee and 5th-keyword tea listings in category fallback cache, got %v", coords)
+	}
+}
+
+func TestSyncNIP85Relay_FailedWriteDoesNotAdvanceCursorPastFailedScore(t *testing.T) {
+	signerSK := nostr.Generate()
+	signerPK := nostr.GetPublicKey(signerSK)
+	now := nostr.Now()
+
+	subjEarly := nostr.GetPublicKey(nostr.Generate()).Hex()
+	subjLate := nostr.GetPublicKey(nostr.Generate()).Hex()
+	subjBad := nostr.GetPublicKey(nostr.Generate()).Hex()
+
+	scoreEarly := nostr.Event{
+		PubKey:    signerPK,
+		CreatedAt: now - 600, // 10 minutes earlier, outside 60s overlap of scoreLate
+		Kind:      domain.KindNIP85UserAssert,
+		Tags:      nostr.Tags{{"d", subjEarly}, {"rank", "80"}},
+	}
+	_ = scoreEarly.Sign(signerSK)
+
+	scoreLate := nostr.Event{
+		PubKey:    signerPK,
+		CreatedAt: now - 10,
+		Kind:      domain.KindNIP85UserAssert,
+		Tags:      nostr.Tags{{"d", subjLate}, {"rank", "90"}},
+	}
+	_ = scoreLate.Sign(signerSK)
+
+	scorePermanentBad := nostr.Event{
+		PubKey:    signerPK,
+		CreatedAt: now - 300,
+		Kind:      domain.KindNIP85UserAssert,
+		Tags:      nostr.Tags{{"d", subjBad}, {"rank", "70"}},
+	}
+	_ = scorePermanentBad.Sign(signerSK)
+
+	events := []nostr.Event{scoreLate, scorePermanentBad, scoreEarly}
+	mockRelay := khatru.NewRelay()
+	mockRelay.QueryStored = func(_ context.Context, filter nostr.Filter) iter.Seq[nostr.Event] {
+		return func(yield func(nostr.Event) bool) {
+			for _, ev := range events {
+				if filter.Matches(ev) {
+					if !yield(ev) {
+						return
+					}
+				}
+			}
+		}
+	}
+	ts := httptest.NewServer(mockRelay)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	svc := NewService(&config.Config{BrainstormTimeout: 3 * time.Second}, nil, nil)
+	var failEarly atomic.Bool
+	failEarly.Store(true)
+	var earlyPersisted atomic.Int32
+	svc.persistFn = func(_ context.Context, ev nostr.Event, _ string) error {
+		if ev.ID == scorePermanentBad.ID {
+			return fmt.Errorf("%w: malformed assertion payload", reconcile.ErrPermanentRejection)
+		}
+		if ev.ID == scoreEarly.ID && failEarly.Load() {
+			return errors.New("simulated postgres write error")
+		}
+		if ev.ID == scoreEarly.ID {
+			earlyPersisted.Add(1)
+		}
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Pass 1: scoreEarly fails with retryable DB error -> sync must return error and NOT advance cursor past scoreEarly
+	if err := svc.syncNIP85Relay(ctx, wsURL, []nostr.PubKey{signerPK}, true); err == nil {
+		t.Fatalf("expected syncNIP85Relay to return error on retryable write failure")
+	}
+	svc.mu.RLock()
+	curAfterFail := svc.nip85Cursors[wsURL]
+	svc.mu.RUnlock()
+	if curAfterFail != 0 {
+		t.Fatalf("expected cursor to remain 0 after retryable persistence failure, got %d", curAfterFail)
+	}
+
+	// Pass 2: DB recovers -> scoreEarly is retried and stored, permanent bad event does not stall cursor, cursor advances to scoreLate
+	failEarly.Store(false)
+	if err := svc.syncNIP85Relay(ctx, wsURL, []nostr.PubKey{signerPK}, true); err != nil {
+		t.Fatalf("expected pass 2 to succeed after DB recovery, got %v", err)
+	}
+	if earlyPersisted.Load() != 1 {
+		t.Fatalf("expected scoreEarly to be retried and persisted on pass 2, got count=%d", earlyPersisted.Load())
+	}
+	svc.mu.RLock()
+	curAfterOK := svc.nip85Cursors[wsURL]
+	svc.mu.RUnlock()
+	if curAfterOK != int64(scoreLate.CreatedAt) {
+		t.Fatalf("expected cursor to advance to %d after clean pass, got %d", int64(scoreLate.CreatedAt), curAfterOK)
+	}
+}
+
+func TestHydrateMissingWoTAuthors_BoundedChunksAndFairRotationAfterNegCacheExpiry(t *testing.T) {
+	signerSK := nostr.Generate()
+	signerPK := nostr.GetPublicKey(signerSK)
+	now := nostr.Now()
+
+	a0 := nostr.GetPublicKey(nostr.Generate()).Hex() // miss
+	a1 := nostr.GetPublicKey(nostr.Generate()).Hex() // miss
+	a2 := nostr.GetPublicKey(nostr.Generate()).Hex() // hit
+	a3 := nostr.GetPublicKey(nostr.Generate()).Hex() // hit
+
+	evA2 := nostr.Event{
+		PubKey:    signerPK,
+		CreatedAt: now - 20,
+		Kind:      domain.KindNIP85UserAssert,
+		Tags:      nostr.Tags{{"d", a2}, {"rank", "88"}},
+	}
+	_ = evA2.Sign(signerSK)
+	evA3 := nostr.Event{
+		PubKey:    signerPK,
+		CreatedAt: now - 15,
+		Kind:      domain.KindNIP85UserAssert,
+		Tags:      nostr.Tags{{"d", a3}, {"rank", "91"}},
+	}
+	_ = evA3.Sign(signerSK)
+
+	mockRelay := khatru.NewRelay()
+	mockRelay.QueryStored = func(_ context.Context, filter nostr.Filter) iter.Seq[nostr.Event] {
+		return func(yield func(nostr.Event) bool) {
+			for _, ev := range []nostr.Event{evA2, evA3} {
+				if filter.Matches(ev) {
+					if !yield(ev) {
+						return
+					}
+				}
+			}
+		}
+	}
+	ts := httptest.NewServer(mockRelay)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	cfg := &config.Config{
+		ConduitRootObserverPubkey: "9d92077c5e35af76f7b1cd84738000b7bafb43d20b0a26c18fe29fa838d27146",
+		BrainstormNIP85Relays:     []string{wsURL},
+		BrainstormTrustedSigners:  []string{signerPK.Hex()},
+		BrainstormTimeout:         3 * time.Second,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Part 1: Bounded multi-chunk hydration processes later hits in the same call
+	svcChunks := NewService(cfg, nil, nil)
+	svcChunks.wotHydrateChunkSize = 2
+	svcChunks.wotHydrateMaxPerCall = 4
+	candidates := []string{a0, a1, a2, a3}
+	missing := map[string]struct{}{a0: {}, a1: {}, a2: {}, a3: {}}
+	gotChunks := svcChunks.hydrateMissingWoTAuthors(ctx, candidates, missing, []nostr.PubKey{signerPK})
+	if len(gotChunks) != 2 {
+		t.Fatalf("expected multi-chunk hydration to find both later assertions [a2, a3], got %v", gotChunks)
+	}
+
+	// Part 2: Even when per-call cap < total missing authors AND negWoTCache expires between
+	// cache refreshes, fair rotation gives unattempted authors [a2, a3] a turn instead of retrying [a0, a1].
+	svcFair := NewService(cfg, nil, nil)
+	svcFair.wotHydrateChunkSize = 2
+	svcFair.wotHydrateMaxPerCall = 2
+
+	pass1 := svcFair.hydrateMissingWoTAuthors(ctx, candidates, missing, []nostr.PubKey{signerPK})
+	if len(pass1) != 0 {
+		t.Fatalf("expected pass 1 (a0, a1 misses) to hydrate 0 authors, got %v", pass1)
+	}
+
+	// Simulate 15-minute cache refresh after 3-minute negWoTCache expiry
+	svcFair.mu.Lock()
+	svcFair.negWoTCache = make(map[string]time.Time)
+	svcFair.mu.Unlock()
+
+	pass2 := svcFair.hydrateMissingWoTAuthors(ctx, candidates, missing, []nostr.PubKey{signerPK})
+	if len(pass2) != 2 {
+		t.Fatalf("expected pass 2 after negWoTCache expiry to hydrate later authors [a2, a3] instead of starving them, got %v", pass2)
 	}
 }

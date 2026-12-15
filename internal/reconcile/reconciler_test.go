@@ -80,3 +80,37 @@ func TestHelpersAndNilSafety(t *testing.T) {
 		t.Fatalf("expected '{}' fallback for unmarshalable value, got %s", got)
 	}
 }
+
+func TestResolveListingShippableDestinations_CalculatedPolicyVsFlatRate(t *testing.T) {
+	// 1. Country-limited calculated policy (projected US only) must NOT become worldwide
+	usOnly, _, _ := resolveListingShippableDestinations([]resolvedShippingOptionRow{
+		{service: "standard", countries: []string{"US"}, constraints: []byte(`{"pricing_mode":"calculated","destination_scope":"countries","conduit_shipping_policy":["2","{}"]}`)},
+	})
+	if len(usOnly) != 1 || usOnly[0] != "US" {
+		t.Fatalf("expected US-only calculated policy to resolve to [US], got %v", usOnly)
+	}
+
+	// 2. Calculated policy with unresolved destinations must resolve to [__NONE__], NOT worldwide
+	unresolved, _, _ := resolveListingShippableDestinations([]resolvedShippingOptionRow{
+		{service: "standard", countries: nil, constraints: []byte(`{"pricing_mode":"calculated","destination_scope":"unresolved","conduit_shipping_policy":["2","{}"]}`)},
+	})
+	if len(unresolved) != 1 || unresolved[0] != "__NONE__" {
+		t.Fatalf("expected unresolved calculated policy to resolve to [__NONE__], got %v", unresolved)
+	}
+
+	// 3. Explicitly worldwide calculated policy resolves to [*]
+	worldwide, _, _ := resolveListingShippableDestinations([]resolvedShippingOptionRow{
+		{service: "standard", countries: []string{"US"}, constraints: []byte(`{"pricing_mode":"calculated","destination_scope":"worldwide","conduit_shipping_policy":["2","{}"]}`)},
+	})
+	if len(worldwide) != 1 || worldwide[0] != "*" {
+		t.Fatalf("expected explicit worldwide policy to resolve to [*], got %v", worldwide)
+	}
+
+	// 4. Countryless flat-rate option (no policy) preserves existing worldwide [*] behavior
+	flatWorldwide, _, _ := resolveListingShippableDestinations([]resolvedShippingOptionRow{
+		{service: "standard", countries: nil, constraints: []byte(`{}`)},
+	})
+	if len(flatWorldwide) != 1 || flatWorldwide[0] != "*" {
+		t.Fatalf("expected countryless flat-rate shipping option to preserve [*], got %v", flatWorldwide)
+	}
+}

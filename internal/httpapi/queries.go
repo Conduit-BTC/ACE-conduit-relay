@@ -130,6 +130,52 @@ func (d *Dependencies) queryWeightedMerchants(ctx context.Context, country strin
 	return scanMerchantCards(rows)
 }
 
+func (d *Dependencies) hydrateCategoryProducts(
+	ctx context.Context,
+	candidateCoords []string,
+	qFilter string,
+	country string,
+	minWoT float64,
+	limit int,
+) []map[string]any {
+	if d.DB == nil || len(candidateCoords) == 0 {
+		return []map[string]any{}
+	}
+	q := security.SanitizeSearchQuery(qFilter, 256)
+	if q == "" {
+		return d.hydrateProductsWithFoundationRules(ctx, candidateCoords, "", "", country, minWoT, limit)
+	}
+	qLike := "%" + security.EscapeILIKE(q) + "%"
+	rows, err := d.DB.Query(ctx, `
+		SELECT ml.coordinate, ml.event_id, ml.pubkey, ml.d_tag, ml.title, ml.summary,
+		       ml.price_amount, ml.price_currency, ml.image_urls,
+		       ml.product_shopping_ready, p.merchant_shopping_ready,
+		       COALESCE(p.display_name, p.name, ''), p.wot_score
+		FROM public.marketplace_listings ml
+		JOIN public.profiles p ON p.pubkey = ml.pubkey
+		WHERE `+db.EligibleListingWhereSQL("$1", "$3")+`
+		  AND ml.coordinate = ANY($2::text[])
+		  AND (
+		      ml.search_tsv @@ websearch_to_tsquery('english', $4)
+		      OR ml.title ILIKE $5 ESCAPE '\'
+		      OR ml.summary ILIKE $5 ESCAPE '\'
+		      OR ml.content ILIKE $5 ESCAPE '\'
+		      OR EXISTS (SELECT 1 FROM unnest(ml.categories) AS cat WHERE cat ILIKE $5 ESCAPE '\')
+		  )
+		ORDER BY
+		  (p.merchant_shopping_ready AND ml.product_shopping_ready) DESC,
+		  COALESCE(array_position($2::text[], ml.coordinate), 999999) ASC,
+		  p.wot_score DESC,
+		  ml.event_created_at DESC
+		LIMIT $6`,
+		minWoT, nonNilStrs(candidateCoords), country, q, qLike, limit)
+	if err != nil {
+		return []map[string]any{}
+	}
+	defer rows.Close()
+	return scanProductCards(rows)
+}
+
 func (d *Dependencies) hydrateProductsWithFoundationRules(
 	ctx context.Context,
 	orderedCoords []string,

@@ -39,7 +39,6 @@ var acceptedMarketplaceKindInfos = []MarketplaceKindInfo{
 	{Kind: int(domain.KindNIP47Request), Name: "Wallet Connect request", Description: "NIP-47 Nostr Wallet Connect request"},
 	{Kind: int(domain.KindNIP47Response), Name: "Wallet Connect response", Description: "NIP-47 Nostr Wallet Connect response"},
 	{Kind: int(domain.KindNIP46Bunker), Name: "Remote signer", Description: "NIP-46 remote signer message"},
-	{Kind: int(domain.KindBlossomAuth), Name: "Blossom upload auth", Description: "BUD-01/02 Blossom media upload authorization"},
 	{Kind: int(domain.KindCtxVMEphemeral), Name: "ContextVM transport", Description: "CEP-8 ephemeral MCP JSON-RPC transport"},
 	{Kind: int(domain.KindAppData), Name: "App data", Description: "NIP-78 merchant and shopper app settings"},
 	{Kind: int(domain.KindNIP85UserAssert), Name: "WoT assertion", Description: "NIP-85 assertion; trusted Brainstorm signers only"},

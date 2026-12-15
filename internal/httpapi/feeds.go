@@ -220,24 +220,15 @@ func (d *Dependencies) handleCategoryFeed(w http.ResponseWriter, r *http.Request
 	}
 
 	source := "category_preloaded_cache"
-	if (len(cachedCoords) == 0 || qFilter != "") && d.BS != nil {
-		effectiveQuery := bsQuery
-		if qFilter != "" {
-			effectiveQuery = bsQuery + " " + qFilter
-		}
-		if searchRes, sErr := d.BS.Search(r.Context(), brainstorm.SearchRequest{
-			Scope:   "category",
-			Query:   effectiveQuery,
-			Country: loc.Country,
-			MinWoT:  minWoT,
-			Limit:   limit,
-		}); sErr == nil {
-			cachedCoords = searchRes.Coordinates
-			source = searchRes.Source
+	if len(cachedCoords) == 0 && d.BS != nil {
+		coords, resolvedSource := d.BS.ResolveCategoryCoordinates(r.Context(), bsQuery)
+		cachedCoords = coords
+		if resolvedSource != "" {
+			source = resolvedSource
 		}
 	}
 
-	products := d.hydrateProductsWithFoundationRules(r.Context(), cachedCoords, "", "", loc.Country, minWoT, limit)
+	products := d.hydrateCategoryProducts(r.Context(), cachedCoords, qFilter, loc.Country, minWoT, limit)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"slug":                        slug,
 		"display_name":                displayName,

@@ -158,9 +158,9 @@ func NewKhatruRelay(
 	}
 
 	// Prevent live broadcast leakage of NIP-59 gift wraps (`kind: 1059`), private DMs/order messages,
-	// NIP-42 auth events (`kind: 22242`), and enforce `NIP42_AUTH_MODE=all`.
+	// auth credential events (`kind: 22242` NIP-42, `kind: 24242` Blossom), and enforce `NIP42_AUTH_MODE=all`.
 	rl.PreventBroadcast = func(ws *khatru.WebSocket, _ nostr.Filter, ev nostr.Event) bool {
-		if ev.Kind == domain.KindRelayAuth {
+		if ev.Kind == domain.KindRelayAuth || ev.Kind == domain.KindBlossomAuth {
 			return true
 		}
 		if cfg.NIP42AuthEnabled && cfg.NIP42AuthMode == "all" && len(ws.AuthedPublicKeys) == 0 {
@@ -515,6 +515,11 @@ func isPrivateDirectMessageKind(k nostr.Kind) bool {
 }
 
 func checkWSReadAuth(ctx context.Context, cfg *config.Config, filter nostr.Filter) (bool, string) {
+	for _, k := range filter.Kinds {
+		if k == domain.KindRelayAuth || k == domain.KindBlossomAuth {
+			return true, "restricted: authentication credential kinds cannot be queried"
+		}
+	}
 	if !cfg.NIP42AuthEnabled {
 		return false, ""
 	}

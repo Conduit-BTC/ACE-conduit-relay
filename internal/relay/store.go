@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"fiatjaf.com/nostr"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/reconcile"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -90,7 +91,9 @@ func (s *PostgresStore) CountEvents(ctx context.Context, filter nostr.Filter) (u
 }
 
 func buildFilterSQL(selectClause string, filter nostr.Filter, includeOrderAndLimit bool) (string, []any) {
-	var clauses []string
+	clauses := []string{
+		fmt.Sprintf("kind NOT IN (%d, %d)", int(domain.KindRelayAuth), int(domain.KindBlossomAuth)),
+	}
 	var args []any
 	nextArg := func(v any) string {
 		args = append(args, v)

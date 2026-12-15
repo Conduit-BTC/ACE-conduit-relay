@@ -283,6 +283,68 @@ func TestParserHardening_FirstDTagDuplicateBoothSKUAndNumericBounds(t *testing.T
 		t.Fatalf("unexpected explicit free flat shipping: %+v", parsedFreeFlat)
 	}
 
+	// 5b. Policy-only US domestic shipping WITHOUT a separate country tag must project ["US"], NOT worldwide
+	jsonOnlyUSPolicy := nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Now(),
+		Kind:      KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "us-only-policy"},
+			{"title", "US Domestic Weight Table"},
+			{"conduit_shipping_policy", "2", `{"version":2,"originCountry":"US","currency":"SATS","domestic":{"rules":[{"country":"US","bands":[{"maxWeightGrams":5000,"priceMinor":5000}]}]}}`},
+		},
+	}
+	_ = jsonOnlyUSPolicy.Sign(sk)
+	parsedUSOnly, err := ParseShippingOption(jsonOnlyUSPolicy)
+	if err != nil {
+		t.Fatalf("expected US-only JSON policy to parse, got %v", err)
+	}
+	if len(parsedUSOnly.Countries) != 1 || parsedUSOnly.Countries[0] != "US" || parsedUSOnly.Constraints["destination_scope"] != "countries" {
+		t.Fatalf("expected US-only JSON policy to project Countries=[US] and destination_scope=countries, got countries=%v scope=%v",
+			parsedUSOnly.Countries, parsedUSOnly.Constraints["destination_scope"])
+	}
+
+	// 5c. Policy with explicit international fallback marks destination_scope=worldwide
+	worldwidePolicy := nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Now(),
+		Kind:      KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "worldwide-policy"},
+			{"title", "Global Weight Table"},
+			{"conduit_shipping_policy", "2", `{"version":2,"originCountry":"US","currency":"SATS","domestic":{"rules":[{"country":"US","bands":[{"maxWeightGrams":5000,"priceMinor":5000}]}]},"international":{"enabled":true,"fallback":{"enabled":true,"bands":[{"maxWeightGrams":5000,"priceMinor":20000}]}}}`},
+		},
+	}
+	_ = worldwidePolicy.Sign(sk)
+	parsedWW, err := ParseShippingOption(worldwidePolicy)
+	if err != nil {
+		t.Fatalf("expected worldwide JSON policy to parse, got %v", err)
+	}
+	if parsedWW.Constraints["destination_scope"] != "worldwide" {
+		t.Fatalf("expected worldwide policy destination_scope=worldwide, got %v", parsedWW.Constraints["destination_scope"])
+	}
+
+	// 5d. Policy without any destination rules marks destination_scope=unresolved (not worldwide)
+	emptyDestPolicy := nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Now(),
+		Kind:      KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "empty-dest-policy"},
+			{"title", "Draft Weight Table"},
+			{"conduit_shipping_policy", "2", `{"version":2,"currency":"SATS"}`},
+		},
+	}
+	_ = emptyDestPolicy.Sign(sk)
+	parsedEmptyDest, err := ParseShippingOption(emptyDestPolicy)
+	if err != nil {
+		t.Fatalf("expected empty-destination JSON policy to parse, got %v", err)
+	}
+	if len(parsedEmptyDest.Countries) != 0 || parsedEmptyDest.Constraints["destination_scope"] != "unresolved" {
+		t.Fatalf("expected empty-destination policy to have destination_scope=unresolved, got countries=%v scope=%v",
+			parsedEmptyDest.Countries, parsedEmptyDest.Constraints["destination_scope"])
+	}
+
 	badPolicyShipEv := nostr.Event{
 		PubKey:    pk,
 		CreatedAt: nostr.Now(),

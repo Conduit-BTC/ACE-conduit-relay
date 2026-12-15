@@ -188,7 +188,7 @@ var docsTemplate = template.Must(template.New("docs").Funcs(template.FuncMap{
           <tr><td>NIP-01</td><td>Standard <code>EVENT</code>, <code>REQ</code>, <code>CLOSE</code>, <code>EOSE</code>, and <code>NOTICE</code> relay flow with marketplace write admission.</td></tr>
           <tr><td>NIP-09</td><td>Author-only event deletion.</td></tr>
           <tr><td>NIP-11</td><td>Relay metadata document at the WebSocket origin.</td></tr>
-          <tr><td>NIP-42</td><td>{{if .NIP42Enabled}}Enabled in <code>{{.NIP42Mode}}</code> mode. AUTH events (<code>kind: 22242</code>) must use the exact canonical relay URL <code>{{.RelayServiceURL}}</code> and are accepted only via WebSocket <code>AUTH</code> (rejected as ordinary <code>EVENT</code> writes).{{else}}Disabled by relay configuration.{{end}}</td></tr>
+          <tr><td>NIP-42</td><td>{{if .NIP42Enabled}}Enabled in <code>{{.NIP42Mode}}</code> mode. AUTH events (<code>kind: 22242</code>) must use the exact canonical relay URL <code>{{.RelayServiceURL}}</code> and are accepted only via WebSocket <code>AUTH</code> (rejected as ordinary <code>EVENT</code> writes alongside Blossom HTTP auth <code>kind: 24242</code>).{{else}}Disabled by relay configuration.{{end}}</td></tr>
           <tr><td>NIP-45</td><td>Event <code>COUNT</code> support with read-authentication and filter bounds.</td></tr>
           <tr><td>NIP-47</td><td>Nostr Wallet Connect info (<code>kind: 13194</code>), request (<code>kind: 23194</code>), and reply (<code>kind: 23195</code>) transport events are accepted when validly signed.</td></tr>
           <tr><td>NIP-50</td><td>Search filters use the Brainstorm/cache/PostgreSQL pipeline. <code>observer:me</code> is available after NIP-42 authentication.</td></tr>
