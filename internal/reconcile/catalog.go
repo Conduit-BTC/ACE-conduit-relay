@@ -80,7 +80,11 @@ func (r *Reconciler) refreshMerchantShippingDerivedState(ctx context.Context, me
 	_, _ = r.db.Exec(ctx, `
 		UPDATE public.profiles p
 		SET has_shipping_or_pickup = (
-		        EXISTS (SELECT 1 FROM public.shipping_options s WHERE s.pubkey = p.pubkey)
+		        EXISTS (
+		            SELECT 1 FROM public.shipping_options s
+		            WHERE s.pubkey = p.pubkey
+		              AND (s.service = 'pickup' OR COALESCE(s.constraints_json->>'destination_scope', '') <> 'unresolved')
+		        )
 		        OR cardinality(p.supported_fulfillment) > 0
 		    ),
 		    service_areas = COALESCE((
@@ -91,13 +95,18 @@ func (r *Reconciler) refreshMerchantShippingDerivedState(ctx context.Context, me
 		            SELECT unnest(s.countries) AS area
 		            FROM public.shipping_options s
 		            WHERE s.pubkey = p.pubkey
+		              AND COALESCE(s.constraints_json->>'destination_scope', '') NOT IN ('worldwide', 'international_only', 'unresolved')
 		        ) combined
 		        WHERE area <> ''
 		    ), '{}'::text[]),
 		    readiness_score = LEAST(1.0,
 		        (CASE WHEN p.has_complete_profile THEN 0.4 ELSE 0.0 END) +
 		        (CASE WHEN p.has_valid_lud16 THEN 0.3 ELSE 0.0 END) +
-		        (CASE WHEN EXISTS (SELECT 1 FROM public.shipping_options s WHERE s.pubkey = p.pubkey) OR cardinality(p.supported_fulfillment) > 0 THEN 0.3 ELSE 0.0 END)
+		        (CASE WHEN EXISTS (
+		            SELECT 1 FROM public.shipping_options s
+		            WHERE s.pubkey = p.pubkey
+		              AND (s.service = 'pickup' OR COALESCE(s.constraints_json->>'destination_scope', '') <> 'unresolved')
+		        ) OR cardinality(p.supported_fulfillment) > 0 THEN 0.3 ELSE 0.0 END)
 		    )
 		WHERE p.pubkey = $1`, merchantPubkey)
 
@@ -214,6 +223,8 @@ func (r *Reconciler) refreshMerchantShippingDerivedState(ctx context.Context, me
 		                SELECT 1
 		                FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
 		                JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
+		                WHERE so.service = 'pickup'
+		                   OR COALESCE(so.constraints_json->>'destination_scope', '') <> 'unresolved'
 		            )
 		        )
 		    ),
@@ -229,6 +240,8 @@ func (r *Reconciler) refreshMerchantShippingDerivedState(ctx context.Context, me
 		                    SELECT 1
 		                    FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
 		                    JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
+		                    WHERE so.service = 'pickup'
+		                       OR COALESCE(so.constraints_json->>'destination_scope', '') <> 'unresolved'
 		                )
 		            )
 		        ) THEN 0.30 ELSE 0.0 END)
@@ -342,6 +355,13 @@ func resolveListingShippableDestinations(options []resolvedShippingOptionRow) ([
 	return shipCountries, shipRegions, supportsPickup
 }
 
+func hasUsableFulfillmentCoverage(location string, shipCountries []string, supportsPickup bool) bool {
+	if strings.TrimSpace(location) != "" || supportsPickup {
+		return true
+	}
+	return len(shipCountries) > 0 && shipCountries[0] != "__NONE__"
+}
+
 func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, originRelay string) error {
 	pl, err := domain.ParseProductListing(ev)
 	if err != nil {
@@ -383,8 +403,7 @@ func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, origi
 		shipCountries, shipRegions, supportsPickup = resolveListingShippableDestinations(matched)
 
 		hasSizeOrWeight := pl.WeightValue != nil || strings.TrimSpace(pl.Dimensions) != ""
-		hasResolvedShippingOrLocation := strings.TrimSpace(pl.Location) != "" || len(matched) > 0
-		hasValidFulfillment = hasSizeOrWeight && hasResolvedShippingOrLocation
+		hasValidFulfillment = hasSizeOrWeight && hasUsableFulfillmentCoverage(pl.Location, shipCountries, supportsPickup)
 	}
 
 	readinessScore := 0.25

@@ -50,28 +50,34 @@ type relayHealth struct {
 }
 
 type nip85BackfillState struct {
-	windowSinceTS int64
-	windowMaxTS   int64
-	nextUntil     nostr.Timestamp
-	nextLimit     int
+	windowSinceTS   int64
+	windowMaxTS     int64
+	nextUntil       nostr.Timestamp
+	nextLimit       int
+	tieTS           int64
+	tieAuthorIdx    int
+	completedWindow bool
 }
 
 type Service struct {
-	cfg                 *config.Config
-	db                  *pgxpool.Pool
-	reconciler          *reconcile.Reconciler
-	mu                  sync.RWMutex
-	breaker             map[string]*relayHealth
-	negWoTCache         map[string]time.Time
-	wotAttemptedAt      map[string]time.Time
-	nip85Cursors        map[string]int64
-	nip85Backfills      map[string]*nip85BackfillState
-	nip85PageLimit      int
-	nip85MaxPages       int
+	cfg                  *config.Config
+	db                   *pgxpool.Pool
+	reconciler           *reconcile.Reconciler
+	mu                   sync.RWMutex
+	breaker              map[string]*relayHealth
+	negWoTCache          map[string]time.Time
+	wotAttemptedAt       map[string]time.Time
+	nip85Cursors         map[string]int64
+	nip85Backfills       map[string]*nip85BackfillState
+	nip85PageLimit       int
+	nip85MaxPages        int
+	nip85MaxTieLimit     int
 	wotHydrateChunkSize  int
 	wotHydrateMaxPerCall int
 	categorySearchBudget time.Duration
 	persistFn            func(ctx context.Context, ev nostr.Event, originRelay string) error
+	loadCursorFn         func(ctx context.Context, relayURL string) (int64, error)
+	saveCursorFn         func(ctx context.Context, relayURL, role string, maxTS int64) error
 }
 
 const (
@@ -592,18 +598,86 @@ func (s *Service) effectiveNIP85MaxPages() int {
 	return maxNIP85SyncPages
 }
 
-func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers []nostr.PubKey, useMemoryCursor bool) error {
-	var sinceTS int64
+func (s *Service) effectiveNIP85MaxTieLimit() int {
+	if s != nil && s.nip85MaxTieLimit > 0 {
+		return s.nip85MaxTieLimit
+	}
+	return maxNIP85TiePageLimit
+}
+
+func (s *Service) loadNIP85Cursor(ctx context.Context, relayURL string, useMemoryCursor bool) int64 {
 	if useMemoryCursor {
 		s.mu.RLock()
-		sinceTS = s.nip85Cursors[relayURL]
+		cur := s.nip85Cursors[relayURL]
 		s.mu.RUnlock()
-	} else if s.db != nil {
-		_ = s.db.QueryRow(ctx, `SELECT COALESCE(last_cursor_ts, 0) FROM public.relay_sync_state WHERE relay_url = $1`, relayURL).Scan(&sinceTS)
+		return cur
 	}
+	if s.loadCursorFn != nil {
+		cCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		cur, err := s.loadCursorFn(cCtx, relayURL)
+		cancel()
+		if err == nil {
+			return cur
+		}
+		return 0
+	}
+	if s.db != nil {
+		var sinceTS int64
+		cCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = s.db.QueryRow(cCtx, `SELECT COALESCE(last_cursor_ts, 0) FROM public.relay_sync_state WHERE relay_url = $1`, relayURL).Scan(&sinceTS)
+		cancel()
+		return sinceTS
+	}
+	return 0
+}
+
+func (s *Service) commitNIP85Cursor(ctx context.Context, relayURL string, sinceTS, maxTS int64, useMemoryCursor bool) error {
+	if useMemoryCursor {
+		s.mu.Lock()
+		if maxTS > s.nip85Cursors[relayURL] {
+			s.nip85Cursors[relayURL] = maxTS
+		}
+		delete(s.nip85Backfills, relayURL)
+		s.mu.Unlock()
+		return nil
+	}
+	if maxTS > sinceTS && (s.db != nil || s.saveCursorFn != nil) {
+		if err := s.saveSyncCursor(ctx, relayURL, "nip85", maxTS); err != nil {
+			// Retain a completed-window checkpoint so the next pass commits maxTS without replaying the backfill.
+			s.mu.Lock()
+			if s.nip85Backfills == nil {
+				s.nip85Backfills = make(map[string]*nip85BackfillState)
+			}
+			s.nip85Backfills[relayURL] = &nip85BackfillState{
+				windowSinceTS:   sinceTS,
+				windowMaxTS:     maxTS,
+				completedWindow: true,
+			}
+			s.mu.Unlock()
+			return err
+		}
+	}
+	s.mu.Lock()
+	delete(s.nip85Backfills, relayURL)
+	s.mu.Unlock()
+	return nil
+}
+
+type nip85PullProgress struct {
+	highestTS    int64
+	nextUntil    nostr.Timestamp
+	nextLimit    int
+	tieTS        int64
+	tieAuthorIdx int
+	complete     bool
+}
+
+func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers []nostr.PubKey, useMemoryCursor bool) error {
+	sinceTS := s.loadNIP85Cursor(ctx, relayURL, useMemoryCursor)
 
 	baseLimit := s.effectiveNIP85PageLimit()
 	maxPages := s.effectiveNIP85MaxPages()
+	maxTieLimit := s.effectiveNIP85MaxTieLimit()
 
 	var cp *nip85BackfillState
 	s.mu.RLock()
@@ -613,51 +687,91 @@ func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers [
 	}
 	s.mu.RUnlock()
 
+	// If a previous pass finished reconciling the entire backfill window and only failed to save the cursor,
+	// commit that pending cursor first before running incremental forward sync.
+	if cp != nil && cp.completedWindow {
+		if err := s.commitNIP85Cursor(ctx, relayURL, sinceTS, cp.windowMaxTS, useMemoryCursor); err != nil {
+			return err
+		}
+		sinceTS = cp.windowMaxTS
+		cp = nil
+	}
+
 	startFilter := buildNIP85SyncFilter(signers, sinceTS)
 	startFilter.Limit = baseLimit
 	windowMaxTS := sinceTS
+	initTieTS := int64(0)
+	initTieAuthor := 0
+
 	if cp != nil {
+		if cp.windowMaxTS > windowMaxTS {
+			windowMaxTS = cp.windowMaxTS
+		}
+		// While an older backfill checkpoint is active, pull any newly published assertions above windowMaxTS
+		// so fresh trust updates are never starved behind historical pagination.
+		if windowMaxTS > 0 && ctx.Err() == nil {
+			headFilter := nostr.Filter{
+				Kinds:   []nostr.Kind{domain.KindNIP85UserAssert},
+				Authors: signers,
+				Since:   nostr.Timestamp(windowMaxTS),
+				Limit:   baseLimit,
+			}
+			_, headProg, headErr := s.pullNIP85PagesWithShards(ctx, relayURL, signers, headFilter, baseLimit, windowMaxTS, 0, 0, 1, maxTieLimit)
+			if headErr == nil && headProg.complete && headProg.highestTS > windowMaxTS {
+				windowMaxTS = headProg.highestTS
+			}
+		}
+
 		startFilter.Until = cp.nextUntil
 		if cp.nextLimit > 0 {
 			startFilter.Limit = cp.nextLimit
 		}
-		if cp.windowMaxTS > windowMaxTS {
-			windowMaxTS = cp.windowMaxTS
-		}
+		initTieTS = cp.tieTS
+		initTieAuthor = cp.tieAuthorIdx
 	}
 
-	_, maxTS, nextUntil, nextLimit, complete, err := s.pullNIP85Pages(ctx, relayURL, startFilter, baseLimit, windowMaxTS, maxPages, maxNIP85TiePageLimit)
-	if !complete && nextUntil > 0 {
+	_, prog, err := s.pullNIP85PagesWithShards(ctx, relayURL, signers, startFilter, baseLimit, windowMaxTS, initTieTS, initTieAuthor, maxPages, maxTieLimit)
+	if !prog.complete && (prog.nextUntil > 0 || prog.tieTS > 0) {
 		s.mu.Lock()
 		if s.nip85Backfills == nil {
 			s.nip85Backfills = make(map[string]*nip85BackfillState)
 		}
 		s.nip85Backfills[relayURL] = &nip85BackfillState{
 			windowSinceTS: sinceTS,
-			windowMaxTS:   maxTS,
-			nextUntil:     nextUntil,
-			nextLimit:     nextLimit,
+			windowMaxTS:   prog.highestTS,
+			nextUntil:     prog.nextUntil,
+			nextLimit:     prog.nextLimit,
+			tieTS:         prog.tieTS,
+			tieAuthorIdx:  prog.tieAuthorIdx,
 		}
 		s.mu.Unlock()
 	}
 	if err != nil {
 		return err
 	}
-	if complete {
-		s.mu.Lock()
-		delete(s.nip85Backfills, relayURL)
-		if useMemoryCursor && maxTS > s.nip85Cursors[relayURL] {
-			s.nip85Cursors[relayURL] = maxTS
-		}
-		s.mu.Unlock()
-		if !useMemoryCursor && s.db != nil && maxTS > sinceTS {
-			s.saveSyncCursor(ctx, relayURL, "nip85", maxTS)
-		}
+	if prog.complete {
+		return s.commitNIP85Cursor(ctx, relayURL, sinceTS, prog.highestTS, useMemoryCursor)
 	}
 	return nil
 }
 
 func (s *Service) pullNIP85Pages(ctx context.Context, relayURL string, startFilter nostr.Filter, baseLimit int, windowMaxTS int64, maxPages, maxTieLimit int) ([]nostr.Event, int64, nostr.Timestamp, int, bool, error) {
+	evs, prog, err := s.pullNIP85PagesWithShards(ctx, relayURL, startFilter.Authors, startFilter, baseLimit, windowMaxTS, 0, 0, maxPages, maxTieLimit)
+	return evs, prog.highestTS, prog.nextUntil, prog.nextLimit, prog.complete, err
+}
+
+func (s *Service) pullNIP85PagesWithShards(
+	ctx context.Context,
+	relayURL string,
+	signers []nostr.PubKey,
+	startFilter nostr.Filter,
+	baseLimit int,
+	windowMaxTS int64,
+	initTieTS int64,
+	initTieAuthor int,
+	maxPages int,
+	maxTieLimit int,
+) ([]nostr.Event, nip85PullProgress, error) {
 	if baseLimit <= 0 {
 		baseLimit = defaultNIP85SyncPageLimit
 	}
@@ -670,14 +784,27 @@ func (s *Service) pullNIP85Pages(ctx context.Context, relayURL string, startFilt
 	if maxTieLimit < baseLimit {
 		maxTieLimit = baseLimit
 	}
+	if len(signers) == 0 {
+		signers = startFilter.Authors
+	}
+
+	initProg := nip85PullProgress{
+		highestTS:    windowMaxTS,
+		nextUntil:    startFilter.Until,
+		nextLimit:    startFilter.Limit,
+		tieTS:        initTieTS,
+		tieAuthorIdx: initTieAuthor,
+	}
 
 	relay, err := nostr.RelayConnect(ctx, relayURL, nostr.RelayOptions{})
 	if err != nil {
-		return nil, windowMaxTS, startFilter.Until, startFilter.Limit, false, err
+		return nil, initProg, err
 	}
 	defer relay.Close()
 
 	filter := startFilter
+	tieTS := initTieTS
+	tieAuthorIdx := initTieAuthor
 	seenIDs := make(map[nostr.ID]struct{})
 	var toReconcile []nostr.Event
 	highestTS := windowMaxTS
@@ -685,6 +812,80 @@ func (s *Service) pullNIP85Pages(ctx context.Context, relayURL string, startFilt
 	var pullErr error
 
 	for page := 0; page < maxPages; page++ {
+		if tieTS > 0 {
+			if len(signers) == 0 || tieAuthorIdx >= len(signers) {
+				prevTie := tieTS
+				tieTS = 0
+				tieAuthorIdx = 0
+				if prevTie <= 1 || (startFilter.Since > 0 && prevTie-1 < int64(startFilter.Since)) {
+					complete = true
+					break
+				}
+				filter.Until = nostr.Timestamp(prevTie - 1)
+				filter.Limit = baseLimit
+				page--
+				continue
+			}
+
+			// Saturated timestamp shard: drain all assertions for signers[tieAuthorIdx] at exact second tieTS
+			// (Limit: 0 omits client limit so all assertions for this author at tieTS stream before EOSE).
+			shardFilter := nostr.Filter{
+				Kinds:   startFilter.Kinds,
+				Authors: []nostr.PubKey{signers[tieAuthorIdx]},
+				Since:   nostr.Timestamp(tieTS),
+				Until:   nostr.Timestamp(tieTS),
+			}
+			sub, sErr := relay.Subscribe(ctx, shardFilter, nostr.SubscriptionOptions{})
+			if sErr != nil {
+				pullErr = sErr
+				break
+			}
+			shardErr := error(nil)
+		ShardLoop:
+			for {
+				select {
+				case <-ctx.Done():
+					shardErr = ctx.Err()
+					break ShardLoop
+				case <-sub.EndOfStoredEvents:
+					break ShardLoop
+				case ev, ok := <-sub.Events:
+					if !ok {
+						shardErr = fmt.Errorf("relay %s closed before end of stored events", relayURL)
+						break ShardLoop
+					}
+					ts := int64(ev.CreatedAt)
+					if ev.CheckID() && ev.VerifySignature() {
+						if ts > highestTS {
+							highestTS = ts
+						}
+						if _, dup := seenIDs[ev.ID]; !dup {
+							seenIDs[ev.ID] = struct{}{}
+							toReconcile = append(toReconcile, ev)
+						}
+					}
+				}
+			}
+			sub.Unsub()
+			if shardErr != nil {
+				pullErr = shardErr
+				break
+			}
+			tieAuthorIdx++
+			if tieAuthorIdx >= len(signers) {
+				prevTie := tieTS
+				tieTS = 0
+				tieAuthorIdx = 0
+				if prevTie <= 1 || (startFilter.Since > 0 && prevTie-1 < int64(startFilter.Since)) {
+					complete = true
+					break
+				}
+				filter.Until = nostr.Timestamp(prevTie - 1)
+				filter.Limit = baseLimit
+			}
+			continue
+		}
+
 		sub, err := relay.Subscribe(ctx, filter, nostr.SubscriptionOptions{})
 		if err != nil {
 			pullErr = err
@@ -755,11 +956,13 @@ func (s *Service) pullNIP85Pages(ctx context.Context, relayURL string, startFilt
 			filter.Until = nostr.Timestamp(pageMinTS)
 			filter.Limit = baseLimit
 		} else {
-			// Every event in the page shared the exact same CreatedAt timestamp; widen Limit
-			// so all tied events at pageMinTS are retrieved without skipping any.
+			// Every event in the page shared the exact same CreatedAt timestamp; widen Limit up to maxTieLimit,
+			// then partition the saturated second across per-author exact-second shards so sync never stalls.
 			if filter.Limit >= maxTieLimit {
-				pullErr = fmt.Errorf("nip85 sync timestamp tie at %d exceeded limit %d on %s", pageMinTS, maxTieLimit, relayURL)
-				break
+				tieTS = pageMinTS
+				tieAuthorIdx = 0
+				filter.Until = nostr.Timestamp(pageMinTS)
+				continue
 			}
 			nextLimit := filter.Limit * 2
 			if nextLimit > maxTieLimit {
@@ -783,10 +986,17 @@ func (s *Service) pullNIP85Pages(ctx context.Context, relayURL string, startFilt
 	}
 	if writeErr != nil {
 		// Do not advance the forward cursor or skip past failed events in the backfill checkpoint.
-		return toReconcile, windowMaxTS, startFilter.Until, startFilter.Limit, false, writeErr
+		return toReconcile, initProg, writeErr
 	}
 
-	return toReconcile, highestTS, filter.Until, filter.Limit, complete, pullErr
+	return toReconcile, nip85PullProgress{
+		highestTS:    highestTS,
+		nextUntil:    filter.Until,
+		nextLimit:    filter.Limit,
+		tieTS:        tieTS,
+		tieAuthorIdx: tieAuthorIdx,
+		complete:     complete,
+	}, pullErr
 }
 
 func (s *Service) syncSearchRelay(ctx context.Context, relayURL string) error {
@@ -800,18 +1010,27 @@ func (s *Service) syncSearchRelay(ctx context.Context, relayURL string) error {
 		return err
 	}
 	if s.db != nil && maxTS > sinceTS {
-		s.saveSyncCursor(ctx, relayURL, "search", maxTS)
+		return s.saveSyncCursor(ctx, relayURL, "search", maxTS)
 	}
 	return nil
 }
 
-func (s *Service) saveSyncCursor(ctx context.Context, relayURL, role string, maxTS int64) {
-	_, _ = s.db.Exec(ctx, `
+func (s *Service) saveSyncCursor(ctx context.Context, relayURL, role string, maxTS int64) error {
+	cCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if s.saveCursorFn != nil {
+		return s.saveCursorFn(cCtx, relayURL, role, maxTS)
+	}
+	if s.db == nil {
+		return nil
+	}
+	_, err := s.db.Exec(cCtx, `
 		INSERT INTO public.relay_sync_state (relay_url, role, last_cursor_ts, updated_at)
 		VALUES ($1, $2, $3, NOW())
 		ON CONFLICT (relay_url) DO UPDATE SET
 			last_cursor_ts = GREATEST(public.relay_sync_state.last_cursor_ts, EXCLUDED.last_cursor_ts),
 			updated_at = NOW()`, relayURL, role, maxTS)
+	return err
 }
 
 func (s *Service) pullRelayFilter(ctx context.Context, relayURL string, filter nostr.Filter, sinceTS int64) (int64, error) {
@@ -1580,13 +1799,14 @@ func (s *Service) localPostgresFallback(ctx context.Context, req SearchRequest) 
 
 	if req.Scope == "all" || req.Scope == "merchants" {
 		rows, err := s.db.Query(ctx, `
-			SELECT pubkey, raw_kind0_event
-			FROM public.profiles
-			WHERE policy_status = 'allowed'
-			  AND wot_score >= $1
-			  AND ($2 = '' OR search_tsv @@ websearch_to_tsquery('english', $2) OR display_name ILIKE '%' || $4 || '%' ESCAPE '\' OR name ILIKE '%' || $4 || '%' ESCAPE '\')
-			ORDER BY merchant_shopping_ready DESC, wot_score DESC, readiness_score DESC
-			LIMIT $3`, req.MinWoT, q, req.Limit, qLike)
+			SELECT p.pubkey, p.raw_kind0_event
+			FROM public.profiles p
+			WHERE p.policy_status = 'allowed'
+			  AND p.wot_score >= $1
+			  AND ($2 = '' OR p.search_tsv @@ websearch_to_tsquery('english', $2) OR p.display_name ILIKE '%' || $4 || '%' ESCAPE '\' OR p.name ILIKE '%' || $4 || '%' ESCAPE '\')
+			  AND `+db.EligibleMerchantCountrySQL("$5")+`
+			ORDER BY p.merchant_shopping_ready DESC, p.wot_score DESC, p.readiness_score DESC
+			LIMIT $3`, req.MinWoT, q, req.Limit, qLike, strings.ToUpper(req.Country))
 		if err == nil {
 			for rows.Next() {
 				var pk string

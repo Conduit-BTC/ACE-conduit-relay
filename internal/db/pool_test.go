@@ -36,4 +36,17 @@ func TestEligibleListingWhereSQL(t *testing.T) {
 			t.Errorf("EligibleListingWhereSQL missing expected clause %q in:\n%s", frag, sql)
 		}
 	}
+
+	merchSQL := EligibleMerchantCountrySQL("$2")
+	for _, frag := range []string{
+		"$2 = ''",
+		"destination_scope' = 'worldwide'",
+		"destination_scope' = 'international_only'",
+		"NOT (('!' || $2) = ANY(ml_cov.shippable_countries))",
+		"unnest(p.service_areas)",
+	} {
+		if !strings.Contains(merchSQL, frag) {
+			t.Errorf("EligibleMerchantCountrySQL missing expected clause %q in:\n%s", frag, merchSQL)
+		}
+	}
 }

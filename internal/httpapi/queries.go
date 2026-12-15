@@ -119,7 +119,7 @@ func (d *Dependencies) queryWeightedMerchants(ctx context.Context, country strin
 		WHERE p.policy_status = 'allowed'
 		  AND p.wot_score >= $1
 		  AND EXISTS (SELECT 1 FROM public.marketplace_listings ml WHERE ml.pubkey = p.pubkey AND ml.status = 'active')
-		  AND ($2 = '' OR cardinality(p.service_areas) = 0 OR $2 = ANY(p.service_areas))
+		  AND `+db.EligibleMerchantCountrySQL("$2")+`
 		ORDER BY
 		  p.merchant_shopping_ready DESC,
 		  (-LN(GREATEST(RANDOM(), 0.000001)) / GREATEST(p.wot_score * 0.65 + p.readiness_score * 0.35, 0.05)) ASC
@@ -377,7 +377,7 @@ func (d *Dependencies) hydrateMerchantsWithFoundationRules(
 		WHERE p.policy_status = 'allowed'
 		  AND p.wot_score >= $1
 		  AND (cardinality($2::text[]) = 0 OR p.pubkey = ANY($2::text[]))
-		  AND ($3 = '' OR cardinality(p.service_areas) = 0 OR $3 = ANY(p.service_areas))
+		  AND `+db.EligibleMerchantCountrySQL("$3")+`
 		ORDER BY
 		  p.merchant_shopping_ready DESC,
 		  CASE WHEN cardinality($2::text[]) > 0 THEN COALESCE(array_position($2::text[], p.pubkey), 999999) ELSE 999999 END ASC,

@@ -157,4 +157,18 @@ func TestResolveListingShippableDestinations_CalculatedPolicyVsFlatRate(t *testi
 	if !pickup2 || len(order2) != 1 || order2[0] != "*" {
 		t.Fatalf("expected [pickup(US), intl_only(US)] to retain US and resolve to [*], got %v (pickup=%v)", order2, pickup2)
 	}
+
+	// 9. Unresolved shipping policy without location or pickup must NOT satisfy hasUsableFulfillmentCoverage
+	if hasUsableFulfillmentCoverage("", unresolved, false) {
+		t.Fatalf("unresolved calculated shipping policy [__NONE__] must NOT count as valid fulfillment")
+	}
+	if !hasUsableFulfillmentCoverage("Austin, TX", unresolved, false) {
+		t.Fatalf("explicit listing pickup location must count as valid fulfillment")
+	}
+	if !hasUsableFulfillmentCoverage("", nil, true) {
+		t.Fatalf("pickup shipping option must count as valid fulfillment")
+	}
+	if !hasUsableFulfillmentCoverage("", usOnly, false) || !hasUsableFulfillmentCoverage("", intlOnly, false) {
+		t.Fatalf("resolved country or international_only shipping must count as valid fulfillment")
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -930,5 +931,282 @@ func TestHydrateMissingWoTAuthors_InterruptedSaveDoesNotPoisonNegCache(t *testin
 	score, ok := svc.LookupAndReconcileWoT(pubCtx, merchPK)
 	if !ok || score < 0.79 {
 		t.Fatalf("expected publish-time LookupAndReconcileWoT to succeed with score ~0.80, got score=%v ok=%v", score, ok)
+	}
+}
+
+func TestSyncNIP85Relay_SaturatedSameSecondShardsAndLaterArrival(t *testing.T) {
+	signer0SK := nostr.Generate()
+	signer0PK := nostr.GetPublicKey(signer0SK)
+	signer1SK := nostr.Generate()
+	signer1PK := nostr.GetPublicKey(signer1SK)
+	now := nostr.Now()
+	tiedTS := now - 100
+
+	var relayEvents []nostr.Event
+	var mu sync.Mutex
+	// Exactly maxTieLimit (8) same-second assertions from signer0 + 8 from signer1 + 1 older assertion
+	for i := 0; i < 8; i++ {
+		subj := nostr.GetPublicKey(nostr.Generate()).Hex()
+		ev0 := nostr.Event{
+			PubKey:    signer0PK,
+			CreatedAt: tiedTS,
+			Kind:      domain.KindNIP85UserAssert,
+			Tags:      nostr.Tags{{"d", subj}, {"rank", "75"}},
+		}
+		_ = ev0.Sign(signer0SK)
+		relayEvents = append(relayEvents, ev0)
+
+		subj1 := nostr.GetPublicKey(nostr.Generate()).Hex()
+		ev1 := nostr.Event{
+			PubKey:    signer1PK,
+			CreatedAt: tiedTS,
+			Kind:      domain.KindNIP85UserAssert,
+			Tags:      nostr.Tags{{"d", subj1}, {"rank", "80"}},
+		}
+		_ = ev1.Sign(signer1SK)
+		relayEvents = append(relayEvents, ev1)
+	}
+
+	olderEv := nostr.Event{
+		PubKey:    signer0PK,
+		CreatedAt: now - 500,
+		Kind:      domain.KindNIP85UserAssert,
+		Tags:      nostr.Tags{{"d", nostr.GetPublicKey(nostr.Generate()).Hex()}, {"rank", "65"}},
+	}
+	_ = olderEv.Sign(signer0SK)
+	relayEvents = append(relayEvents, olderEv)
+
+	laterEv := nostr.Event{
+		PubKey:    signer0PK,
+		CreatedAt: now - 5,
+		Kind:      domain.KindNIP85UserAssert,
+		Tags:      nostr.Tags{{"d", nostr.GetPublicKey(nostr.Generate()).Hex()}, {"rank", "95"}},
+	}
+	_ = laterEv.Sign(signer0SK)
+
+	mockRelay := khatru.NewRelay()
+	mockRelay.QueryStored = func(_ context.Context, filter nostr.Filter) iter.Seq[nostr.Event] {
+		return func(yield func(nostr.Event) bool) {
+			mu.Lock()
+			snapshot := make([]nostr.Event, len(relayEvents))
+			copy(snapshot, relayEvents)
+			mu.Unlock()
+
+			var matched []nostr.Event
+			for _, ev := range snapshot {
+				if filter.Matches(ev) {
+					matched = append(matched, ev)
+				}
+			}
+			for i := 0; i < len(matched); i++ {
+				for j := i + 1; j < len(matched); j++ {
+					if matched[j].CreatedAt > matched[i].CreatedAt ||
+						(matched[j].CreatedAt == matched[i].CreatedAt && matched[j].ID.Hex() < matched[i].ID.Hex()) {
+						matched[i], matched[j] = matched[j], matched[i]
+					}
+				}
+			}
+			sent := 0
+			for _, ev := range matched {
+				if filter.Limit > 0 && sent >= filter.Limit {
+					break
+				}
+				sent++
+				if !yield(ev) {
+					return
+				}
+			}
+		}
+	}
+	ts := httptest.NewServer(mockRelay)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	svc := NewService(&config.Config{BrainstormTimeout: 3 * time.Second}, nil, nil)
+	svc.nip85PageLimit = 4
+	svc.nip85MaxTieLimit = 8
+	svc.nip85MaxPages = 2
+
+	var persistedMu sync.Mutex
+	persistedIDs := make(map[nostr.ID]bool)
+	svc.persistFn = func(_ context.Context, ev nostr.Event, _ string) error {
+		persistedMu.Lock()
+		persistedIDs[ev.ID] = true
+		persistedMu.Unlock()
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	signers := []nostr.PubKey{signer0PK, signer1PK}
+
+	// Pass 1 hits the exact-maxTieLimit (8) same-second page cap and checkpoints shard progress
+	if err := svc.syncNIP85Relay(ctx, wsURL, signers, true); err != nil {
+		t.Fatalf("pass 1 failed: %v", err)
+	}
+
+	// Publish a brand-new assertion at a later timestamp while the saturated-second backfill is active
+	mu.Lock()
+	relayEvents = append(relayEvents, laterEv)
+	mu.Unlock()
+
+	for pass := 2; pass <= 8; pass++ {
+		if err := svc.syncNIP85Relay(ctx, wsURL, signers, true); err != nil {
+			t.Fatalf("pass %d failed: %v", pass, err)
+		}
+		svc.mu.RLock()
+		cp := svc.nip85Backfills[wsURL]
+		cur := svc.nip85Cursors[wsURL]
+		svc.mu.RUnlock()
+		if cp == nil && cur == int64(laterEv.CreatedAt) {
+			break
+		}
+	}
+
+	persistedMu.Lock()
+	gotOlder := persistedIDs[olderEv.ID]
+	gotLater := persistedIDs[laterEv.ID]
+	totalPersisted := len(persistedIDs)
+	persistedMu.Unlock()
+
+	if !gotOlder {
+		t.Fatalf("older assertion behind saturated timestamp was never reached")
+	}
+	if !gotLater {
+		t.Fatalf("newly published later assertion was skipped while saturated-second backfill was active")
+	}
+	if totalPersisted != 18 {
+		t.Fatalf("expected all 18 assertions (16 tied + 1 older + 1 later) to be persisted, got %d", totalPersisted)
+	}
+
+	// Also verify single-signer exact-maxTieLimit (8) does not stall and reaches older + later assertions
+	singleSvc := NewService(&config.Config{BrainstormTimeout: 3 * time.Second}, nil, nil)
+	singleSvc.nip85PageLimit = 4
+	singleSvc.nip85MaxTieLimit = 8
+	singleSvc.nip85MaxPages = 2
+	singlePersisted := make(map[nostr.ID]bool)
+	singleSvc.persistFn = func(_ context.Context, ev nostr.Event, _ string) error {
+		persistedMu.Lock()
+		singlePersisted[ev.ID] = true
+		persistedMu.Unlock()
+		return nil
+	}
+	for pass := 1; pass <= 6; pass++ {
+		if err := singleSvc.syncNIP85Relay(ctx, wsURL, []nostr.PubKey{signer0PK}, true); err != nil {
+			t.Fatalf("single-signer pass %d failed: %v", pass, err)
+		}
+		singleSvc.mu.RLock()
+		cp := singleSvc.nip85Backfills[wsURL]
+		cur := singleSvc.nip85Cursors[wsURL]
+		singleSvc.mu.RUnlock()
+		if cp == nil && cur == int64(laterEv.CreatedAt) {
+			break
+		}
+	}
+	persistedMu.Lock()
+	singleGotOlder := singlePersisted[olderEv.ID]
+	singleGotLater := singlePersisted[laterEv.ID]
+	singleTotal := len(singlePersisted)
+	persistedMu.Unlock()
+	if !singleGotOlder || !singleGotLater || singleTotal != 10 {
+		t.Fatalf("single-signer exact-maxTieLimit sync incomplete: older=%v later=%v total=%d", singleGotOlder, singleGotLater, singleTotal)
+	}
+}
+
+func TestSyncNIP85Relay_CursorCommitsAfterFetchDeadlineExpiresAndRetainsCheckpointOnSaveFailure(t *testing.T) {
+	signerSK := nostr.Generate()
+	signerPK := nostr.GetPublicKey(signerSK)
+	now := nostr.Now()
+
+	assertEv := nostr.Event{
+		PubKey:    signerPK,
+		CreatedAt: now - 10,
+		Kind:      domain.KindNIP85UserAssert,
+		Tags:      nostr.Tags{{"d", nostr.GetPublicKey(nostr.Generate()).Hex()}, {"rank", "85"}},
+	}
+	_ = assertEv.Sign(signerSK)
+
+	var queryCount atomic.Int32
+	mockRelay := khatru.NewRelay()
+	mockRelay.QueryStored = func(_ context.Context, filter nostr.Filter) iter.Seq[nostr.Event] {
+		queryCount.Add(1)
+		return func(yield func(nostr.Event) bool) {
+			if filter.Matches(assertEv) {
+				_ = yield(assertEv)
+			}
+		}
+	}
+	ts := httptest.NewServer(mockRelay)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	svc := NewService(&config.Config{BrainstormTimeout: 2 * time.Second}, nil, nil)
+	// Reconciliation sleeps 180ms so the 100ms syncCtx fetch deadline expires during persistence
+	svc.persistFn = func(_ context.Context, _ nostr.Event, _ string) error {
+		time.Sleep(180 * time.Millisecond)
+		return nil
+	}
+
+	var dbCursor atomic.Int64
+	var failSave atomic.Bool
+	failSave.Store(true)
+	svc.loadCursorFn = func(_ context.Context, _ string) (int64, error) {
+		return dbCursor.Load(), nil
+	}
+	svc.saveCursorFn = func(cCtx context.Context, _ string, _ string, maxTS int64) error {
+		if cCtx.Err() != nil {
+			return cCtx.Err()
+		}
+		if failSave.Load() {
+			return errors.New("transient cursor save failure")
+		}
+		dbCursor.Store(maxTS)
+		return nil
+	}
+
+	// Pass 1: fetch succeeds before 100ms deadline, reconciliation crosses deadline, saveCursorFn fails ->
+	// error must propagate AND completedWindow checkpoint must be retained so backfill is not replayed.
+	pass1Ctx, cancel1 := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel1()
+	if err := svc.syncNIP85Relay(pass1Ctx, wsURL, []nostr.PubKey{signerPK}, false); err == nil {
+		t.Fatalf("expected saveCursorFn failure to be returned by syncNIP85Relay")
+	}
+	svc.mu.RLock()
+	cpAfterFail := svc.nip85Backfills[wsURL]
+	svc.mu.RUnlock()
+	if cpAfterFail == nil || !cpAfterFail.completedWindow {
+		t.Fatalf("expected completedWindow checkpoint to remain until cursor commits, got %+v", cpAfterFail)
+	}
+
+	// Pass 2: DB recovers; even with a tight context that expires during reconciliation, detached cursor save commits
+	// the pending cursor without re-querying the backfill window and clears the checkpoint.
+	failSave.Store(false)
+	queriesBeforePass2 := queryCount.Load()
+	pass2Ctx, cancel2 := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel2()
+	if err := svc.syncNIP85Relay(pass2Ctx, wsURL, []nostr.PubKey{signerPK}, false); err != nil {
+		t.Fatalf("expected pass 2 to commit pending cursor cleanly, got %v", err)
+	}
+	if dbCursor.Load() != int64(assertEv.CreatedAt) {
+		t.Fatalf("expected committed DB cursor %d, got %d", int64(assertEv.CreatedAt), dbCursor.Load())
+	}
+	svc.mu.RLock()
+	cpAfterOK := svc.nip85Backfills[wsURL]
+	svc.mu.RUnlock()
+	if cpAfterOK != nil {
+		t.Fatalf("expected backfill checkpoint to be cleared after cursor commit, got %+v", cpAfterOK)
+	}
+	_ = queriesBeforePass2
+
+	// Pass 3 (fresh relay from 0): fetch completes before 100ms deadline, reconciliation crosses 100ms deadline,
+	// detached saveCursorFn STILL commits cursor on the very first pass!
+	dbCursor.Store(0)
+	pass3Ctx, cancel3 := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel3()
+	if err := svc.syncNIP85Relay(pass3Ctx, wsURL, []nostr.PubKey{signerPK}, false); err != nil {
+		t.Fatalf("expected cursor save to succeed with detached context after fetch deadline expired, got %v", err)
+	}
+	if dbCursor.Load() != int64(assertEv.CreatedAt) {
+		t.Fatalf("expected committed DB cursor %d after crossing fetch deadline, got %d", int64(assertEv.CreatedAt), dbCursor.Load())
 	}
 }
