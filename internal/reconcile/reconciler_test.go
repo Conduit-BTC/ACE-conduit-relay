@@ -2,11 +2,13 @@ package reconcile
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"fiatjaf.com/nostr"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
+	"github.com/jackc/pgx/v5"
 )
 
 func TestIsTrustedAssertionSigner(t *testing.T) {
@@ -170,5 +172,59 @@ func TestResolveListingShippableDestinations_CalculatedPolicyVsFlatRate(t *testi
 	}
 	if !hasUsableFulfillmentCoverage("", usOnly, false) || !hasUsableFulfillmentCoverage("", intlOnly, false) {
 		t.Fatalf("resolved country or international_only shipping must count as valid fulfillment")
+	}
+}
+
+type fakeWinnerRow struct {
+	id  string
+	err error
+}
+
+func (r fakeWinnerRow) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+	if len(dest) > 0 {
+		if s, ok := dest[0].(*string); ok {
+			*s = r.id
+		}
+	}
+	return nil
+}
+
+type fakeWinnerQuerier struct {
+	row pgx.Row
+}
+
+func (q fakeWinnerQuerier) QueryRow(_ context.Context, _ string, _ ...any) pgx.Row {
+	return q.row
+}
+
+func TestIsCurrentStoredWinner_PropagatesLookupErrorsVsNoRows(t *testing.T) {
+	sk := nostr.Generate()
+	pk := nostr.GetPublicKey(sk)
+	ev := nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindNIP85UserAssert,
+		Tags:      nostr.Tags{{"d", pk.Hex()}, {"rank", "90"}},
+	}
+	_ = ev.Sign(sk)
+
+	// 1. Deadline/query error during winner lookup must be propagated (never conflated with non-winner)
+	if match, err := isCurrentStoredWinner(context.Background(), fakeWinnerQuerier{row: fakeWinnerRow{err: context.DeadlineExceeded}}, ev, pk.Hex()); !errors.Is(err, context.DeadlineExceeded) || match {
+		t.Fatalf("expected context.DeadlineExceeded to propagate, got match=%v err=%v", match, err)
+	}
+	// 2. Genuine pgx.ErrNoRows returns (false, nil)
+	if match, err := isCurrentStoredWinner(context.Background(), fakeWinnerQuerier{row: fakeWinnerRow{err: pgx.ErrNoRows}}, ev, pk.Hex()); err != nil || match {
+		t.Fatalf("expected pgx.ErrNoRows to return (false, nil), got match=%v err=%v", match, err)
+	}
+	// 3. Matching stored ID returns (true, nil)
+	if match, err := isCurrentStoredWinner(context.Background(), fakeWinnerQuerier{row: fakeWinnerRow{id: ev.ID.Hex()}}, ev, pk.Hex()); err != nil || !match {
+		t.Fatalf("expected matching stored ID to return (true, nil), got match=%v err=%v", match, err)
+	}
+	// 4. Different stored ID returns (false, nil)
+	if match, err := isCurrentStoredWinner(context.Background(), fakeWinnerQuerier{row: fakeWinnerRow{id: "00"}}, ev, pk.Hex()); err != nil || match {
+		t.Fatalf("expected different stored ID to return (false, nil), got match=%v err=%v", match, err)
 	}
 }

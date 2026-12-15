@@ -1382,4 +1382,43 @@ func TestSyncNIP85Relay_SlowHeadWritesDoNotStallHistoricalBackfill(t *testing.T)
 	if !gotOldest {
 		t.Fatalf("historical backfill never reached oldestEv behind slow head writes")
 	}
+
+	// Verify a head assertion whose projection / stored-winner lookup fails with context.DeadlineExceeded
+	// is NOT recorded in ingestedHeadIDs and is retried on the next head poll.
+	retryEv := nostr.Event{
+		PubKey:    signerPK,
+		CreatedAt: now - 2,
+		Kind:      domain.KindNIP85UserAssert,
+		Tags:      nostr.Tags{{"d", nostr.GetPublicKey(nostr.Generate()).Hex()}, {"rank", "92"}},
+	}
+	_ = retryEv.Sign(signerSK)
+	mu.Lock()
+	relayEvents = []nostr.Event{retryEv}
+	mu.Unlock()
+
+	var attempts atomic.Int32
+	retrySvc := NewService(&config.Config{BrainstormTimeout: 2 * time.Second}, nil, nil)
+	retrySvc.nip85HeadBudget = 500 * time.Millisecond
+	retrySvc.persistFn = func(_ context.Context, ev nostr.Event, _ string) error {
+		if ev.ID == retryEv.ID {
+			if attempts.Add(1) <= 2 {
+				// Simulate pass 1 interrupted projection + pass 2 deadline during stored-winner lookup
+				return context.DeadlineExceeded
+			}
+		}
+		return nil
+	}
+	ingested := make(map[nostr.ID]struct{})
+	retrySvc.ingestNIP85HeadOpportunistic(context.Background(), wsURL, []nostr.PubKey{signerPK}, int64(now-500), 10, ingested)
+	if _, cached := ingested[retryEv.ID]; cached {
+		t.Fatalf("interrupted projection must NOT mark assertion as ingested")
+	}
+	retrySvc.ingestNIP85HeadOpportunistic(context.Background(), wsURL, []nostr.PubKey{signerPK}, int64(now-500), 10, ingested)
+	if _, cached := ingested[retryEv.ID]; cached {
+		t.Fatalf("failed stored-winner lookup must NOT mark assertion as ingested")
+	}
+	retrySvc.ingestNIP85HeadOpportunistic(context.Background(), wsURL, []nostr.PubKey{signerPK}, int64(now-500), 10, ingested)
+	if _, cached := ingested[retryEv.ID]; !cached || attempts.Load() != 3 {
+		t.Fatalf("expected 3rd head poll to retry and succeed after failed winner lookup, cached=%v attempts=%d", cached, attempts.Load())
+	}
 }

@@ -679,7 +679,7 @@ HeadFetch:
 		if headCtx.Err() != nil || parentCtx.Err() == context.Canceled {
 			break
 		}
-		if err := s.persistRawAndReconcile(headCtx, ev, relayURL); err == nil {
+		if err := s.persistRawAndReconcile(headCtx, ev, relayURL); err == nil && headCtx.Err() == nil && parentCtx.Err() != context.Canceled {
 			if len(ingested) < 8192 {
 				ingested[ev.ID] = struct{}{}
 			}

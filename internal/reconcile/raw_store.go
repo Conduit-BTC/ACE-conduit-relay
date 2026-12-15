@@ -7,6 +7,7 @@ import (
 
 	"fiatjaf.com/nostr"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -87,7 +88,11 @@ func SaveRawAndReconcile(ctx context.Context, db *pgxpool.Pool, r *Reconciler, e
 		// an idempotent replaceable/addressable winner whose previous projection attempt may have failed
 		// (prevents duplicate-replay inflation on reactions/comments/zaps and blocks stale older revisions).
 		if cmdTag.RowsAffected() == 0 && ev.Kind != domain.KindDeletion {
-			if !isCurrentStoredWinner(ctx, db, ev, dTag) {
+			winner, winErr := isCurrentStoredWinner(ctx, db, ev, dTag)
+			if winErr != nil {
+				return winErr
+			}
+			if !winner {
 				return nil
 			}
 		}
@@ -99,12 +104,16 @@ func SaveRawAndReconcile(ctx context.Context, db *pgxpool.Pool, r *Reconciler, e
 	return nil
 }
 
+type winnerRowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
 // isCurrentStoredWinner determines whether an unchanged raw `nostr_events` write (`RowsAffected() == 0`)
 // should still run idempotent domain reconciliation — repairing any unfinished projection from an
 // earlier interrupted attempt while still blocking stale older revisions and non-idempotent counter replays.
-func isCurrentStoredWinner(ctx context.Context, db *pgxpool.Pool, ev nostr.Event, dTag string) bool {
+func isCurrentStoredWinner(ctx context.Context, db winnerRowQuerier, ev nostr.Event, dTag string) (bool, error) {
 	if db == nil {
-		return false
+		return false, nil
 	}
 	switch {
 	case ev.Kind >= 30000 && ev.Kind < 40000:
@@ -113,18 +122,30 @@ func isCurrentStoredWinner(ctx context.Context, db *pgxpool.Pool, ev nostr.Event
 			SELECT id FROM public.nostr_events
 			WHERE kind = $1 AND pubkey = $2 AND d_tag = $3`,
 			int(ev.Kind), ev.PubKey.Hex(), dTag).Scan(&storedID)
-		return err == nil && storedID == ev.ID.Hex()
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return false, nil
+			}
+			return false, err
+		}
+		return storedID == ev.ID.Hex(), nil
 	case ev.Kind == 0 || ev.Kind == 3 || (ev.Kind >= 10000 && ev.Kind < 20000):
 		var storedID string
 		err := db.QueryRow(ctx, `
 			SELECT id FROM public.nostr_events
 			WHERE kind = $1 AND pubkey = $2`,
 			int(ev.Kind), ev.PubKey.Hex()).Scan(&storedID)
-		return err == nil && storedID == ev.ID.Hex()
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return false, nil
+			}
+			return false, err
+		}
+		return storedID == ev.ID.Hex(), nil
 	case ev.Kind == domain.KindLabel:
-		return true
+		return true, nil
 	default:
 		// Reactions, comments, and zaps increment aggregate counters in `social_signals` and must not replay
-		return false
+		return false, nil
 	}
 }
