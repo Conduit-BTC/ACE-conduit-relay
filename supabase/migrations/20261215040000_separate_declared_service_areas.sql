@@ -13,7 +13,7 @@ CREATE INDEX IF NOT EXISTS idx_profiles_declared_service_areas
     ON public.profiles USING GIN (declared_service_areas);
 
 -- Backfill declared areas from the stored kind:0 `service_area` tags (mirrors domain.ParseProfile:
--- upper-cased codes plus the ISO-3166-1 prefix of ISO-3166-2 subdivisions). An explicit declaration replaces
+-- codes trimmed of Go unicode.IsSpace whitespace and upper-cased, plus the ISO-3166-1 prefix of ISO-3166-2 subdivisions). An explicit declaration replaces
 -- earlier ones, matching ReconcileProfile. Only when the latest kind:0 omits the tags (ReconcileProfile then
 -- retained earlier declarations) keep existing service_areas entries that no current shipping policy explains
 -- (neither a listed country nor a policy origin); countries from since-deleted policies cannot be told apart.
@@ -22,19 +22,18 @@ SET declared_service_areas = COALESCE(
         (
             SELECT array_agg(DISTINCT area ORDER BY area)
             FROM (
-                SELECT upper(btrim(code.value)) AS area
+                SELECT v.area
                 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p.raw_kind0_event->'tags') = 'array' THEN p.raw_kind0_event->'tags' ELSE '[]'::jsonb END) AS tag
                 CROSS JOIN LATERAL jsonb_array_elements_text(CASE WHEN jsonb_typeof(tag) = 'array' THEN tag ELSE '[]'::jsonb END) WITH ORDINALITY AS code(value, ord)
+                CROSS JOIN LATERAL (SELECT upper(btrim(code.value, E' \t\n\r\f\u000B\u0085\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000')) AS norm) n
+                CROSS JOIN LATERAL (VALUES
+                    (n.norm),
+                    (CASE WHEN strpos(n.norm, '-') > 0 AND octet_length(split_part(n.norm, '-', 1)) = 2
+                          THEN split_part(n.norm, '-', 1) END)
+                ) AS v(area)
                 WHERE tag->>0 = 'service_area' AND code.ord > 1
-                UNION
-                SELECT split_part(upper(btrim(code.value)), '-', 1) AS area
-                FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p.raw_kind0_event->'tags') = 'array' THEN p.raw_kind0_event->'tags' ELSE '[]'::jsonb END) AS tag
-                CROSS JOIN LATERAL jsonb_array_elements_text(CASE WHEN jsonb_typeof(tag) = 'array' THEN tag ELSE '[]'::jsonb END) WITH ORDINALITY AS code(value, ord)
-                WHERE tag->>0 = 'service_area' AND code.ord > 1
-                  AND strpos(upper(btrim(code.value)), '-') > 0
-                  AND length(split_part(upper(btrim(code.value)), '-', 1)) = 2
             ) declared
-            WHERE area <> ''
+            WHERE area IS NOT NULL AND area <> ''
         ),
         (
             SELECT array_agg(DISTINCT existing.area ORDER BY existing.area)
@@ -45,7 +44,7 @@ SET declared_service_areas = COALESCE(
                   FROM public.shipping_options s
                   WHERE s.pubkey = p.pubkey
                     AND (existing.area = ANY(s.countries)
-                         OR existing.area = upper(btrim(COALESCE(s.constraints_json->>'origin_country', ''))))
+                         OR existing.area = upper(btrim(COALESCE(s.constraints_json->>'origin_country', ''), E' \t\n\r\f\u000B\u0085\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000')))
               )
         ),
         '{}'::text[]);
