@@ -707,8 +707,10 @@ func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers [
 		if cp.windowMaxTS > windowMaxTS {
 			windowMaxTS = cp.windowMaxTS
 		}
-		// While an older backfill checkpoint is active, pull any newly published assertions above windowMaxTS
-		// so fresh trust updates are never starved behind historical pagination.
+		// While an older backfill checkpoint is active, opportunistically ingest newly published head
+		// assertions so fresh scores land promptly, while keeping windowMaxTS pinned to the historical
+		// window's original high watermark until backfill finishes (so late out-of-order arrivals above
+		// windowMaxTS are swept cleanly by the subsequent incremental forward pass).
 		if windowMaxTS > 0 && ctx.Err() == nil {
 			headFilter := nostr.Filter{
 				Kinds:   []nostr.Kind{domain.KindNIP85UserAssert},
@@ -716,10 +718,7 @@ func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers [
 				Since:   nostr.Timestamp(windowMaxTS),
 				Limit:   baseLimit,
 			}
-			_, headProg, headErr := s.pullNIP85PagesWithShards(ctx, relayURL, signers, headFilter, baseLimit, windowMaxTS, 0, 0, 1, maxTieLimit)
-			if headErr == nil && headProg.complete && headProg.highestTS > windowMaxTS {
-				windowMaxTS = headProg.highestTS
-			}
+			_, _, _ = s.pullNIP85PagesWithShards(ctx, relayURL, signers, headFilter, baseLimit, windowMaxTS, 0, 0, 1, maxTieLimit)
 		}
 
 		startFilter.Until = cp.nextUntil

@@ -255,25 +255,54 @@ func TestCategoryKeywordWholeTokenMatching_RejectsSubstringCollisions(t *testing
 			t.Fatalf("PostgreSQL categorySQLMembershipClause falsely matched 'Ribeye Steak' for 'tea'")
 		}
 
-		// Also verify merchant + product country eligibility SQL parity on PostgreSQL for
-		// worldwide (US domestic + intl fallback) and international_only (disabled US domestic + CA) policies.
-		merchParitySQL := `
-			SELECT (
-				SELECT (` + strings.ReplaceAll(strings.ReplaceAll(
-			`($1 = '' OR EXISTS (SELECT 1 FROM (VALUES ($2::text[])) AS ml_cov(shippable_countries) WHERE NOT (('!' || $1) = ANY(ml_cov.shippable_countries)) AND ('*' = ANY(ml_cov.shippable_countries) OR $1 = ANY(ml_cov.shippable_countries) OR cardinality(ml_cov.shippable_countries) = 0)) OR EXISTS (SELECT 1 FROM unnest($3::text[]) AS area WHERE area = '*' OR upper(btrim(area)) = $1))`,
-			"\n", " "), "\t", " ") + `)
-			)`
-		var caVisibleWorldwide, usVisibleIntlOnly, caVisibleIntlOnly, usVisibleDeclaredArea bool
-		if err := pool.QueryRow(ctx, merchParitySQL, "CA", []string{"*"}, []string{"US"}).Scan(&caVisibleWorldwide); err != nil || !caVisibleWorldwide {
+		// Also verify the production db.EligibleMerchantCountrySQL predicate directly on PostgreSQL for
+		// worldwide, international_only (even when outer country/region tags name the excluded origin!),
+		// and separately declared profile service_areas.
+		prodPred := strings.NewReplacer(
+			"public.marketplace_listings", "cte_listings",
+			"public.shipping_options", "cte_shipping",
+		).Replace(db.EligibleMerchantCountrySQL("$1"))
+		evalMerchSQL := `
+			WITH cte_listings(pubkey, status, visibility, policy_status, shippable_countries) AS (
+				VALUES ('pk1', 'active', 'public', 'allowed', $2::text[])
+			),
+			cte_shipping(pubkey, service, countries, regions, constraints_json) AS (
+				VALUES ('pk1', $3::text, $4::text[], $5::text[], $6::jsonb)
+			),
+			cte_profile(pubkey, service_areas) AS (
+				VALUES ('pk1', $7::text[])
+			)
+			SELECT ` + prodPred + ` FROM cte_profile AS p`
+
+		var caVisibleWorldwide, usVisibleIntlTaggedOrigin, caVisibleIntlTaggedOrigin, usVisibleDeclaredArea bool
+		if err := pool.QueryRow(ctx, evalMerchSQL,
+			"CA", []string{"*"}, "standard", []string{"US"}, []string{},
+			`{"pricing_mode":"calculated","destination_scope":"worldwide","origin_country":"US","conduit_shipping_policy":["2","{}"]}`,
+			[]string{"US"},
+		).Scan(&caVisibleWorldwide); err != nil || !caVisibleWorldwide {
 			t.Fatalf("expected worldwide policy merchant (even with US in service_areas) to be visible in CA: err=%v ok=%v", err, caVisibleWorldwide)
 		}
-		if err := pool.QueryRow(ctx, merchParitySQL, "CA", []string{"*", "!US"}, []string{}).Scan(&caVisibleIntlOnly); err != nil || !caVisibleIntlOnly {
-			t.Fatalf("expected international_only policy merchant to be visible in CA: err=%v ok=%v", err, caVisibleIntlOnly)
+		// International-only option whose stored outer country/region tags include US & US-TX while profile declares CA:
+		// must be HIDDEN in US and VISIBLE in CA!
+		if err := pool.QueryRow(ctx, evalMerchSQL,
+			"US", []string{"*", "!US"}, "standard", []string{"US", "CA"}, []string{"US-TX"},
+			`{"pricing_mode":"calculated","destination_scope":"international_only","origin_country":"US","conduit_shipping_policy":["2","{}"]}`,
+			[]string{"CA"},
+		).Scan(&usVisibleIntlTaggedOrigin); err != nil || usVisibleIntlTaggedOrigin {
+			t.Fatalf("expected international_only option with outer US/US-TX tags and CA profile area to exclude US: err=%v ok=%v", err, usVisibleIntlTaggedOrigin)
 		}
-		if err := pool.QueryRow(ctx, merchParitySQL, "US", []string{"*", "!US"}, []string{}).Scan(&usVisibleIntlOnly); err != nil || usVisibleIntlOnly {
-			t.Fatalf("expected international_only policy merchant without declared US service_area to be hidden in US: err=%v ok=%v", err, usVisibleIntlOnly)
+		if err := pool.QueryRow(ctx, evalMerchSQL,
+			"CA", []string{"*", "!US"}, "standard", []string{"US", "CA"}, []string{"US-TX"},
+			`{"pricing_mode":"calculated","destination_scope":"international_only","origin_country":"US","conduit_shipping_policy":["2","{}"]}`,
+			[]string{"CA"},
+		).Scan(&caVisibleIntlTaggedOrigin); err != nil || !caVisibleIntlTaggedOrigin {
+			t.Fatalf("expected international_only option to remain visible in CA: err=%v ok=%v", err, caVisibleIntlTaggedOrigin)
 		}
-		if err := pool.QueryRow(ctx, merchParitySQL, "US", []string{"*", "!US"}, []string{"US"}).Scan(&usVisibleDeclaredArea); err != nil || !usVisibleDeclaredArea {
+		if err := pool.QueryRow(ctx, evalMerchSQL,
+			"US", []string{"*", "!US"}, "standard", []string{"CA"}, []string{},
+			`{"pricing_mode":"calculated","destination_scope":"international_only","origin_country":"US","conduit_shipping_policy":["2","{}"]}`,
+			[]string{"US"},
+		).Scan(&usVisibleDeclaredArea); err != nil || !usVisibleDeclaredArea {
 			t.Fatalf("expected separately declared profile service_area US to remain visible in US: err=%v ok=%v", err, usVisibleDeclaredArea)
 		}
 	}

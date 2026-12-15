@@ -940,7 +940,7 @@ func TestSyncNIP85Relay_SaturatedSameSecondShardsAndLaterArrival(t *testing.T) {
 	signer1SK := nostr.Generate()
 	signer1PK := nostr.GetPublicKey(signer1SK)
 	now := nostr.Now()
-	tiedTS := now - 100
+	tiedTS := now - 500
 
 	var relayEvents []nostr.Event
 	var mu sync.Mutex
@@ -969,7 +969,7 @@ func TestSyncNIP85Relay_SaturatedSameSecondShardsAndLaterArrival(t *testing.T) {
 
 	olderEv := nostr.Event{
 		PubKey:    signer0PK,
-		CreatedAt: now - 500,
+		CreatedAt: now - 900,
 		Kind:      domain.KindNIP85UserAssert,
 		Tags:      nostr.Tags{{"d", nostr.GetPublicKey(nostr.Generate()).Hex()}, {"rank", "65"}},
 	}
@@ -978,11 +978,20 @@ func TestSyncNIP85Relay_SaturatedSameSecondShardsAndLaterArrival(t *testing.T) {
 
 	laterEv := nostr.Event{
 		PubKey:    signer0PK,
-		CreatedAt: now - 5,
+		CreatedAt: now - 10,
 		Kind:      domain.KindNIP85UserAssert,
 		Tags:      nostr.Tags{{"d", nostr.GetPublicKey(nostr.Generate()).Hex()}, {"rank", "95"}},
 	}
 	_ = laterEv.Sign(signer0SK)
+
+	// Late out-of-order assertion dated between tiedTS (now-500) and laterEv (now-10), outside 60s lookback of laterEv
+	lateGapEv := nostr.Event{
+		PubKey:    signer0PK,
+		CreatedAt: now - 250,
+		Kind:      domain.KindNIP85UserAssert,
+		Tags:      nostr.Tags{{"d", nostr.GetPublicKey(nostr.Generate()).Hex()}, {"rank", "82"}},
+	}
+	_ = lateGapEv.Sign(signer0SK)
 
 	mockRelay := khatru.NewRelay()
 	mockRelay.QueryStored = func(_ context.Context, filter nostr.Filter) iter.Seq[nostr.Event] {
@@ -1045,12 +1054,21 @@ func TestSyncNIP85Relay_SaturatedSameSecondShardsAndLaterArrival(t *testing.T) {
 		t.Fatalf("pass 1 failed: %v", err)
 	}
 
-	// Publish a brand-new assertion at a later timestamp while the saturated-second backfill is active
+	// Publish laterEv (now-10) before pass 2 so head poll ingests it, then insert lateGapEv (now-250,
+	// >60s older than laterEv) after pass 2's head poll to prove pinned windowMaxTS never skips it.
 	mu.Lock()
 	relayEvents = append(relayEvents, laterEv)
 	mu.Unlock()
 
-	for pass := 2; pass <= 8; pass++ {
+	if err := svc.syncNIP85Relay(ctx, wsURL, signers, true); err != nil {
+		t.Fatalf("pass 2 failed: %v", err)
+	}
+
+	mu.Lock()
+	relayEvents = append(relayEvents, lateGapEv)
+	mu.Unlock()
+
+	for pass := 3; pass <= 10; pass++ {
 		if err := svc.syncNIP85Relay(ctx, wsURL, signers, true); err != nil {
 			t.Fatalf("pass %d failed: %v", pass, err)
 		}
@@ -1066,6 +1084,7 @@ func TestSyncNIP85Relay_SaturatedSameSecondShardsAndLaterArrival(t *testing.T) {
 	persistedMu.Lock()
 	gotOlder := persistedIDs[olderEv.ID]
 	gotLater := persistedIDs[laterEv.ID]
+	gotLateGap := persistedIDs[lateGapEv.ID]
 	totalPersisted := len(persistedIDs)
 	persistedMu.Unlock()
 
@@ -1075,11 +1094,14 @@ func TestSyncNIP85Relay_SaturatedSameSecondShardsAndLaterArrival(t *testing.T) {
 	if !gotLater {
 		t.Fatalf("newly published later assertion was skipped while saturated-second backfill was active")
 	}
-	if totalPersisted != 18 {
-		t.Fatalf("expected all 18 assertions (16 tied + 1 older + 1 later) to be persisted, got %d", totalPersisted)
+	if !gotLateGap {
+		t.Fatalf("late out-of-order assertion outside 60s lookback of head poll was skipped")
+	}
+	if totalPersisted != 19 {
+		t.Fatalf("expected all 19 assertions (16 tied + 1 older + 1 later + 1 late gap) to be persisted, got %d", totalPersisted)
 	}
 
-	// Also verify single-signer exact-maxTieLimit (8) does not stall and reaches older + later assertions
+	// Also verify single-signer exact-maxTieLimit (8) does not stall and reaches older + later + lateGap assertions
 	singleSvc := NewService(&config.Config{BrainstormTimeout: 3 * time.Second}, nil, nil)
 	singleSvc.nip85PageLimit = 4
 	singleSvc.nip85MaxTieLimit = 8
@@ -1091,7 +1113,7 @@ func TestSyncNIP85Relay_SaturatedSameSecondShardsAndLaterArrival(t *testing.T) {
 		persistedMu.Unlock()
 		return nil
 	}
-	for pass := 1; pass <= 6; pass++ {
+	for pass := 1; pass <= 8; pass++ {
 		if err := singleSvc.syncNIP85Relay(ctx, wsURL, []nostr.PubKey{signer0PK}, true); err != nil {
 			t.Fatalf("single-signer pass %d failed: %v", pass, err)
 		}
@@ -1106,10 +1128,11 @@ func TestSyncNIP85Relay_SaturatedSameSecondShardsAndLaterArrival(t *testing.T) {
 	persistedMu.Lock()
 	singleGotOlder := singlePersisted[olderEv.ID]
 	singleGotLater := singlePersisted[laterEv.ID]
+	singleGotGap := singlePersisted[lateGapEv.ID]
 	singleTotal := len(singlePersisted)
 	persistedMu.Unlock()
-	if !singleGotOlder || !singleGotLater || singleTotal != 10 {
-		t.Fatalf("single-signer exact-maxTieLimit sync incomplete: older=%v later=%v total=%d", singleGotOlder, singleGotLater, singleTotal)
+	if !singleGotOlder || !singleGotLater || !singleGotGap || singleTotal != 11 {
+		t.Fatalf("single-signer exact-maxTieLimit sync incomplete: older=%v later=%v gap=%v total=%d", singleGotOlder, singleGotLater, singleGotGap, singleTotal)
 	}
 }
 

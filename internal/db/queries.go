@@ -36,26 +36,27 @@ func EligibleMerchantCountrySQL(countryParam string) string {
 		  OR EXISTS (
 		      SELECT 1 FROM public.shipping_options so_m
 		      WHERE so_m.pubkey = p.pubkey
-		        AND (
-		            so_m.constraints_json->>'destination_scope' = 'worldwide'
-		            OR (
-		                so_m.constraints_json->>'destination_scope' = 'international_only'
-		                AND upper(btrim(COALESCE(so_m.constraints_json->>'origin_country', ''))) <> %s
+		        AND CASE
+		            WHEN so_m.service <> 'pickup' AND so_m.constraints_json->>'destination_scope' = 'worldwide' THEN TRUE
+		            WHEN so_m.service <> 'pickup' AND so_m.constraints_json->>'destination_scope' = 'international_only' THEN
+		                upper(btrim(COALESCE(so_m.constraints_json->>'origin_country', ''))) <> %s
+		            WHEN so_m.service <> 'pickup' AND so_m.constraints_json->>'destination_scope' = 'unresolved' THEN FALSE
+		            ELSE (
+		                %s = ANY(so_m.countries)
+		                OR EXISTS (
+		                    SELECT 1 FROM unnest(so_m.regions) AS rg
+		                    WHERE upper(btrim(rg)) ~ '^[A-Z]{2}-[A-Z0-9-]+$'
+		                      AND split_part(upper(btrim(rg)), '-', 1) = %s
+		                )
+		                OR (
+		                    so_m.service <> 'pickup'
+		                    AND cardinality(so_m.countries) = 0
+		                    AND NOT EXISTS (SELECT 1 FROM unnest(so_m.regions) AS rg WHERE upper(btrim(rg)) ~ '^[A-Z]{2}-[A-Z0-9-]+$')
+		                    AND COALESCE(so_m.constraints_json->>'pricing_mode', '') <> 'calculated'
+		                    AND NOT (so_m.constraints_json ? 'conduit_shipping_policy')
+		                )
 		            )
-		            OR %s = ANY(so_m.countries)
-		            OR EXISTS (
-		                SELECT 1 FROM unnest(so_m.regions) AS rg
-		                WHERE upper(btrim(rg)) ~ '^[A-Z]{2}-[A-Z0-9-]+$'
-		                  AND split_part(upper(btrim(rg)), '-', 1) = %s
-		            )
-		            OR (
-		                so_m.service <> 'pickup'
-		                AND cardinality(so_m.countries) = 0
-		                AND NOT EXISTS (SELECT 1 FROM unnest(so_m.regions) AS rg WHERE upper(btrim(rg)) ~ '^[A-Z]{2}-[A-Z0-9-]+$')
-		                AND COALESCE(so_m.constraints_json->>'pricing_mode', '') <> 'calculated'
-		                AND NOT (so_m.constraints_json ? 'conduit_shipping_policy')
-		            )
-		        )
+		        END
 		  )
 		  OR EXISTS (
 		      SELECT 1 FROM unnest(p.service_areas) AS area
