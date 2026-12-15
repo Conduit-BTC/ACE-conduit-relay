@@ -2,14 +2,21 @@ package relay
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/khatru"
+	"fiatjaf.com/nostr/nip44"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/payments"
 )
 
 func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
@@ -163,6 +170,314 @@ func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
 		t.Fatalf("expected malformed kind:0 JSON to be rejected")
 	}
 
+	// 3b. Conduit merchant kinds (kind:30078 app data, kind:30406 weight-table policy with >16 countries & >4KB JSON, kind:30402 listing) must be accepted
+	appDataEv := nostr.Event{
+		PubKey:    userPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindAppData,
+		Tags:      nostr.Tags{{"d", "conduit/shopper-presets"}},
+		Content:   `{"presets":[]}`,
+	}
+	_ = appDataEv.Sign(userSK)
+	if err := clientOff.Publish(ctx, appDataEv); err != nil {
+		t.Fatalf("expected kind:30078 app data to be accepted, got %v", err)
+	}
+
+	countryTag := nostr.Tag{"country"}
+	for i := 0; i < 20; i++ {
+		countryTag = append(countryTag, string([]byte{'A' + byte(i/26), 'A' + byte(i%26)}))
+	}
+	bigPolicyJSON := `{"version":2,"currency":"SATS","pad":"` + strings.Repeat("x", 5000) + `"}`
+	policyEv := nostr.Event{
+		PubKey:    userPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "conduit-shipping-policy"},
+			{"title", "Global shipping"},
+			countryTag,
+			{"service", "standard"},
+			{"conduit_shipping_policy", "2", bigPolicyJSON},
+		},
+		Content: "Weight-table shipping policy",
+	}
+	_ = policyEv.Sign(userSK)
+	if err := clientOff.Publish(ctx, policyEv); err != nil {
+		t.Fatalf("expected core-commerce kind:30406 weight-table shipping policy to be accepted, got %v", err)
+	}
+
+	listingEv := nostr.Event{
+		PubKey:    userPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindProductListing,
+		Tags: nostr.Tags{
+			{"d", "demo-mug"},
+			{"title", "Demo Mug"},
+			{"price", "21000", "SATS"},
+			{"type", "simple", "physical"},
+			{"checkout_public_zaps", "true"},
+			{"checkout_zap_message_policy", "generic_only"},
+			{"summary", "A plain white mug."},
+			{"stock", "10"},
+			{"weight", "350", "g"},
+			{"shipping_option", "30406:" + userPK.Hex() + ":conduit-shipping-policy"},
+			{"image", "https://example.com/mug.jpg"},
+			{"t", "mug"},
+		},
+		Content: "A plain white mug.",
+	}
+	_ = listingEv.Sign(userSK)
+	if err := clientOff.Publish(ctx, listingEv); err != nil {
+		t.Fatalf("expected core-commerce kind:30402 product listing to be accepted, got %v", err)
+	}
+
+	// 3c. All additional signed Conduit kinds from kinds-in-conduit (plus NIP-47 13194/23195) must be accepted when validly signed
+	extraConduitKinds := []nostr.Kind{
+		domain.KindLegacyDM,
+		domain.KindSeal,
+		domain.KindChatMessage,
+		domain.KindFileMessage,
+		domain.KindOrderMessage,
+		domain.KindPaymentReceipt,
+		domain.KindZapRequest,
+		domain.KindNIP47Info,
+		domain.KindAppRecommendation,
+		domain.KindAppHandler,
+	}
+	for _, k := range extraConduitKinds {
+		tags := nostr.Tags{{"p", victimPK.Hex()}}
+		if k >= 30000 && k < 40000 {
+			tags = append(tags, nostr.Tag{"d", "conduit-test"})
+		}
+		ev := nostr.Event{
+			PubKey:    userPK,
+			CreatedAt: nostr.Now(),
+			Kind:      k,
+			Tags:      tags,
+			Content:   "signed conduit test payload",
+		}
+		_ = ev.Sign(userSK)
+		if err := clientOff.Publish(ctx, ev); err != nil {
+			t.Fatalf("expected signed Conduit kind:%d to be accepted, got %v", k, err)
+		}
+	}
+
+	// Ephemeral private kinds can never be delivered with NIP-42 disabled, so publishing them MUST fail
+	for _, k := range []nostr.Kind{domain.KindNIP47Request, domain.KindNIP47Response, domain.KindNIP46Bunker} {
+		ev := nostr.Event{
+			PubKey:    userPK,
+			CreatedAt: nostr.Now(),
+			Kind:      k,
+			Tags:      nostr.Tags{{"p", victimPK.Hex()}},
+			Content:   "encrypted-private-payload",
+		}
+		_ = ev.Sign(userSK)
+		if err := clientOff.Publish(ctx, ev); err == nil {
+			t.Fatalf("expected undeliverable ephemeral private kind:%d to be rejected with NIP-42 disabled", k)
+		}
+	}
+
+	// NIP-42 kind:22242 and Blossom HTTP auth kind:24242 MUST be rejected via EVENT and never broadcast
+	for _, credKind := range []nostr.Kind{domain.KindRelayAuth, domain.KindBlossomAuth} {
+		credEv := nostr.Event{
+			PubKey:    userPK,
+			CreatedAt: nostr.Now(),
+			Kind:      credKind,
+			Tags:      nostr.Tags{{"t", "upload"}, {"expiration", "9999999999"}},
+		}
+		_ = credEv.Sign(userSK)
+		if err := clientOff.Publish(ctx, credEv); err == nil {
+			t.Fatalf("expected auth credential kind:%d published as EVENT to be rejected", credKind)
+		}
+		if !rlOff.PreventBroadcast(&khatru.WebSocket{}, nostr.Filter{Kinds: []nostr.Kind{credKind}}, credEv) {
+			t.Fatalf("expected PreventBroadcast to unconditionally block auth credential kind:%d", credKind)
+		}
+	}
+
+	// Unsigned event must be rejected even for an allowed kind
+	unsignedEv := nostr.Event{
+		PubKey:    userPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindOrderMessage,
+		Content:   "unsigned rumor",
+	}
+	unsignedEv.ID = unsignedEv.GetID()
+	if err := clientOff.Publish(ctx, unsignedEv); err == nil {
+		t.Fatalf("expected unsigned kind:16 event to be rejected")
+	}
+
+	// 3d. With NIP-42 disabled, private kinds (NWC, DMs, gift wraps) MUST NOT be readable or broadcast to anyone
+	walletSK := nostr.Generate()
+	walletPK := nostr.GetPublicKey(walletSK)
+	for _, privKind := range []nostr.Kind{domain.KindGiftWrap, domain.KindLegacyDM, domain.KindNIP47Request, domain.KindNIP47Response, domain.KindNIP46Bunker} {
+		offSub, err := clientOff.Subscribe(ctx, nostr.Filter{
+			Kinds: []nostr.Kind{privKind},
+			Tags:  nostr.TagMap{"p": []string{userPK.Hex()}},
+		}, nostr.SubscriptionOptions{})
+		if err == nil {
+			select {
+			case <-offSub.ClosedReason:
+			case <-offSub.EndOfStoredEvents:
+				t.Fatalf("SECURITY FAILURE: private kind:%d subscription allowed with NIP-42 disabled", privKind)
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for private kind:%d rejection with NIP-42 disabled", privKind)
+			}
+			offSub.Unsub()
+		}
+		privEv := nostr.Event{
+			PubKey:    walletPK,
+			CreatedAt: nostr.Now(),
+			Kind:      privKind,
+			Tags:      nostr.Tags{{"p", userPK.Hex()}},
+			Content:   "encrypted-private-payload",
+		}
+		_ = privEv.Sign(walletSK)
+		ws := &khatru.WebSocket{AuthedPublicKeys: []nostr.PubKey{userPK}}
+		if !rlOff.PreventBroadcast(ws, nostr.Filter{Kinds: []nostr.Kind{privKind}}, privEv) {
+			t.Fatalf("SECURITY FAILURE: private kind:%d broadcast allowed with NIP-42 disabled", privKind)
+		}
+	}
+
+	// 3e. NIP-04 kind:4 legacy DMs MUST require NIP-42 participant auth for reads and broadcasts
+	cfgGiftwrap := &config.Config{
+		RelayName:              "ACE Relay DM Auth",
+		RelayPubkey:            relayPK.Hex(),
+		NIP42AuthEnabled:       true,
+		NIP42AuthMode:          "giftwrap",
+		MaxEventTags:           50,
+		WSConnRateLimitPerMin:  60,
+		WSEventRateLimitPerMin: 60,
+	}
+	rlDM := NewKhatruRelay(cfgGiftwrap, nil, memStore, nil, nil)
+	rlDM.StoreEvent = func(context.Context, nostr.Event) error { return nil }
+	rlDM.ReplaceEvent = func(context.Context, nostr.Event) error { return nil }
+	tsDM := httptest.NewServer(rlDM)
+	defer tsDM.Close()
+	dmWSURL := "ws" + strings.TrimPrefix(tsDM.URL, "http")
+	rlDM.ServiceURL = dmWSURL
+
+	senderSK := nostr.Generate()
+	senderPK := nostr.GetPublicKey(senderSK)
+	recipSK := nostr.Generate()
+	recipPK := nostr.GetPublicKey(recipSK)
+	bystanderSK := nostr.Generate()
+
+	bystanderWS, err := nostr.RelayConnect(ctx, dmWSURL, nostr.RelayOptions{})
+	if err != nil {
+		t.Fatalf("connect bystander failed: %v", err)
+	}
+	defer bystanderWS.Close()
+	time.Sleep(50 * time.Millisecond)
+	_ = bystanderWS.Auth(ctx, func(_ context.Context, authEv *nostr.Event) error { return authEv.Sign(bystanderSK) })
+
+	// Nonparticipant MUST be rejected when subscribing to sender/recipient kind:4 DMs and NIP-47/NIP-46 RPCs
+	for _, privKind := range []nostr.Kind{domain.KindLegacyDM, domain.KindNIP47Request, domain.KindNIP47Response, domain.KindNIP46Bunker} {
+		bystanderSub, err := bystanderWS.Subscribe(ctx, nostr.Filter{
+			Kinds: []nostr.Kind{privKind},
+			Tags:  nostr.TagMap{"p": []string{recipPK.Hex()}},
+		}, nostr.SubscriptionOptions{})
+		if err == nil {
+			select {
+			case <-bystanderSub.ClosedReason:
+			case <-bystanderSub.EndOfStoredEvents:
+				t.Fatalf("SECURITY FAILURE: nonparticipant subscription to private kind:%d was allowed", privKind)
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for nonparticipant kind:%d rejection", privKind)
+			}
+			bystanderSub.Unsub()
+		}
+	}
+
+	// Authenticated recipient CAN subscribe and receive live kind:4 DM broadcast
+	recipWS, err := nostr.RelayConnect(ctx, dmWSURL, nostr.RelayOptions{})
+	if err != nil {
+		t.Fatalf("connect recip failed: %v", err)
+	}
+	defer recipWS.Close()
+	time.Sleep(50 * time.Millisecond)
+	if err := recipWS.Auth(ctx, func(_ context.Context, authEv *nostr.Event) error { return authEv.Sign(recipSK) }); err != nil {
+		t.Fatalf("recip NIP-42 AUTH failed: %v", err)
+	}
+	recipSub, err := recipWS.Subscribe(ctx, nostr.Filter{
+		Kinds: []nostr.Kind{domain.KindLegacyDM},
+		Tags:  nostr.TagMap{"p": []string{recipPK.Hex()}},
+	}, nostr.SubscriptionOptions{})
+	if err != nil {
+		t.Fatalf("authenticated recipient kind:4 subscribe failed: %v", err)
+	}
+	defer recipSub.Unsub()
+	<-recipSub.EndOfStoredEvents
+
+	dmEv := nostr.Event{
+		PubKey:    senderPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindLegacyDM,
+		Tags:      nostr.Tags{{"p", recipPK.Hex()}},
+		Content:   "ciphertext?iv=abc",
+	}
+	_ = dmEv.Sign(senderSK)
+	if err := bystanderWS.Publish(ctx, dmEv); err != nil {
+		t.Fatalf("publish signed kind:4 DM failed: %v", err)
+	}
+	select {
+	case got := <-recipSub.Events:
+		if got.ID != dmEv.ID {
+			t.Fatalf("unexpected DM id received by recipient: %s", got.ID.Hex())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected authenticated recipient to receive kind:4 DM broadcast")
+	}
+
+	// Wallet Connect kind:23195 reply is delivered to the authenticated #p recipient
+	nwcReplySub, err := recipWS.Subscribe(ctx, nostr.Filter{
+		Kinds: []nostr.Kind{domain.KindNIP47Response},
+		Tags:  nostr.TagMap{"p": []string{recipPK.Hex()}},
+	}, nostr.SubscriptionOptions{})
+	if err != nil {
+		t.Fatalf("subscribe NWC reply failed: %v", err)
+	}
+	defer nwcReplySub.Unsub()
+	<-nwcReplySub.EndOfStoredEvents
+	nwcResp := nostr.Event{
+		PubKey:    walletPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindNIP47Response,
+		Tags:      nostr.Tags{{"p", recipPK.Hex()}},
+		Content:   "encrypted-nwc-reply",
+	}
+	_ = nwcResp.Sign(walletSK)
+	if err := bystanderWS.Publish(ctx, nwcResp); err != nil {
+		t.Fatalf("publish NWC 23195 reply failed: %v", err)
+	}
+	select {
+	case got := <-nwcReplySub.Events:
+		if got.ID != nwcResp.ID {
+			t.Fatalf("unexpected NWC reply id: %s", got.ID.Hex())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for NWC kind:23195 reply broadcast")
+	}
+
+	// 3f. effectiveListingCap uses configured free cap for legacy free profiles and expired paid profiles
+	now := time.Now()
+	past := now.Add(-time.Hour)
+	future := now.Add(time.Hour)
+	if got := effectiveListingCap("free", 10, nil, 25, now); got != 25 {
+		t.Fatalf("expected free profile with storedCap=10 to get 25, got %d", got)
+	}
+	if got := effectiveListingCap("pro", 250, &past, 25, now); got != 25 {
+		t.Fatalf("expected expired pro profile to fall back to 25, got %d", got)
+	}
+	if got := effectiveListingCap("pro", 250, &future, 25, now); got != 250 {
+		t.Fatalf("expected active pro profile to keep 250, got %d", got)
+	}
+	if got := effectiveListingCap("starter", 15, &future, 25, now); got != 15 {
+		t.Fatalf("expected active paid tier with cap below free tier to keep 15, got %d", got)
+	}
+	if got := effectiveListingCap("restricted", 0, &future, 25, now); got != 0 {
+		t.Fatalf("expected active zero-cap paid tier to remain 0 (not free cap), got %d", got)
+	}
+
 	// 4. RejectConnection must ignore spoofed X-Forwarded-For when TRUSTED_PROXY_CIDRS is empty
 	cfgRate := &config.Config{
 		RelayName:             "ACE Rate Test",
@@ -185,5 +500,151 @@ func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
 	}
 	if !blocked {
 		t.Fatalf("SECURITY FAILURE: rotating spoofed X-Forwarded-For bypassed WebSocket RejectConnection rate limiter")
+	}
+}
+
+func TestNWCProvider_CreateAndLookupInvoiceAgainstGiftWrapACERelay(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	relaySK := nostr.Generate()
+	relayPK := nostr.GetPublicKey(relaySK)
+	cfg := &config.Config{
+		RelayName:              "ACE NWC GiftWrap Test",
+		RelayPrivkey:           nostr.HexEncodeToString(relaySK[:]),
+		RelayPubkey:            relayPK.Hex(),
+		NIP42AuthEnabled:       true,
+		NIP42AuthMode:          "giftwrap",
+		WSConnRateLimitPerMin:  300,
+		WSEventRateLimitPerMin: 600,
+		MaxEventTags:           64,
+		FreeTierListingCap:     25,
+	}
+	memStore := &PostgresStore{}
+	rl := NewKhatruRelay(cfg, nil, memStore, nil, nil)
+	rl.StoreEvent = func(context.Context, nostr.Event) error { return nil }
+	rl.ReplaceEvent = func(context.Context, nostr.Event) error { return nil }
+	srv := httptest.NewServer(rl)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	cfg.RelayServiceURL = wsURL
+
+	walletSK := nostr.Generate()
+	walletPK := nostr.GetPublicKey(walletSK)
+	clientSK := nostr.Generate()
+
+	// Connect mock wallet service to ACE in giftwrap mode and authenticate via NIP-42
+	walletWS, err := nostr.RelayConnect(ctx, wsURL, nostr.RelayOptions{})
+	if err != nil {
+		t.Fatalf("wallet connect failed: %v", err)
+	}
+	defer walletWS.Close()
+	time.Sleep(50 * time.Millisecond)
+	if err := walletWS.Auth(ctx, func(_ context.Context, authEv *nostr.Event) error {
+		return authEv.Sign(walletSK)
+	}); err != nil {
+		t.Fatalf("wallet NIP-42 auth failed: %v", err)
+	}
+
+	reqSub, err := walletWS.Subscribe(ctx, nostr.Filter{
+		Kinds: []nostr.Kind{domain.KindNIP47Request},
+		Tags:  nostr.TagMap{"p": []string{walletPK.Hex()}},
+	}, nostr.SubscriptionOptions{})
+	if err != nil {
+		t.Fatalf("wallet subscribe kind:23194 failed: %v", err)
+	}
+	defer reqSub.Unsub()
+	<-reqSub.EndOfStoredEvents
+
+	preimageHex := strings.Repeat("ab", 32)
+	preimageBytes, _ := hex.DecodeString(preimageHex)
+	hashSum := sha256.Sum256(preimageBytes)
+	paymentHash := hex.EncodeToString(hashSum[:])
+
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case reqEv, ok := <-reqSub.Events:
+				if !ok {
+					return
+				}
+				convKey, err := nip44.GenerateConversationKey(reqEv.PubKey, walletSK)
+				if err != nil {
+					continue
+				}
+				plain, err := nip44.Decrypt(reqEv.Content, convKey)
+				if err != nil {
+					continue
+				}
+				var reqMap map[string]any
+				_ = json.Unmarshal([]byte(plain), &reqMap)
+				method, _ := reqMap["method"].(string)
+
+				var respPayload map[string]any
+				switch method {
+				case "make_invoice":
+					respPayload = map[string]any{
+						"result_type": "make_invoice",
+						"result": map[string]any{
+							"invoice":      "lnbc2500n1ptestinvoice",
+							"payment_hash": paymentHash,
+						},
+					}
+				case "lookup_invoice":
+					respPayload = map[string]any{
+						"result_type": "lookup_invoice",
+						"result": map[string]any{
+							"state":        "settled",
+							"settled_at":   float64(time.Now().Unix()),
+							"preimage":     preimageHex,
+							"payment_hash": paymentHash,
+							"amount":       float64(250000),
+						},
+					}
+				}
+				respBytes, _ := json.Marshal(respPayload)
+				encResp, _ := nip44.Encrypt(string(respBytes), convKey)
+				reply := nostr.Event{
+					PubKey:    walletPK,
+					CreatedAt: nostr.Now(),
+					Kind:      domain.KindNIP47Response,
+					Tags: nostr.Tags{
+						{"p", reqEv.PubKey.Hex()},
+						{"e", reqEv.ID.Hex()},
+						{"encryption", "nip44_v2"},
+					},
+					Content: encResp,
+				}
+				_ = reply.Sign(walletSK)
+				_ = walletWS.Publish(ctx, reply)
+			}
+		}
+	}()
+
+	nwcURI := "nostr+walletconnect://" + walletPK.Hex() +
+		"?relay=" + url.QueryEscape(wsURL) +
+		"&secret=" + nostr.HexEncodeToString(clientSK[:])
+	provider, err := payments.NewNWCProvider(nwcURI)
+	if err != nil {
+		t.Fatalf("NewNWCProvider failed: %v", err)
+	}
+
+	inv, err := provider.CreateInvoice(ctx, 250, "Pro upgrade", 600)
+	if err != nil {
+		t.Fatalf("CreateInvoice against giftwrap ACE Relay failed: %v", err)
+	}
+	if inv.Bolt11 != "lnbc2500n1ptestinvoice" || inv.PaymentHash != paymentHash {
+		t.Fatalf("unexpected invoice result: %+v", inv)
+	}
+
+	status, err := provider.LookupInvoice(ctx, paymentHash)
+	if err != nil {
+		t.Fatalf("LookupInvoice against giftwrap ACE Relay failed: %v", err)
+	}
+	if !status.Settled || status.Preimage != preimageHex || status.AmountSats != 250 {
+		t.Fatalf("unexpected LookupInvoice status: %+v", status)
 	}
 }

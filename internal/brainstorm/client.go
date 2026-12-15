@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -48,20 +50,62 @@ type relayHealth struct {
 	openUntil time.Time
 }
 
-type Service struct {
-	cfg        *config.Config
-	db         *pgxpool.Pool
-	reconciler *reconcile.Reconciler
-	mu         sync.RWMutex
-	breaker    map[string]*relayHealth
+type nip85BackfillState struct {
+	windowSinceTS   int64
+	windowMaxTS     int64
+	nextUntil       nostr.Timestamp
+	nextLimit       int
+	tieTS           int64
+	tieAuthorIdx    int
+	capLimit        int
+	pendingShort    int
+	pendingShardMax int
+	completedWindow bool
+	ingestedHeadIDs map[nostr.ID]struct{}
 }
+
+type Service struct {
+	cfg                  *config.Config
+	db                   *pgxpool.Pool
+	reconciler           *reconcile.Reconciler
+	mu                   sync.RWMutex
+	breaker              map[string]*relayHealth
+	negWoTCache          map[string]time.Time
+	wotAttemptedAt       map[string]time.Time
+	nip85Cursors         map[string]int64
+	nip85Backfills       map[string]*nip85BackfillState
+	nip85PageLimit       int
+	nip85MaxPages        int
+	nip85MaxTieLimit     int
+	nip85HeadBudget      time.Duration
+	nip85WriteBudget     time.Duration
+	wotHydrateChunkSize  int
+	wotHydrateMaxPerCall int
+	categorySearchBudget time.Duration
+	persistFn            func(ctx context.Context, ev nostr.Event, originRelay string) error
+	loadCursorFn         func(ctx context.Context, relayURL string) (int64, error)
+	saveCursorFn         func(ctx context.Context, relayURL, role string, maxTS int64) error
+}
+
+const (
+	negWoTCooldownTTL           = 3 * time.Minute
+	defaultWoTHydrateChunk      = 50
+	defaultWoTHydrateMaxBatch   = 200
+	defaultCategorySearchBudget = 4 * time.Second
+	defaultNIP85HeadBudget      = 3 * time.Second
+	defaultNIP85WriteBudget     = 10 * time.Second
+)
 
 func NewService(cfg *config.Config, db *pgxpool.Pool, reconciler *reconcile.Reconciler) *Service {
 	return &Service{
-		cfg:        cfg,
-		db:         db,
-		reconciler: reconciler,
-		breaker:    make(map[string]*relayHealth),
+		cfg:            cfg,
+		db:             db,
+		reconciler:     reconciler,
+		breaker:        make(map[string]*relayHealth),
+		negWoTCache:    make(map[string]time.Time),
+		wotAttemptedAt: make(map[string]time.Time),
+		nip85Cursors:   make(map[string]int64),
+		nip85Backfills: make(map[string]*nip85BackfillState),
 	}
 }
 
@@ -165,64 +209,310 @@ func (s *Service) preloadCategories(ctx context.Context) {
 	rows.Close()
 
 	for _, c := range cats {
-		res, err := s.Search(ctx, SearchRequest{
-			Scope:          "category",
-			Query:          c.q,
-			ObserverPubkey: s.cfg.ConduitRootObserverPubkey,
-			MinWoT:         s.cfg.MinDiscoverWoT,
-			Limit:          60,
-		})
-		if err == nil && len(res.Coordinates) > 0 {
+		coords, _ := s.ResolveCategoryCoordinates(ctx, c.q)
+		if len(coords) > 0 {
 			_, _ = s.db.Exec(ctx, `
 				UPDATE public.category_feeds
 				SET cached_listing_coordinates = $2, last_preloaded_at = NOW(), updated_at = NOW()
-				WHERE slug = $1`, c.slug, res.Coordinates)
+				WHERE slug = $1`, c.slug, coords)
 		}
 	}
 }
 
-func (s *Service) runSyncPass(ctx context.Context) {
-	seen := make(map[string]struct{})
-	allRelays := append([]string{}, s.cfg.BrainstormNIP85Relays...)
-	allRelays = append(allRelays, s.cfg.BrainstormSearchRelays...)
-
-	for _, rURL := range allRelays {
-		if _, dup := seen[rURL]; dup {
-			continue
-		}
-		seen[rURL] = struct{}{}
-		if s.isCircuitOpen(rURL) {
-			continue
-		}
-
-		syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		err := s.syncSingleRelay(syncCtx, rURL)
-		cancel()
-
-		if err != nil {
-			s.recordFailure(ctx, rURL, "sync", err)
-			log.Printf("[brainstorm] sync failed on %s: %v", rURL, err)
-		} else {
-			s.recordSuccess(ctx, rURL, "sync")
-		}
+// ResolveCategoryCoordinates executes the category query for background preloading (shopper-independent)
+// and falls back to round-robin per-keyword union when Brainstorm's multi-word AND query returns no results.
+func (s *Service) ResolveCategoryCoordinates(ctx context.Context, query string) ([]string, string) {
+	if s == nil || s.cfg == nil {
+		return nil, "category_empty"
 	}
+	return s.ResolveCategoryCoordinatesForRequest(ctx, query, "", s.cfg.MinDiscoverWoT, 60)
 }
 
-func (s *Service) syncSingleRelay(ctx context.Context, relayURL string) error {
-	var sinceTS int64
-	if s.db != nil {
-		_ = s.db.QueryRow(ctx, `SELECT COALESCE(last_cursor_ts, 0) FROM public.relay_sync_state WHERE relay_url = $1`, relayURL).Scan(&sinceTS)
+func (s *Service) effectiveCategorySearchBudget() time.Duration {
+	if s != nil && s.categorySearchBudget > 0 {
+		return s.categorySearchBudget
+	}
+	return defaultCategorySearchBudget
+}
+
+// ResolveCategoryCoordinatesForRequest resolves category coordinates using the caller's shopper country,
+// minimum WoT floor, and candidate limit across both the full query and per-keyword fallback paths,
+// bounded by a single shared upstream budget shorter than the HTTP route deadline.
+func (s *Service) ResolveCategoryCoordinatesForRequest(ctx context.Context, query, country string, minWoT float64, limit int) ([]string, string) {
+	if s == nil || s.cfg == nil {
+		return nil, "category_empty"
+	}
+	if limit <= 0 {
+		limit = 60
+	}
+	budgetCtx, cancel := context.WithTimeout(ctx, s.effectiveCategorySearchBudget())
+	defer cancel()
+
+	res, err := s.Search(budgetCtx, SearchRequest{
+		Scope:          "category",
+		Query:          query,
+		Country:        country,
+		ObserverPubkey: s.cfg.ConduitRootObserverPubkey,
+		MinWoT:         minWoT,
+		Limit:          limit,
+	})
+	if err == nil && len(res.Coordinates) > 0 {
+		return res.Coordinates, res.Source
+	}
+	terms := uniqueSearchTerms(query)
+	if len(terms) <= 1 || budgetCtx.Err() != nil {
+		if err == nil && res != nil {
+			return nil, res.Source
+		}
+		return nil, "category_empty"
+	}
+	perTermLimit := 20
+	if limit > perTermLimit {
+		perTermLimit = limit
+	}
+	var resMu sync.Mutex
+	termResults := make([][]string, len(terms))
+	termSources := make([]string, len(terms))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for idx, term := range terms {
+		if budgetCtx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func(i int, kw string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-budgetCtx.Done():
+				return
+			}
+			tRes, tErr := s.Search(budgetCtx, SearchRequest{
+				Scope:          "category",
+				Query:          kw,
+				Country:        country,
+				ObserverPubkey: s.cfg.ConduitRootObserverPubkey,
+				MinWoT:         minWoT,
+				Limit:          perTermLimit,
+			})
+			if tErr == nil && len(tRes.Coordinates) > 0 {
+				resMu.Lock()
+				termResults[i] = tRes.Coordinates
+				termSources[i] = tRes.Source
+				resMu.Unlock()
+			}
+		}(idx, term)
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-budgetCtx.Done():
 	}
 
-	relay, err := nostr.RelayConnect(ctx, relayURL, nostr.RelayOptions{})
-	if err != nil {
-		return err
+	resMu.Lock()
+	termLists := make([][]string, 0, len(terms))
+	source := "category_term_union"
+	for i := range terms {
+		if len(termResults[i]) > 0 {
+			termLists = append(termLists, termResults[i])
+			if termSources[i] != "" {
+				source = termSources[i]
+			}
+		}
 	}
-	defer relay.Close()
+	resMu.Unlock()
+	return mergeCategoryTermCoords(termLists, limit), source
+}
 
+// SearchCategoryWithQuery executes a query-specific category search (<category term> + <q>)
+// using the caller's country and minWoT floor within a single shared upstream budget so
+// local PostgreSQL queries always retain headroom inside the HTTP route deadline.
+func (s *Service) SearchCategoryWithQuery(ctx context.Context, categoryQuery, shopperQuery, country string, minWoT float64, limit int) ([]string, string) {
+	if s == nil || s.cfg == nil {
+		return nil, "category_query"
+	}
+	q := strings.TrimSpace(shopperQuery)
+	if q == "" {
+		return s.ResolveCategoryCoordinatesForRequest(ctx, categoryQuery, country, minWoT, limit)
+	}
+	if limit <= 0 {
+		limit = 60
+	}
+	budgetCtx, cancel := context.WithTimeout(ctx, s.effectiveCategorySearchBudget())
+	defer cancel()
+
+	terms := uniqueSearchTerms(categoryQuery)
+	if len(terms) <= 1 {
+		combined := q
+		if len(terms) == 1 && !strings.EqualFold(terms[0], q) {
+			combined = terms[0] + " " + q
+		}
+		res, err := s.Search(budgetCtx, SearchRequest{
+			Scope:          "category",
+			Query:          combined,
+			Country:        country,
+			ObserverPubkey: s.cfg.ConduitRootObserverPubkey,
+			MinWoT:         minWoT,
+			Limit:          limit,
+		})
+		if err == nil && res != nil {
+			return res.Coordinates, res.Source
+		}
+		return nil, "category_query"
+	}
+
+	var resMu sync.Mutex
+	termResults := make([][]string, len(terms))
+	termSources := make([]string, len(terms))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for idx, term := range terms {
+		if budgetCtx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func(i int, kw string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-budgetCtx.Done():
+				return
+			}
+			combined := kw + " " + q
+			if strings.EqualFold(kw, q) {
+				combined = q
+			}
+			tRes, tErr := s.Search(budgetCtx, SearchRequest{
+				Scope:          "category",
+				Query:          combined,
+				Country:        country,
+				ObserverPubkey: s.cfg.ConduitRootObserverPubkey,
+				MinWoT:         minWoT,
+				Limit:          limit,
+			})
+			if tErr == nil && len(tRes.Coordinates) > 0 {
+				resMu.Lock()
+				termResults[i] = tRes.Coordinates
+				termSources[i] = tRes.Source
+				resMu.Unlock()
+			}
+		}(idx, term)
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-budgetCtx.Done():
+	}
+
+	resMu.Lock()
+	termLists := make([][]string, 0, len(terms))
+	source := "category_query_union"
+	for i := range terms {
+		if len(termResults[i]) > 0 {
+			termLists = append(termLists, termResults[i])
+			if termSources[i] != "" {
+				source = termSources[i]
+			}
+		}
+	}
+	resMu.Unlock()
+	return mergeCategoryTermCoords(termLists, max(limit, 100)), source
+}
+
+// UniqueSearchTerms splits a whitespace-delimited query into lowercase unique tokens in order.
+func UniqueSearchTerms(query string) []string {
+	return uniqueSearchTerms(query)
+}
+
+func uniqueSearchTerms(query string) []string {
+	raw := strings.Fields(query)
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, term := range raw {
+		key := strings.ToLower(term)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, term)
+	}
+	return out
+}
+
+func mergeCategoryTermCoords(termLists [][]string, maxCoords int) []string {
+	if maxCoords <= 0 || len(termLists) == 0 {
+		return nil
+	}
+	coords := make([]string, 0, maxCoords)
+	seen := make(map[string]struct{}, maxCoords)
+	for depth := 0; len(coords) < maxCoords; depth++ {
+		progressed := false
+		for _, list := range termLists {
+			if depth >= len(list) {
+				continue
+			}
+			progressed = true
+			coord := list[depth]
+			if _, dup := seen[coord]; dup {
+				continue
+			}
+			seen[coord] = struct{}{}
+			coords = append(coords, coord)
+			if len(coords) >= maxCoords {
+				break
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	return coords
+}
+
+func (s *Service) trustedSignerPubKeys() []nostr.PubKey {
+	if s == nil || s.cfg == nil || len(s.cfg.BrainstormTrustedSigners) == 0 {
+		return nil
+	}
+	out := make([]nostr.PubKey, 0, len(s.cfg.BrainstormTrustedSigners))
+	seen := make(map[string]struct{}, len(s.cfg.BrainstormTrustedSigners))
+	for _, raw := range s.cfg.BrainstormTrustedSigners {
+		hexPK := strings.ToLower(strings.TrimSpace(raw))
+		if _, dup := seen[hexPK]; dup {
+			continue
+		}
+		if pk, err := nostr.PubKeyFromHex(hexPK); err == nil {
+			seen[hexPK] = struct{}{}
+			out = append(out, pk)
+		}
+	}
+	return out
+}
+
+func buildNIP85SyncFilter(signers []nostr.PubKey, sinceTS int64) nostr.Filter {
+	filter := nostr.Filter{
+		Kinds:   []nostr.Kind{domain.KindNIP85UserAssert},
+		Authors: signers,
+		Limit:   400,
+	}
+	if sinceTS > 60 {
+		filter.Since = nostr.Timestamp(sinceTS - 60)
+	}
+	return filter
+}
+
+func buildSearchSyncFilter(observerHex string, sinceTS int64) nostr.Filter {
 	filter := nostr.Filter{
 		Kinds: []nostr.Kind{
-			domain.KindNIP85UserAssert,
 			domain.KindProductListing,
 			domain.KindShippingOption,
 			domain.KindEventMarket,
@@ -236,46 +526,1264 @@ func (s *Service) syncSingleRelay(ctx context.Context, relayURL string) error {
 	if sinceTS > 60 {
 		filter.Since = nostr.Timestamp(sinceTS - 60)
 	}
-	if s.cfg.ConduitRootObserverPubkey != "" {
-		filter.Search = "observer:" + s.cfg.ConduitRootObserverPubkey
+	if obs := strings.ToLower(strings.TrimSpace(observerHex)); obs != "" {
+		filter.Search = "observer:" + obs
+	}
+	return filter
+}
+
+func (s *Service) runSyncPass(ctx context.Context) {
+	searchSet := make(map[string]struct{}, len(s.cfg.BrainstormSearchRelays))
+	for _, rURL := range s.cfg.BrainstormSearchRelays {
+		searchSet[rURL] = struct{}{}
 	}
 
-	sub, err := relay.Subscribe(ctx, filter, nostr.SubscriptionOptions{})
+	// 1. NIP-85 WoT assertion sync (plain NIP-01 filter without Search, scoped to trusted signers)
+	if signers := s.trustedSignerPubKeys(); len(signers) > 0 {
+		seenNIP85 := make(map[string]struct{}, len(s.cfg.BrainstormNIP85Relays))
+		for _, rURL := range s.cfg.BrainstormNIP85Relays {
+			if _, dup := seenNIP85[rURL]; dup {
+				continue
+			}
+			seenNIP85[rURL] = struct{}{}
+			if s.isCircuitOpen(rURL) {
+				continue
+			}
+			_, sharedWithSearch := searchSet[rURL]
+			syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			err := s.syncNIP85Relay(syncCtx, rURL, signers, sharedWithSearch)
+			cancel()
+
+			if err != nil {
+				s.recordFailure(ctx, rURL, "nip85", err)
+				log.Printf("[brainstorm] nip85 sync failed on %s: %v", rURL, err)
+			} else {
+				s.recordSuccess(ctx, rURL, "nip85")
+			}
+		}
+	}
+
+	// 2. NIP-50 commerce & label sync over Brainstorm search relays
+	seenSearch := make(map[string]struct{}, len(s.cfg.BrainstormSearchRelays))
+	for _, rURL := range s.cfg.BrainstormSearchRelays {
+		if _, dup := seenSearch[rURL]; dup {
+			continue
+		}
+		seenSearch[rURL] = struct{}{}
+		if s.isCircuitOpen(rURL) {
+			continue
+		}
+
+		syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		err := s.syncSearchRelay(syncCtx, rURL)
+		cancel()
+
+		if err != nil {
+			s.recordFailure(ctx, rURL, "search", err)
+			log.Printf("[brainstorm] search sync failed on %s: %v", rURL, err)
+		} else {
+			s.recordSuccess(ctx, rURL, "search")
+		}
+	}
+}
+
+const (
+	defaultNIP85SyncPageLimit = 400
+	maxNIP85SyncPages         = 25
+	maxNIP85TiePageLimit      = 4096
+)
+
+func (s *Service) effectiveNIP85PageLimit() int {
+	if s != nil && s.nip85PageLimit > 0 {
+		return s.nip85PageLimit
+	}
+	return defaultNIP85SyncPageLimit
+}
+
+func (s *Service) effectiveNIP85MaxPages() int {
+	if s != nil && s.nip85MaxPages > 0 {
+		return s.nip85MaxPages
+	}
+	return maxNIP85SyncPages
+}
+
+func (s *Service) effectiveNIP85MaxTieLimit() int {
+	if s != nil && s.nip85MaxTieLimit > 0 {
+		return s.nip85MaxTieLimit
+	}
+	return maxNIP85TiePageLimit
+}
+
+func (s *Service) effectiveNIP85WriteBudget() time.Duration {
+	if s != nil && s.nip85WriteBudget > 0 {
+		return s.nip85WriteBudget
+	}
+	return defaultNIP85WriteBudget
+}
+
+var (
+	errNIP85CappedWindow         = errors.New("nip85 relay capped an exact-second window that cannot be drained")
+	errNIP85WriteBudgetExhausted = errors.New("nip85 write budget exhausted")
+)
+
+// persistNIP85Batch persists evs in order under an aggregate write budget that is independent of the fetch
+// deadline but still honors caller cancellation. It returns how many leading events were persisted.
+func (s *Service) persistNIP85Batch(ctx context.Context, relayURL string, evs []nostr.Event) (int, error) {
+	if len(evs) == 0 {
+		return 0, nil
+	}
+	if ctx.Err() == context.Canceled {
+		return 0, ctx.Err()
+	}
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.effectiveNIP85WriteBudget())
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() {
+		if ctx.Err() == context.Canceled {
+			cancel()
+		}
+	})
+	defer stop()
+
+	for i, ev := range evs {
+		if err := writeCtx.Err(); err != nil {
+			if ctx.Err() == context.Canceled {
+				return i, ctx.Err()
+			}
+			return i, fmt.Errorf("%w after %d/%d assertions from %s", errNIP85WriteBudgetExhausted, i, len(evs), relayURL)
+		}
+		pCtx, pCancel := context.WithTimeout(writeCtx, 5*time.Second)
+		err := s.persistRawAndReconcile(pCtx, ev, relayURL)
+		pCancel()
+		if err != nil && !reconcile.IsPermanentRejection(err) {
+			if writeCtx.Err() != nil && ctx.Err() != context.Canceled {
+				return i, fmt.Errorf("%w after %d/%d assertions from %s: %v", errNIP85WriteBudgetExhausted, i, len(evs), relayURL, err)
+			}
+			return i, err
+		}
+	}
+	return len(evs), nil
+}
+
+func (s *Service) effectiveNIP85HeadBudget() time.Duration {
+	if s != nil && s.nip85HeadBudget > 0 {
+		return s.nip85HeadBudget
+	}
+	return defaultNIP85HeadBudget
+}
+
+// ingestNIP85HeadOpportunistic runs a strictly bounded opportunistic head poll (including DB writes)
+// during an active backfill without detaching writes past headBudget and skipping already-ingested head IDs.
+func (s *Service) ingestNIP85HeadOpportunistic(
+	parentCtx context.Context,
+	relayURL string,
+	signers []nostr.PubKey,
+	windowMaxTS int64,
+	baseLimit int,
+	ingested map[nostr.ID]struct{},
+) {
+	if windowMaxTS <= 0 || parentCtx.Err() != nil {
+		return
+	}
+	headCtx, cancel := context.WithTimeout(context.WithoutCancel(parentCtx), s.effectiveNIP85HeadBudget())
+	defer cancel()
+
+	relay, err := nostr.RelayConnect(headCtx, relayURL, nostr.RelayOptions{})
+	if err != nil {
+		return
+	}
+	defer relay.Close()
+
+	headFilter := nostr.Filter{
+		Kinds:   []nostr.Kind{domain.KindNIP85UserAssert},
+		Authors: signers,
+		Since:   nostr.Timestamp(windowMaxTS),
+		Limit:   baseLimit,
+	}
+	sub, err := relay.Subscribe(headCtx, headFilter, nostr.SubscriptionOptions{})
+	if err != nil {
+		return
+	}
+	var fresh []nostr.Event
+HeadFetch:
+	for {
+		select {
+		case <-parentCtx.Done():
+			if parentCtx.Err() == context.Canceled {
+				sub.Unsub()
+				return
+			}
+			break HeadFetch
+		case <-headCtx.Done():
+			break HeadFetch
+		case <-sub.EndOfStoredEvents:
+			break HeadFetch
+		case ev, ok := <-sub.Events:
+			if !ok {
+				break HeadFetch
+			}
+			if _, already := ingested[ev.ID]; already {
+				continue
+			}
+			if ev.CheckID() && ev.VerifySignature() {
+				fresh = append(fresh, ev)
+			}
+		}
+	}
+	sub.Unsub()
+
+	for _, ev := range fresh {
+		if headCtx.Err() != nil || parentCtx.Err() == context.Canceled {
+			break
+		}
+		if err := s.persistRawAndReconcile(headCtx, ev, relayURL); err == nil && headCtx.Err() == nil && parentCtx.Err() != context.Canceled {
+			if len(ingested) < 8192 {
+				ingested[ev.ID] = struct{}{}
+			}
+		}
+	}
+}
+
+func (s *Service) loadNIP85Cursor(ctx context.Context, relayURL string, useMemoryCursor bool) int64 {
+	if useMemoryCursor {
+		s.mu.RLock()
+		cur := s.nip85Cursors[relayURL]
+		s.mu.RUnlock()
+		return cur
+	}
+	if s.loadCursorFn != nil {
+		cCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		cur, err := s.loadCursorFn(cCtx, relayURL)
+		cancel()
+		if err == nil {
+			return cur
+		}
+		return 0
+	}
+	if s.db != nil {
+		var sinceTS int64
+		cCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = s.db.QueryRow(cCtx, `SELECT COALESCE(last_cursor_ts, 0) FROM public.relay_sync_state WHERE relay_url = $1`, relayURL).Scan(&sinceTS)
+		cancel()
+		return sinceTS
+	}
+	return 0
+}
+
+func (s *Service) commitNIP85Cursor(ctx context.Context, relayURL string, sinceTS, maxTS int64, useMemoryCursor bool) error {
+	if useMemoryCursor {
+		s.mu.Lock()
+		if maxTS > s.nip85Cursors[relayURL] {
+			s.nip85Cursors[relayURL] = maxTS
+		}
+		delete(s.nip85Backfills, relayURL)
+		s.mu.Unlock()
+		return nil
+	}
+	if maxTS > sinceTS && (s.db != nil || s.saveCursorFn != nil) {
+		if err := s.saveSyncCursor(ctx, relayURL, "nip85", maxTS); err != nil {
+			// Retain a completed-window checkpoint so the next pass commits maxTS without replaying the backfill.
+			s.mu.Lock()
+			if s.nip85Backfills == nil {
+				s.nip85Backfills = make(map[string]*nip85BackfillState)
+			}
+			s.nip85Backfills[relayURL] = &nip85BackfillState{
+				windowSinceTS:   sinceTS,
+				windowMaxTS:     maxTS,
+				completedWindow: true,
+			}
+			s.mu.Unlock()
+			return err
+		}
+	}
+	s.mu.Lock()
+	delete(s.nip85Backfills, relayURL)
+	s.mu.Unlock()
+	return nil
+}
+
+type nip85PullProgress struct {
+	highestTS    int64
+	nextUntil    nostr.Timestamp
+	nextLimit    int
+	tieTS        int64
+	tieAuthorIdx int
+	// capLimit is the verified upstream response cap (0 = unknown); pendingShort is the size of a short page
+	// whose oldest second is being drained before probing strictly older assertions to verify the cap, and
+	// pendingShardMax is the largest exact-second shard seen while that verification is pending.
+	capLimit        int
+	pendingShort    int
+	pendingShardMax int
+	complete        bool
+}
+
+type nip85PageBoundary struct {
+	end  int
+	prog nip85PullProgress
+}
+
+// nip85FetchedPage is a regular (non-shard) page whose assertions occupy toReconcile[start:end].
+type nip85FetchedPage struct {
+	start, end int
+	until      nostr.Timestamp
+}
+
+func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers []nostr.PubKey, useMemoryCursor bool) error {
+	sinceTS := s.loadNIP85Cursor(ctx, relayURL, useMemoryCursor)
+
+	baseLimit := s.effectiveNIP85PageLimit()
+	maxPages := s.effectiveNIP85MaxPages()
+	maxTieLimit := s.effectiveNIP85MaxTieLimit()
+
+	var cp *nip85BackfillState
+	var ingestedHead map[nostr.ID]struct{}
+	s.mu.RLock()
+	if existing := s.nip85Backfills[relayURL]; existing != nil && existing.windowSinceTS == sinceTS {
+		cpCopy := *existing
+		ingestedHead = make(map[nostr.ID]struct{}, len(existing.ingestedHeadIDs))
+		for id := range existing.ingestedHeadIDs {
+			ingestedHead[id] = struct{}{}
+		}
+		cpCopy.ingestedHeadIDs = ingestedHead
+		cp = &cpCopy
+	}
+	s.mu.RUnlock()
+
+	// If a previous pass finished reconciling the entire backfill window and only failed to save the cursor,
+	// commit that pending cursor first before running incremental forward sync.
+	if cp != nil && cp.completedWindow {
+		if err := s.commitNIP85Cursor(ctx, relayURL, sinceTS, cp.windowMaxTS, useMemoryCursor); err != nil {
+			return err
+		}
+		sinceTS = cp.windowMaxTS
+		cp = nil
+	}
+
+	// Capture the caller's historical deadline budget upfront before any opportunistic head poll
+	// so head writes can never consume or cancel the historical backfill's reserved deadline.
+	var origHistBudget time.Duration
+	if dl, ok := ctx.Deadline(); ok {
+		origHistBudget = time.Until(dl)
+	}
+
+	startFilter := buildNIP85SyncFilter(signers, sinceTS)
+	startFilter.Limit = baseLimit
+	windowMaxTS := sinceTS
+	initTieTS := int64(0)
+	initTieAuthor := 0
+	initCapLimit := 0
+	var initPending [2]int
+
+	if cp != nil {
+		if cp.windowMaxTS > windowMaxTS {
+			windowMaxTS = cp.windowMaxTS
+		}
+		if ingestedHead == nil {
+			ingestedHead = make(map[nostr.ID]struct{})
+		}
+		// While an older backfill checkpoint is active, opportunistically ingest newly published head
+		// assertions within an independent bounded budget (including DB writes), while keeping windowMaxTS
+		// pinned to the historical window's original high watermark until backfill finishes.
+		s.ingestNIP85HeadOpportunistic(ctx, relayURL, signers, windowMaxTS, baseLimit, ingestedHead)
+
+		startFilter.Until = cp.nextUntil
+		if cp.nextLimit > 0 {
+			startFilter.Limit = cp.nextLimit
+		}
+		initTieTS = cp.tieTS
+		initTieAuthor = cp.tieAuthorIdx
+		initCapLimit = cp.capLimit
+		initPending = [2]int{cp.pendingShort, cp.pendingShardMax}
+	}
+
+	histCtx := ctx
+	var histCancel context.CancelFunc
+	if cp != nil && origHistBudget > 0 && ctx.Err() != context.Canceled {
+		histCtx, histCancel = context.WithTimeout(context.WithoutCancel(ctx), origHistBudget)
+		stopProp := context.AfterFunc(ctx, func() {
+			if ctx.Err() == context.Canceled {
+				histCancel()
+			}
+		})
+		defer stopProp()
+		defer histCancel()
+	}
+
+	_, prog, err := s.pullNIP85PagesWithShards(histCtx, relayURL, signers, startFilter, baseLimit, windowMaxTS, initTieTS, initTieAuthor, initCapLimit, initPending, maxPages, maxTieLimit)
+	if !prog.complete && (prog.nextUntil > 0 || prog.tieTS > 0) {
+		s.mu.Lock()
+		if s.nip85Backfills == nil {
+			s.nip85Backfills = make(map[string]*nip85BackfillState)
+		}
+		s.nip85Backfills[relayURL] = &nip85BackfillState{
+			windowSinceTS:   sinceTS,
+			windowMaxTS:     prog.highestTS,
+			nextUntil:       prog.nextUntil,
+			nextLimit:       prog.nextLimit,
+			tieTS:           prog.tieTS,
+			tieAuthorIdx:    prog.tieAuthorIdx,
+			capLimit:        prog.capLimit,
+			pendingShort:    prog.pendingShort,
+			pendingShardMax: prog.pendingShardMax,
+			ingestedHeadIDs: ingestedHead,
+		}
+		s.mu.Unlock()
+	}
 	if err != nil {
 		return err
 	}
-	defer sub.Unsub()
+	if prog.complete {
+		return s.commitNIP85Cursor(histCtx, relayURL, sinceTS, prog.highestTS, useMemoryCursor)
+	}
+	return nil
+}
 
-	maxTS := sinceTS
+func (s *Service) pullNIP85Pages(ctx context.Context, relayURL string, startFilter nostr.Filter, baseLimit int, windowMaxTS int64, maxPages, maxTieLimit int) ([]nostr.Event, int64, nostr.Timestamp, int, bool, error) {
+	evs, prog, err := s.pullNIP85PagesWithShards(ctx, relayURL, startFilter.Authors, startFilter, baseLimit, windowMaxTS, 0, 0, 0, [2]int{}, maxPages, maxTieLimit)
+	return evs, prog.highestTS, prog.nextUntil, prog.nextLimit, prog.complete, err
+}
+
+func (s *Service) pullNIP85PagesWithShards(
+	ctx context.Context,
+	relayURL string,
+	signers []nostr.PubKey,
+	startFilter nostr.Filter,
+	baseLimit int,
+	windowMaxTS int64,
+	initTieTS int64,
+	initTieAuthor int,
+	initCapLimit int,
+	initPending [2]int,
+	maxPages int,
+	maxTieLimit int,
+) ([]nostr.Event, nip85PullProgress, error) {
+	if baseLimit <= 0 {
+		baseLimit = defaultNIP85SyncPageLimit
+	}
+	if startFilter.Limit <= 0 {
+		startFilter.Limit = baseLimit
+	}
+	if maxPages <= 0 {
+		maxPages = maxNIP85SyncPages
+	}
+	if maxTieLimit < baseLimit {
+		maxTieLimit = baseLimit
+	}
+	if len(signers) == 0 {
+		signers = startFilter.Authors
+	}
+
+	initProg := nip85PullProgress{
+		highestTS:       windowMaxTS,
+		nextUntil:       startFilter.Until,
+		nextLimit:       startFilter.Limit,
+		tieTS:           initTieTS,
+		tieAuthorIdx:    initTieAuthor,
+		capLimit:        initCapLimit,
+		pendingShort:    initPending[0],
+		pendingShardMax: initPending[1],
+	}
+
+	relay, err := nostr.RelayConnect(ctx, relayURL, nostr.RelayOptions{})
+	if err != nil {
+		return nil, initProg, err
+	}
+	defer relay.Close()
+
+	filter := startFilter
+	tieTS := initTieTS
+	tieAuthorIdx := initTieAuthor
+	capLimit := initCapLimit
+	pendingShort := initPending[0]
+	pendingShardMax := initPending[1]
+	seenIDs := make(map[nostr.ID]struct{})
+	var toReconcile []nostr.Event
+	highestTS := windowMaxTS
+	complete := false
+	var pullErr error
+	progress := func() nip85PullProgress {
+		return nip85PullProgress{
+			highestTS:       highestTS,
+			nextUntil:       filter.Until,
+			nextLimit:       filter.Limit,
+			tieTS:           tieTS,
+			tieAuthorIdx:    tieAuthorIdx,
+			capLimit:        capLimit,
+			pendingShort:    pendingShort,
+			pendingShardMax: pendingShardMax,
+			complete:        complete,
+		}
+	}
+	// Progress may only be committed through pages whose assertions were all persisted.
+	var boundaries []nip85PageBoundary
+	var pages []nip85FetchedPage
+	markBoundary := func() {
+		boundaries = append(boundaries, nip85PageBoundary{end: len(toReconcile), prog: progress()})
+	}
+
+	for page := 0; page < maxPages; page++ {
+		if tieTS > 0 {
+			if len(signers) == 0 || tieAuthorIdx >= len(signers) {
+				prevTie := tieTS
+				tieTS = 0
+				tieAuthorIdx = 0
+				if prevTie <= 1 || (startFilter.Since > 0 && prevTie-1 < int64(startFilter.Since)) {
+					complete = true
+					break
+				}
+				filter.Until = nostr.Timestamp(prevTie - 1)
+				filter.Limit = baseLimit
+				page--
+				continue
+			}
+
+			// Saturated timestamp shard: drain all assertions for signers[tieAuthorIdx] at exact second tieTS
+			// (Limit: 0 omits client limit so all assertions for this author at tieTS stream before EOSE).
+			shardFilter := nostr.Filter{
+				Kinds:   startFilter.Kinds,
+				Authors: []nostr.PubKey{signers[tieAuthorIdx]},
+				Since:   nostr.Timestamp(tieTS),
+				Until:   nostr.Timestamp(tieTS),
+			}
+			sub, sErr := relay.Subscribe(ctx, shardFilter, nostr.SubscriptionOptions{})
+			if sErr != nil {
+				pullErr = sErr
+				break
+			}
+			shardErr := error(nil)
+			shardCount := 0
+		ShardLoop:
+			for {
+				select {
+				case <-ctx.Done():
+					shardErr = ctx.Err()
+					break ShardLoop
+				case <-sub.EndOfStoredEvents:
+					break ShardLoop
+				case ev, ok := <-sub.Events:
+					if !ok {
+						shardErr = fmt.Errorf("relay %s closed before end of stored events", relayURL)
+						break ShardLoop
+					}
+					shardCount++
+					ts := int64(ev.CreatedAt)
+					if ev.CheckID() && ev.VerifySignature() {
+						if ts > highestTS {
+							highestTS = ts
+						}
+						if _, dup := seenIDs[ev.ID]; !dup {
+							seenIDs[ev.ID] = struct{}{}
+							toReconcile = append(toReconcile, ev)
+						}
+					}
+				}
+			}
+			sub.Unsub()
+			if shardErr != nil {
+				pullErr = shardErr
+				break
+			}
+			if pendingShort > 0 && shardCount > pendingShardMax {
+				pendingShardMax = shardCount
+			}
+			if capLimit > 0 && shardCount >= capLimit {
+				// The relay's verified cap also truncated this exact-second shard, so it cannot be drained;
+				// keep the cursor and checkpoint before this second rather than skipping unread assertions.
+				pullErr = fmt.Errorf("%w: relay %s returned %d (cap %d) assertions for signer %s at %d",
+					errNIP85CappedWindow, relayURL, shardCount, capLimit, signers[tieAuthorIdx].Hex(), tieTS)
+				break
+			}
+			tieAuthorIdx++
+			if tieAuthorIdx >= len(signers) {
+				prevTie := tieTS
+				tieTS = 0
+				tieAuthorIdx = 0
+				if prevTie <= 1 || (startFilter.Since > 0 && prevTie-1 < int64(startFilter.Since)) {
+					complete = true
+					pendingShort, pendingShardMax = 0, 0
+					markBoundary()
+					break
+				}
+				filter.Until = nostr.Timestamp(prevTie - 1)
+				filter.Limit = baseLimit
+			}
+			markBoundary()
+			continue
+		}
+
+		sub, err := relay.Subscribe(ctx, filter, nostr.SubscriptionOptions{})
+		if err != nil {
+			pullErr = err
+			break
+		}
+
+		pageStart := len(toReconcile)
+		rawCount := 0
+		pageMinTS := int64(0)
+		pageMaxTS := int64(0)
+		haveTS := false
+		pageErr := error(nil)
+
+	PageLoop:
+		for {
+			select {
+			case <-ctx.Done():
+				pageErr = ctx.Err()
+				break PageLoop
+			case <-sub.EndOfStoredEvents:
+				break PageLoop
+			case ev, ok := <-sub.Events:
+				if !ok {
+					pageErr = fmt.Errorf("relay %s closed before end of stored events", relayURL)
+					break PageLoop
+				}
+				rawCount++
+				ts := int64(ev.CreatedAt)
+				if !haveTS || ts < pageMinTS {
+					pageMinTS = ts
+				}
+				if !haveTS || ts > pageMaxTS {
+					pageMaxTS = ts
+				}
+				haveTS = true
+				if ev.CheckID() && ev.VerifySignature() {
+					if ts > highestTS {
+						highestTS = ts
+					}
+					if _, dup := seenIDs[ev.ID]; !dup {
+						seenIDs[ev.ID] = struct{}{}
+						toReconcile = append(toReconcile, ev)
+					}
+				}
+			}
+		}
+		sub.Unsub()
+
+		if pageErr != nil {
+			pullErr = pageErr
+			break
+		}
+		pages = append(pages, nip85FetchedPage{start: pageStart, end: len(toReconcile), until: filter.Until})
+
+		if pendingShort > 0 {
+			// Assertions older than a short page exist, so the relay capped that page below the requested Limit.
+			if rawCount > 0 {
+				if capLimit == 0 || pendingShort < capLimit {
+					capLimit = pendingShort
+				}
+				if pendingShardMax >= capLimit {
+					// Keep the learned cap but resume at the blocked second with a fresh shard scan, so a
+					// later pass can drain it once the signer's assertions there fit under the cap.
+					blockedTS := int64(filter.Until) + 1
+					pullErr = fmt.Errorf("%w: relay %s returned %d (cap %d) assertions for one signer at %d",
+						errNIP85CappedWindow, relayURL, pendingShardMax, capLimit, blockedTS)
+					tieTS = blockedTS
+					tieAuthorIdx = 0
+					filter.Until = nostr.Timestamp(blockedTS)
+					filter.Limit = baseLimit
+					pendingShort, pendingShardMax = 0, 0
+					break
+				}
+			}
+			pendingShort, pendingShardMax = 0, 0
+		}
+		if rawCount == 0 {
+			complete = true
+			markBoundary()
+			break
+		}
+		if filter.Since > 0 && pageMinTS < int64(filter.Since) {
+			complete = true
+			markBoundary()
+			break
+		}
+		saturation := filter.Limit
+		if capLimit > 0 && capLimit < saturation {
+			saturation = capLimit
+		}
+		if rawCount < saturation {
+			if capLimit > 0 {
+				// Fewer events than the verified upstream cap before EOSE: the window is drained.
+				complete = true
+				markBoundary()
+				break
+			}
+			// A short page may be an upstream cap rather than a drained window. Drain its oldest second
+			// per signer, then probe strictly older; any older result proves the relay capped this page.
+			pendingShort = rawCount
+			tieTS = pageMinTS
+			tieAuthorIdx = 0
+			filter.Until = nostr.Timestamp(pageMinTS)
+			markBoundary()
+			continue
+		}
+		if pageMinTS <= 0 {
+			markBoundary()
+			break
+		}
+
+		// Page hit Limit: walk backward cleanly while preserving timestamp ties at pageMinTS.
+		if pageMinTS < pageMaxTS {
+			filter.Until = nostr.Timestamp(pageMinTS)
+			filter.Limit = baseLimit
+		} else {
+			// Every event in the page shared the exact same CreatedAt timestamp; widen Limit up to maxTieLimit,
+			// then partition the saturated second across per-author exact-second shards so sync never stalls.
+			if filter.Limit >= maxTieLimit || capLimit > 0 {
+				tieTS = pageMinTS
+				tieAuthorIdx = 0
+				filter.Until = nostr.Timestamp(pageMinTS)
+				markBoundary()
+				continue
+			}
+			nextLimit := filter.Limit * 2
+			if nextLimit > maxTieLimit {
+				nextLimit = maxTieLimit
+			}
+			filter.Until = nostr.Timestamp(pageMinTS)
+			filter.Limit = nextLimit
+		}
+		markBoundary()
+	}
+
+	persisted, writeErr := s.persistNIP85Batch(ctx, relayURL, toReconcile)
+	if writeErr == nil {
+		return toReconcile, progress(), pullErr
+	}
+
+	// Do not advance the forward cursor or skip past unpersisted events: resume from the last fully persisted page.
+	prog := initProg
+	lastEnd := 0
+	advanced := false
+	for _, b := range boundaries {
+		if b.end > persisted {
+			break
+		}
+		prog = b.prog
+		lastEnd = b.end
+		advanced = true
+	}
+	// A regular page covers every assertion in (its oldest timestamp, until], so when only part of it was
+	// persisted, resume inclusively at the newest unpersisted timestamp instead of re-saving the whole page.
+	if prog.tieTS == 0 {
+		for _, pg := range pages {
+			if pg.start != lastEnd || persisted <= pg.start || persisted >= pg.end {
+				continue
+			}
+			maxUnpersisted := int64(0)
+			for _, ev := range toReconcile[persisted:pg.end] {
+				maxUnpersisted = max(maxUnpersisted, int64(ev.CreatedAt))
+			}
+			if maxUnpersisted <= 0 || (pg.until > 0 && maxUnpersisted >= int64(pg.until)) {
+				break
+			}
+			for _, ev := range toReconcile[pg.start:persisted] {
+				prog.highestTS = max(prog.highestTS, int64(ev.CreatedAt))
+			}
+			prog.nextUntil = nostr.Timestamp(maxUnpersisted)
+			prog.complete = false
+			advanced = true
+			break
+		}
+	}
+	if advanced && errors.Is(writeErr, errNIP85WriteBudgetExhausted) {
+		log.Printf("[brainstorm] nip85 sync on %s: %v; resuming from last persisted page", relayURL, writeErr)
+		return toReconcile, prog, pullErr
+	}
+	return toReconcile, prog, writeErr
+}
+
+func (s *Service) syncSearchRelay(ctx context.Context, relayURL string) error {
+	var sinceTS int64
+	if s.db != nil {
+		_ = s.db.QueryRow(ctx, `SELECT COALESCE(last_cursor_ts, 0) FROM public.relay_sync_state WHERE relay_url = $1`, relayURL).Scan(&sinceTS)
+	}
+
+	maxTS, err := s.pullRelayFilter(ctx, relayURL, buildSearchSyncFilter(s.cfg.ConduitRootObserverPubkey, sinceTS), sinceTS)
+	if err != nil {
+		return err
+	}
+	if s.db != nil && maxTS > sinceTS {
+		return s.saveSyncCursor(ctx, relayURL, "search", maxTS)
+	}
+	return nil
+}
+
+func (s *Service) saveSyncCursor(ctx context.Context, relayURL, role string, maxTS int64) error {
+	cCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if s.saveCursorFn != nil {
+		return s.saveCursorFn(cCtx, relayURL, role, maxTS)
+	}
+	if s.db == nil {
+		return nil
+	}
+	_, err := s.db.Exec(cCtx, `
+		INSERT INTO public.relay_sync_state (relay_url, role, last_cursor_ts, updated_at)
+		VALUES ($1, $2, $3, NOW())
+		ON CONFLICT (relay_url) DO UPDATE SET
+			last_cursor_ts = GREATEST(public.relay_sync_state.last_cursor_ts, EXCLUDED.last_cursor_ts),
+			updated_at = NOW()`, relayURL, role, maxTS)
+	return err
+}
+
+func (s *Service) pullRelayFilter(ctx context.Context, relayURL string, filter nostr.Filter, sinceTS int64) (int64, error) {
+	relay, err := nostr.RelayConnect(ctx, relayURL, nostr.RelayOptions{})
+	if err != nil {
+		return sinceTS, err
+	}
+	sub, err := relay.Subscribe(ctx, filter, nostr.SubscriptionOptions{})
+	if err != nil {
+		relay.Close()
+		return sinceTS, err
+	}
+
+	var received []nostr.Event
+	var pullErr error
+PullLoop:
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			pullErr = ctx.Err()
+			break PullLoop
 		case <-sub.EndOfStoredEvents:
-			if s.db != nil && maxTS > sinceTS {
-				_, _ = s.db.Exec(ctx, `
-					INSERT INTO public.relay_sync_state (relay_url, role, last_cursor_ts, updated_at)
-					VALUES ($1, 'sync', $2, NOW())
-					ON CONFLICT (relay_url) DO UPDATE SET
-						last_cursor_ts = GREATEST(public.relay_sync_state.last_cursor_ts, EXCLUDED.last_cursor_ts),
-						updated_at = NOW()`, relayURL, maxTS)
-			}
-			return nil
+			break PullLoop
 		case ev, ok := <-sub.Events:
 			if !ok {
-				return nil
+				pullErr = fmt.Errorf("relay %s closed before end of stored events", relayURL)
+				break PullLoop
 			}
-			if !ev.CheckID() || !ev.VerifySignature() {
-				continue
+			if ev.CheckID() && ev.VerifySignature() {
+				received = append(received, ev)
 			}
-			if int64(ev.CreatedAt) > maxTS {
-				maxTS = int64(ev.CreatedAt)
-			}
-			pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			_ = s.persistRawAndReconcile(pCtx, ev, relayURL)
-			pCancel()
 		}
 	}
+	sub.Unsub()
+	relay.Close()
+
+	maxTS := sinceTS
+	for _, ev := range received {
+		if int64(ev.CreatedAt) > maxTS {
+			maxTS = int64(ev.CreatedAt)
+		}
+		pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = s.persistRawAndReconcile(pCtx, ev, relayURL)
+		pCancel()
+	}
+	return maxTS, pullErr
+}
+
+func (s *Service) isNegWoTCached(subjectHex string) bool {
+	s.mu.RLock()
+	exp, ok := s.negWoTCache[subjectHex]
+	s.mu.RUnlock()
+	return ok && time.Now().Before(exp)
+}
+
+func (s *Service) markNegWoT(subjectHex string) {
+	now := time.Now()
+	s.mu.Lock()
+	if s.negWoTCache == nil {
+		s.negWoTCache = make(map[string]time.Time)
+	}
+	if len(s.negWoTCache) > 4096 {
+		for k, exp := range s.negWoTCache {
+			if !now.Before(exp) {
+				delete(s.negWoTCache, k)
+			}
+		}
+	}
+	s.negWoTCache[subjectHex] = now.Add(negWoTCooldownTTL)
+	s.mu.Unlock()
+}
+
+func (s *Service) clearNegWoT(subjectHex string) {
+	s.mu.Lock()
+	delete(s.negWoTCache, subjectHex)
+	s.mu.Unlock()
+}
+
+func (s *Service) lookupTimeout() time.Duration {
+	if s != nil && s.cfg != nil && s.cfg.BrainstormTimeout > 0 {
+		return s.cfg.BrainstormTimeout
+	}
+	return 3 * time.Second
+}
+
+type fetchedRelayEvent struct {
+	relayURL string
+	ev       nostr.Event
+}
+
+func (s *Service) fetchNIP85AssertionsAcrossRelays(ctx context.Context, filter nostr.Filter) ([]fetchedRelayEvent, bool) {
+	relays := make([]string, 0, len(s.cfg.BrainstormNIP85Relays))
+	seenRelays := make(map[string]struct{}, len(s.cfg.BrainstormNIP85Relays))
+	for _, rURL := range s.cfg.BrainstormNIP85Relays {
+		if _, dup := seenRelays[rURL]; dup {
+			continue
+		}
+		seenRelays[rURL] = struct{}{}
+		if s.isCircuitOpen(rURL) {
+			continue
+		}
+		relays = append(relays, rURL)
+	}
+	if len(relays) == 0 {
+		return nil, false
+	}
+
+	budgetCtx, budgetCancel := context.WithTimeout(ctx, s.lookupTimeout())
+	defer budgetCancel()
+
+	var (
+		mu        sync.Mutex
+		collected []fetchedRelayEvent
+		eoseCount int
+		wg        sync.WaitGroup
+	)
+	for _, rURL := range relays {
+		wg.Add(1)
+		go func(relayURL string) {
+			defer wg.Done()
+			relay, err := nostr.RelayConnect(budgetCtx, relayURL, nostr.RelayOptions{})
+			if err != nil {
+				s.recordFailure(ctx, relayURL, "nip85", err)
+				return
+			}
+			sub, err := relay.Subscribe(budgetCtx, filter, nostr.SubscriptionOptions{})
+			if err != nil {
+				relay.Close()
+				s.recordFailure(ctx, relayURL, "nip85", err)
+				return
+			}
+
+			var local []fetchedRelayEvent
+			relayEOSE := false
+		FetchLoop:
+			for {
+				select {
+				case <-budgetCtx.Done():
+					break FetchLoop
+				case <-sub.EndOfStoredEvents:
+					relayEOSE = true
+					break FetchLoop
+				case ev, ok := <-sub.Events:
+					if !ok {
+						break FetchLoop
+					}
+					if ev.CheckID() && ev.VerifySignature() {
+						local = append(local, fetchedRelayEvent{relayURL: relayURL, ev: ev})
+					}
+				}
+			}
+			sub.Unsub()
+			relay.Close()
+
+			if relayEOSE {
+				s.recordSuccess(ctx, relayURL, "nip85")
+			}
+
+			mu.Lock()
+			if relayEOSE {
+				eoseCount++
+			}
+			collected = append(collected, local...)
+			mu.Unlock()
+		}(rURL)
+	}
+	wg.Wait()
+	return collected, eoseCount == len(relays)
+}
+
+func (s *Service) effectiveWoTHydrateChunkSize() int {
+	if s != nil && s.wotHydrateChunkSize > 0 {
+		return s.wotHydrateChunkSize
+	}
+	return defaultWoTHydrateChunk
+}
+
+func (s *Service) effectiveWoTHydrateMaxPerCall() int {
+	if s != nil && s.wotHydrateMaxPerCall > 0 {
+		return s.wotHydrateMaxPerCall
+	}
+	return defaultWoTHydrateMaxBatch
+}
+
+func (s *Service) markWoTAttempted(pubkeys []string) {
+	now := time.Now()
+	s.mu.Lock()
+	if s.wotAttemptedAt == nil {
+		s.wotAttemptedAt = make(map[string]time.Time)
+	}
+	if len(s.wotAttemptedAt) > 10000 {
+		cutoff := now.Add(-6 * time.Hour)
+		for k, ts := range s.wotAttemptedAt {
+			if ts.Before(cutoff) {
+				delete(s.wotAttemptedAt, k)
+			}
+		}
+	}
+	for _, pk := range pubkeys {
+		s.wotAttemptedAt[pk] = now
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) selectMissingWoTBatchFair(candidates []string, missingInDB map[string]struct{}, maxBatch int) []string {
+	if maxBatch <= 0 || len(candidates) == 0 || len(missingInDB) == 0 {
+		return nil
+	}
+	type rankedCandidate struct {
+		pk       string
+		origIdx  int
+		lastSeen time.Time
+	}
+	s.mu.RLock()
+	ranked := make([]rankedCandidate, 0, len(missingInDB))
+	for idx, pk := range candidates {
+		if _, need := missingInDB[pk]; !need {
+			continue
+		}
+		ranked = append(ranked, rankedCandidate{
+			pk:       pk,
+			origIdx:  idx,
+			lastSeen: s.wotAttemptedAt[pk],
+		})
+	}
+	s.mu.RUnlock()
+
+	// Unattempted authors (zero lastSeen) go first, then least-recently-attempted authors,
+	// preserving original search rank as tie-breaker so repeated misses never starve later hits.
+	sort.Slice(ranked, func(i, j int) bool {
+		a, b := ranked[i], ranked[j]
+		if a.lastSeen.IsZero() != b.lastSeen.IsZero() {
+			return a.lastSeen.IsZero()
+		}
+		if !a.lastSeen.Equal(b.lastSeen) {
+			return a.lastSeen.Before(b.lastSeen)
+		}
+		return a.origIdx < b.origIdx
+	})
+
+	limit := minInt(len(ranked), maxBatch)
+	out := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		out = append(out, ranked[i].pk)
+	}
+	return out
+}
+
+func selectMissingWoTBatch(candidates []string, missingInDB map[string]struct{}, maxBatch int) []string {
+	if maxBatch <= 0 || len(candidates) == 0 || len(missingInDB) == 0 {
+		return nil
+	}
+	out := make([]string, 0, minInt(len(missingInDB), maxBatch))
+	for _, pk := range candidates {
+		if _, need := missingInDB[pk]; need {
+			out = append(out, pk)
+			if len(out) >= maxBatch {
+				break
+			}
+		}
+	}
+	return out
+}
+
+// LookupAndReconcileWoT queries configured NIP-85 relays on demand for a subject's kind:30382
+// assertion from trusted signers, reconciles all assertions across relays into Postgres,
+// and caches negative misses briefly.
+func (s *Service) LookupAndReconcileWoT(ctx context.Context, subjectHex string) (float64, bool) {
+	if s == nil || s.cfg == nil {
+		return 0, false
+	}
+	subject := strings.ToLower(strings.TrimSpace(subjectHex))
+	if !nostr.IsValid32ByteHex(subject) {
+		return 0, false
+	}
+	signers := s.trustedSignerPubKeys()
+	if len(signers) == 0 || len(s.cfg.BrainstormNIP85Relays) == 0 {
+		return 0, false
+	}
+	if s.isNegWoTCached(subject) {
+		return 0, false
+	}
+
+	filter := nostr.Filter{
+		Kinds:   []nostr.Kind{domain.KindNIP85UserAssert},
+		Authors: signers,
+		Tags:    nostr.TagMap{"d": []string{subject}},
+		Limit:   len(signers),
+	}
+
+	collected, completedEOSE := s.fetchNIP85AssertionsAcrossRelays(ctx, filter)
+
+	var found, persistSucceeded bool
+	var bestScore float64
+	var bestEventID string
+	bestCreatedAt := int64(-1)
+	for _, item := range collected {
+		a, pErr := domain.ParseWoTAssertion(item.ev, s.cfg.ConduitRootObserverPubkey)
+		if pErr != nil || a.SubjectPubkey != subject {
+			continue
+		}
+		if s.db != nil || s.reconciler != nil || s.persistFn != nil {
+			pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			if s.persistRawAndReconcile(pCtx, item.ev, item.relayURL) == nil {
+				persistSucceeded = true
+			}
+			pCancel()
+		}
+		evID := item.ev.ID.Hex()
+		if !found || a.CreatedAt > bestCreatedAt || (a.CreatedAt == bestCreatedAt && evID < bestEventID) {
+			bestScore = a.Score
+			bestCreatedAt = a.CreatedAt
+			bestEventID = evID
+			found = true
+		}
+	}
+
+	if found {
+		s.clearNegWoT(subject)
+		if persistSucceeded && s.db != nil {
+			var storedScore float64
+			if s.db.QueryRow(ctx, `SELECT wot_score FROM public.profiles WHERE pubkey = $1`, subject).Scan(&storedScore) == nil {
+				return storedScore, true
+			}
+		}
+		return bestScore, true
+	}
+
+	if completedEOSE {
+		s.markNegWoT(subject)
+	}
+	return 0, false
+}
+
+func (s *Service) hydrateMissingWoTBatch(ctx context.Context, pubkeys []string) {
+	if s == nil || s.cfg == nil || s.db == nil || len(pubkeys) == 0 {
+		return
+	}
+	signers := s.trustedSignerPubKeys()
+	if len(signers) == 0 || len(s.cfg.BrainstormNIP85Relays) == 0 {
+		return
+	}
+
+	candidates := make([]string, 0, len(pubkeys))
+	seenCand := make(map[string]struct{}, len(pubkeys))
+	for _, raw := range pubkeys {
+		pk := strings.ToLower(strings.TrimSpace(raw))
+		if _, dup := seenCand[pk]; dup {
+			continue
+		}
+		if nostr.IsValid32ByteHex(pk) && !s.isNegWoTCached(pk) {
+			seenCand[pk] = struct{}{}
+			candidates = append(candidates, pk)
+		}
+	}
+	if len(candidates) == 0 {
+		return
+	}
+
+	missingInDB := make(map[string]struct{})
+	rows, err := s.db.Query(ctx, `
+		SELECT pubkey FROM public.profiles
+		WHERE pubkey = ANY($1) AND wot_updated_at IS NULL`, candidates)
+	if err != nil {
+		return
+	}
+	for rows.Next() {
+		var pk string
+		if rows.Scan(&pk) == nil {
+			missingInDB[pk] = struct{}{}
+		}
+	}
+	rows.Close()
+
+	s.hydrateMissingWoTAuthors(ctx, candidates, missingInDB, signers)
+}
+
+func (s *Service) hydrateMissingWoTAuthors(ctx context.Context, candidates []string, missingInDB map[string]struct{}, signers []nostr.PubKey) []string {
+	maxPerCall := s.effectiveWoTHydrateMaxPerCall()
+	chunkSize := s.effectiveWoTHydrateChunkSize()
+	selected := s.selectMissingWoTBatchFair(candidates, missingInDB, maxPerCall)
+	if len(selected) == 0 {
+		return nil
+	}
+
+	var hydrated []string
+	for start := 0; start < len(selected); start += chunkSize {
+		if ctx.Err() != nil {
+			break
+		}
+		end := start + chunkSize
+		if end > len(selected) {
+			end = len(selected)
+		}
+		chunk := selected[start:end]
+		s.markWoTAttempted(chunk)
+
+		chunkSet := make(map[string]struct{}, len(chunk))
+		for _, pk := range chunk {
+			chunkSet[pk] = struct{}{}
+		}
+		foundSet := make(map[string]struct{}, len(chunk))
+
+		filter := nostr.Filter{
+			Kinds:   []nostr.Kind{domain.KindNIP85UserAssert},
+			Authors: signers,
+			Tags:    nostr.TagMap{"d": chunk},
+			Limit:   len(chunk) * len(signers),
+		}
+
+		collected, completedEOSE := s.fetchNIP85AssertionsAcrossRelays(ctx, filter)
+		observedOnRelay := make(map[string]struct{}, len(chunk))
+		for _, item := range collected {
+			a, pErr := domain.ParseWoTAssertion(item.ev, s.cfg.ConduitRootObserverPubkey)
+			if pErr != nil {
+				continue
+			}
+			if _, wanted := chunkSet[a.SubjectPubkey]; wanted {
+				observedOnRelay[a.SubjectPubkey] = struct{}{}
+			}
+		}
+
+		interrupted := false
+		for _, item := range collected {
+			if ctx.Err() != nil {
+				interrupted = true
+				break
+			}
+			a, pErr := domain.ParseWoTAssertion(item.ev, s.cfg.ConduitRootObserverPubkey)
+			if pErr != nil {
+				continue
+			}
+			if _, wanted := chunkSet[a.SubjectPubkey]; !wanted {
+				continue
+			}
+			pCtx, pCancel := context.WithTimeout(ctx, 3*time.Second)
+			saveErr := s.persistRawAndReconcile(pCtx, item.ev, item.relayURL)
+			pCancel()
+			if saveErr == nil {
+				if _, seen := foundSet[a.SubjectPubkey]; !seen {
+					foundSet[a.SubjectPubkey] = struct{}{}
+					hydrated = append(hydrated, a.SubjectPubkey)
+				}
+				s.clearNegWoT(a.SubjectPubkey)
+			} else if pCtx.Err() != nil || ctx.Err() != nil {
+				interrupted = true
+			}
+		}
+
+		// Only negative-cache confirmed misses from an uninterrupted EOSE lookup where no relay
+		// returned a valid assertion for the subject (never poison negWoTCache on save errors/timeouts).
+		if completedEOSE && !interrupted && ctx.Err() == nil {
+			for _, pk := range chunk {
+				if _, seenAssertion := observedOnRelay[pk]; !seenAssertion {
+					s.markNegWoT(pk)
+				}
+			}
+		}
+	}
+	return hydrated
 }
 
 // Search executes the 4-tier resilient search pipeline:
@@ -388,15 +1896,21 @@ func (s *Service) queryBrainstormLive(ctx context.Context, req SearchRequest) ([
 				}
 				if ev.CheckID() && ev.VerifySignature() {
 					out = append(out, ev)
-					pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-					_ = s.persistRawAndReconcile(pCtx, ev, rURL)
-					pCancel()
 				}
 			}
 		}
 		sub.Unsub()
 		relay.Close()
 		cancel()
+
+		for _, ev := range out {
+			if ctx.Err() != nil {
+				break
+			}
+			pCtx, pCancel := context.WithTimeout(ctx, 3*time.Second)
+			_ = s.persistRawAndReconcile(pCtx, ev, rURL)
+			pCancel()
+		}
 
 		s.recordSuccess(ctx, rURL, "search")
 		if len(out) > 0 {
@@ -407,6 +1921,9 @@ func (s *Service) queryBrainstormLive(ctx context.Context, req SearchRequest) ([
 }
 
 func (s *Service) persistRawAndReconcile(ctx context.Context, ev nostr.Event, originRelay string) error {
+	if s != nil && s.persistFn != nil {
+		return s.persistFn(ctx, ev, originRelay)
+	}
 	return reconcile.SaveRawAndReconcile(ctx, s.db, s.reconciler, ev, originRelay)
 }
 
@@ -414,7 +1931,7 @@ func (s *Service) saveCacheAndBuildResult(ctx context.Context, qHash string, req
 	var ids, coords, pubkeys []string
 	wotFiltered := !strings.Contains(strings.ToLower(req.Query), "include:spam")
 
-	for idx, ev := range events {
+	for _, ev := range events {
 		ids = append(ids, ev.ID.Hex())
 		pkHex := ev.PubKey.Hex()
 		pubkeys = appendUnique(pubkeys, pkHex)
@@ -422,17 +1939,24 @@ func (s *Service) saveCacheAndBuildResult(ctx context.Context, qHash string, req
 			d, _ := domain.ExtractIndexedTagValues(ev.Tags)
 			coords = appendUnique(coords, fmt.Sprintf("%d:%s:%s", ev.Kind, pkHex, d))
 		}
+	}
+
+	if s.db != nil && ctx.Err() == nil && wotFiltered && (s.cfg.ConduitRootObserverPubkey == "" || req.ObserverPubkey == s.cfg.ConduitRootObserverPubkey) {
+		s.hydrateMissingWoTBatch(ctx, pubkeys)
 		// When Brainstorm's observer:<ROOT> sort:rank search returns hits, membership in the
 		// result proves the author is inside the observer's Web of Trust even before their
 		// explicit kind:30382 assertion arrives. Seed a conservative rank-ordered floor until 30382 syncs.
-		if s.db != nil && wotFiltered && (s.cfg.ConduitRootObserverPubkey == "" || req.ObserverPubkey == s.cfg.ConduitRootObserverPubkey) {
+		for idx, ev := range events {
+			if ctx.Err() != nil {
+				break
+			}
 			derivedScore := 0.35 - float64(minInt(idx, 25))*0.01
 			_, _ = s.db.Exec(ctx, `
 				UPDATE public.profiles
 				SET wot_score = GREATEST(wot_score, $2),
 				    wot_source_relay = COALESCE(wot_source_relay, $3)
 				WHERE pubkey = $1 AND wot_updated_at IS NULL`,
-				pkHex, derivedScore, sourceRelay)
+				ev.PubKey.Hex(), derivedScore, sourceRelay)
 		}
 	}
 
@@ -568,13 +2092,14 @@ func (s *Service) localPostgresFallback(ctx context.Context, req SearchRequest) 
 
 	if req.Scope == "all" || req.Scope == "merchants" {
 		rows, err := s.db.Query(ctx, `
-			SELECT pubkey, raw_kind0_event
-			FROM public.profiles
-			WHERE policy_status = 'allowed'
-			  AND wot_score >= $1
-			  AND ($2 = '' OR search_tsv @@ websearch_to_tsquery('english', $2) OR display_name ILIKE '%' || $4 || '%' ESCAPE '\' OR name ILIKE '%' || $4 || '%' ESCAPE '\')
-			ORDER BY merchant_shopping_ready DESC, wot_score DESC, readiness_score DESC
-			LIMIT $3`, req.MinWoT, q, req.Limit, qLike)
+			SELECT p.pubkey, p.raw_kind0_event
+			FROM public.profiles p
+			WHERE p.policy_status = 'allowed'
+			  AND p.wot_score >= $1
+			  AND ($2 = '' OR p.search_tsv @@ websearch_to_tsquery('english', $2) OR p.display_name ILIKE '%' || $4 || '%' ESCAPE '\' OR p.name ILIKE '%' || $4 || '%' ESCAPE '\')
+			  AND `+db.EligibleMerchantCountrySQL("$5")+`
+			ORDER BY p.merchant_shopping_ready DESC, p.wot_score DESC, p.readiness_score DESC
+			LIMIT $3`, req.MinWoT, q, req.Limit, qLike, strings.ToUpper(req.Country))
 		if err == nil {
 			for rows.Next() {
 				var pk string

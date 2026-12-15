@@ -38,7 +38,7 @@ func (r *Reconciler) ReconcileProfile(ctx context.Context, ev nostr.Event, _ str
 		INSERT INTO public.profiles (
 			pubkey, npub, name, display_name, about, picture, banner, website,
 			nip05, lud16, payment_preference, linked_social_pubkey,
-			merchant_categories, service_areas, supported_fulfillment,
+			merchant_categories, service_areas, declared_service_areas, supported_fulfillment,
 			return_policy, cancellation_policy, fulfillment_terms, opening_hours,
 			has_complete_profile, has_valid_lud16, readiness_score,
 			policy_status, policy_reason, active_listing_cap,
@@ -46,7 +46,7 @@ func (r *Reconciler) ReconcileProfile(ctx context.Context, ev nostr.Event, _ str
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7, $8,
 			$9, $10, $11, $12,
-			$13, $14, $15,
+			$13, $14, $14, $15,
 			$16, $17, $18, $19,
 			$20, $21, $22,
 			$23, $24, $25,
@@ -65,7 +65,7 @@ func (r *Reconciler) ReconcileProfile(ctx context.Context, ev nostr.Event, _ str
 			payment_preference = EXCLUDED.payment_preference,
 			linked_social_pubkey = COALESCE(EXCLUDED.linked_social_pubkey, public.profiles.linked_social_pubkey),
 			merchant_categories = CASE WHEN cardinality(EXCLUDED.merchant_categories) > 0 THEN EXCLUDED.merchant_categories ELSE public.profiles.merchant_categories END,
-			service_areas = CASE WHEN cardinality(EXCLUDED.service_areas) > 0 THEN EXCLUDED.service_areas ELSE public.profiles.service_areas END,
+			declared_service_areas = CASE WHEN cardinality(EXCLUDED.declared_service_areas) > 0 THEN EXCLUDED.declared_service_areas ELSE public.profiles.declared_service_areas END,
 			supported_fulfillment = CASE WHEN cardinality(EXCLUDED.supported_fulfillment) > 0 THEN EXCLUDED.supported_fulfillment ELSE public.profiles.supported_fulfillment END,
 			return_policy = COALESCE(NULLIF(EXCLUDED.return_policy, ''), public.profiles.return_policy),
 			cancellation_policy = COALESCE(NULLIF(EXCLUDED.cancellation_policy, ''), public.profiles.cancellation_policy),
@@ -87,17 +87,37 @@ func (r *Reconciler) ReconcileProfile(ctx context.Context, ev nostr.Event, _ str
 		policyStatus, policyReason, r.cfg.FreeTierListingCap,
 		p.CreatedAt, rawJSON,
 	)
+	if err != nil {
+		return err
+	}
+
+	// service_areas = declared profile areas plus countries from current shipping policies (rebuilt, never accumulated).
+	_, err = r.db.Exec(ctx, `
+		UPDATE public.profiles p
+		SET service_areas = COALESCE((
+		        SELECT array_agg(DISTINCT area ORDER BY area)
+		        FROM (
+		            SELECT unnest(p.declared_service_areas) AS area
+		            UNION
+		            SELECT unnest(s.countries) AS area
+		            FROM public.shipping_options s
+		            WHERE s.pubkey = p.pubkey
+		              AND COALESCE(s.constraints_json->>'destination_scope', '') NOT IN ('worldwide', 'international_only', 'unresolved')
+		        ) combined
+		        WHERE area <> ''
+		    ), '{}'::text[])
+		WHERE p.pubkey = $1`, p.Pubkey)
 	return err
 }
 
 func (r *Reconciler) ReconcileWoTAssertion(ctx context.Context, ev nostr.Event, sourceRelay string) error {
 	if !r.IsTrustedAssertionSigner(ev) {
-		return fmt.Errorf("untrusted NIP-85 assertion signer %s", ev.PubKey.Hex())
+		return fmt.Errorf("%w: untrusted NIP-85 assertion signer %s", ErrPermanentRejection, ev.PubKey.Hex())
 	}
 
 	a, err := domain.ParseWoTAssertion(ev, r.cfg.ConduitRootObserverPubkey)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrPermanentRejection, err)
 	}
 	rawJSON := marshalJSONStr(ev)
 

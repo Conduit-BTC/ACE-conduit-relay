@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/brainstorm"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/db"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/security"
 )
@@ -118,7 +119,7 @@ func (d *Dependencies) queryWeightedMerchants(ctx context.Context, country strin
 		WHERE p.policy_status = 'allowed'
 		  AND p.wot_score >= $1
 		  AND EXISTS (SELECT 1 FROM public.marketplace_listings ml WHERE ml.pubkey = p.pubkey AND ml.status = 'active')
-		  AND ($2 = '' OR cardinality(p.service_areas) = 0 OR $2 = ANY(p.service_areas))
+		  AND `+db.EligibleMerchantCountrySQL("$2")+`
 		ORDER BY
 		  p.merchant_shopping_ready DESC,
 		  (-LN(GREATEST(RANDOM(), 0.000001)) / GREATEST(p.wot_score * 0.65 + p.readiness_score * 0.35, 0.05)) ASC
@@ -128,6 +129,184 @@ func (d *Dependencies) queryWeightedMerchants(ctx context.Context, country strin
 	}
 	defer rows.Close()
 	return scanMerchantCards(rows)
+}
+
+func mergeUniqueStrings(primary, secondary []string) []string {
+	if len(primary) == 0 && len(secondary) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(primary)+len(secondary))
+	out := make([]string, 0, len(primary)+len(secondary))
+	for _, list := range [][]string{primary, secondary} {
+		for _, s := range list {
+			if s == "" {
+				continue
+			}
+			if _, dup := seen[s]; !dup {
+				seen[s] = struct{}{}
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+// categorySQLMembershipClause matches category membership strictly via:
+//  1. explicit shortlist/Brainstorm candidate coordinates ($2), OR
+//  2. whole-token PostgreSQL full-text search on `search_tsv` ($7), OR
+//  3. exact/whole-token match against `ml.categories` tags ($7) — never substring ILIKE on listing prose,
+//     preventing words like "steak" from matching category keyword "tea".
+const categorySQLMembershipClause = `(
+		      ml.coordinate = ANY($2::text[])
+		      OR EXISTS (
+		          SELECT 1 FROM unnest($7::text[]) AS kw
+		          WHERE ml.search_tsv @@ plainto_tsquery('english', kw)
+		             OR EXISTS (
+		                 SELECT 1
+		                 FROM unnest(ml.categories) AS cat,
+		                      regexp_split_to_table(lower(cat), '[^a-z0-9]+') AS cat_tok
+		                 WHERE lower(btrim(cat)) = lower(btrim(kw)) OR cat_tok = lower(btrim(kw))
+		             )
+		      )
+		  )`
+
+// matchesCategoryKeywordsWholeToken mirrors categorySQLMembershipClause in Go for unit testing.
+func matchesCategoryKeywordsWholeToken(text string, categories []string, catTerms []string) bool {
+	if len(catTerms) == 0 {
+		return false
+	}
+	termSet := make(map[string]struct{}, len(catTerms))
+	for _, kw := range catTerms {
+		k := strings.ToLower(strings.TrimSpace(kw))
+		if k != "" {
+			termSet[k] = struct{}{}
+		}
+	}
+	splitTokens := func(s string) []string {
+		return strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+			return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+		})
+	}
+	for _, tok := range splitTokens(text) {
+		if _, ok := termSet[tok]; ok {
+			return true
+		}
+	}
+	for _, cat := range categories {
+		normCat := strings.ToLower(strings.TrimSpace(cat))
+		if _, ok := termSet[normCat]; ok {
+			return true
+		}
+		for _, tok := range splitTokens(normCat) {
+			if _, ok := termSet[tok]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// queryCategoryProductsBySearch evaluates category membership (preloaded/Brainstorm candidate coordinates
+// OR any configured category keyword as a whole token) together with the shopper's text query and
+// eligibility predicates before applying LIMIT, so matches ranked past the 60-item browse cache are never lost.
+func (d *Dependencies) queryCategoryProductsBySearch(
+	ctx context.Context,
+	seedCoords []string,
+	categoryQuery string,
+	qFilter string,
+	country string,
+	minWoT float64,
+	limit int,
+) []map[string]any {
+	if d.DB == nil {
+		return []map[string]any{}
+	}
+	q := security.SanitizeSearchQuery(qFilter, 256)
+	if q == "" {
+		return d.hydrateCategoryProducts(ctx, seedCoords, "", country, minWoT, limit)
+	}
+	catTerms := brainstorm.UniqueSearchTerms(security.SanitizeSearchQuery(categoryQuery, 256))
+	if len(seedCoords) == 0 && len(catTerms) == 0 {
+		return []map[string]any{}
+	}
+
+	qLike := "%" + security.EscapeILIKE(q) + "%"
+
+	rows, err := d.DB.Query(ctx, `
+		SELECT ml.coordinate, ml.event_id, ml.pubkey, ml.d_tag, ml.title, ml.summary,
+		       ml.price_amount, ml.price_currency, ml.image_urls,
+		       ml.product_shopping_ready, p.merchant_shopping_ready,
+		       COALESCE(p.display_name, p.name, ''), p.wot_score
+		FROM public.marketplace_listings ml
+		JOIN public.profiles p ON p.pubkey = ml.pubkey
+		WHERE `+db.EligibleListingWhereSQL("$1", "$3")+`
+		  AND `+categorySQLMembershipClause+`
+		  AND (
+		      ml.search_tsv @@ websearch_to_tsquery('english', $4)
+		      OR ml.title ILIKE $5 ESCAPE '\'
+		      OR ml.summary ILIKE $5 ESCAPE '\'
+		      OR ml.content ILIKE $5 ESCAPE '\'
+		      OR EXISTS (SELECT 1 FROM unnest(ml.categories) AS cat WHERE cat ILIKE $5 ESCAPE '\')
+		  )
+		ORDER BY
+		  (p.merchant_shopping_ready AND ml.product_shopping_ready) DESC,
+		  COALESCE(array_position($2::text[], ml.coordinate), 999999) ASC,
+		  ts_rank(ml.search_tsv, websearch_to_tsquery('english', $4)) DESC,
+		  p.wot_score DESC,
+		  ml.event_created_at DESC
+		LIMIT $6`,
+		minWoT, nonNilStrs(seedCoords), country, q, qLike, limit, nonNilStrs(catTerms))
+	if err != nil {
+		return []map[string]any{}
+	}
+	defer rows.Close()
+	return scanProductCards(rows)
+}
+
+func (d *Dependencies) hydrateCategoryProducts(
+	ctx context.Context,
+	candidateCoords []string,
+	qFilter string,
+	country string,
+	minWoT float64,
+	limit int,
+) []map[string]any {
+	if d.DB == nil || len(candidateCoords) == 0 {
+		return []map[string]any{}
+	}
+	q := security.SanitizeSearchQuery(qFilter, 256)
+	if q == "" {
+		return d.hydrateProductsWithFoundationRules(ctx, candidateCoords, "", "", country, minWoT, limit)
+	}
+	qLike := "%" + security.EscapeILIKE(q) + "%"
+	rows, err := d.DB.Query(ctx, `
+		SELECT ml.coordinate, ml.event_id, ml.pubkey, ml.d_tag, ml.title, ml.summary,
+		       ml.price_amount, ml.price_currency, ml.image_urls,
+		       ml.product_shopping_ready, p.merchant_shopping_ready,
+		       COALESCE(p.display_name, p.name, ''), p.wot_score
+		FROM public.marketplace_listings ml
+		JOIN public.profiles p ON p.pubkey = ml.pubkey
+		WHERE `+db.EligibleListingWhereSQL("$1", "$3")+`
+		  AND ml.coordinate = ANY($2::text[])
+		  AND (
+		      ml.search_tsv @@ websearch_to_tsquery('english', $4)
+		      OR ml.title ILIKE $5 ESCAPE '\'
+		      OR ml.summary ILIKE $5 ESCAPE '\'
+		      OR ml.content ILIKE $5 ESCAPE '\'
+		      OR EXISTS (SELECT 1 FROM unnest(ml.categories) AS cat WHERE cat ILIKE $5 ESCAPE '\')
+		  )
+		ORDER BY
+		  (p.merchant_shopping_ready AND ml.product_shopping_ready) DESC,
+		  COALESCE(array_position($2::text[], ml.coordinate), 999999) ASC,
+		  p.wot_score DESC,
+		  ml.event_created_at DESC
+		LIMIT $6`,
+		minWoT, nonNilStrs(candidateCoords), country, q, qLike, limit)
+	if err != nil {
+		return []map[string]any{}
+	}
+	defer rows.Close()
+	return scanProductCards(rows)
 }
 
 func (d *Dependencies) hydrateProductsWithFoundationRules(
@@ -198,7 +377,7 @@ func (d *Dependencies) hydrateMerchantsWithFoundationRules(
 		WHERE p.policy_status = 'allowed'
 		  AND p.wot_score >= $1
 		  AND (cardinality($2::text[]) = 0 OR p.pubkey = ANY($2::text[]))
-		  AND ($3 = '' OR cardinality(p.service_areas) = 0 OR $3 = ANY(p.service_areas))
+		  AND `+db.EligibleMerchantCountrySQL("$3")+`
 		ORDER BY
 		  p.merchant_shopping_ready DESC,
 		  CASE WHEN cardinality($2::text[]) > 0 THEN COALESCE(array_position($2::text[], p.pubkey), 999999) ELSE 999999 END ASC,

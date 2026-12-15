@@ -19,7 +19,7 @@ Because exact commercial policies for paid data feeds, subscriber perks, field r
       "display_name": "Free Merchant / Buyer",
       "price_sats": 0,
       "duration_days": 0,
-      "active_listing_cap": 10,
+      "active_listing_cap": 25,
       "placement_boost_multiplier": 1.0,
       "entitled_capabilities": ["feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following"]
     },

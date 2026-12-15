@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"iter"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -106,7 +107,7 @@ func NewKhatruRelay(
 			if !evPKLimiter.Allow("evpk:" + ev.PubKey.Hex()) {
 				return true, "rate-limited: slow down, please"
 			}
-			return enforceConduitWriteRules(ctx, cfg, db, giftWrapLimiter, ipExt, ev)
+			return enforceConduitWriteRules(ctx, cfg, db, bs, giftWrapLimiter, ipExt, ev)
 		},
 	)
 
@@ -115,6 +116,11 @@ func NewKhatruRelay(
 	rl.ReplaceEvent = store.SaveEvent
 	rl.DeleteEvent = store.DeleteByID
 	rl.Count = store.CountEvents
+	if !cfg.NIP42AuthEnabled {
+		rl.Count = func(ctx context.Context, filter nostr.Filter) (uint32, error) {
+			return store.CountEventsExcluding(ctx, filter, privateMessageKinds())
+		}
+	}
 
 	// 3. ContextVM Ephemeral MCP Transport (`kind: 25910`)
 	rl.OnEphemeralEvent = func(ctx context.Context, ev nostr.Event) {
@@ -157,9 +163,17 @@ func NewKhatruRelay(
 		return checkWSReadAuth(ctx, cfg, filter)
 	}
 
-	// Prevent live broadcast leakage of NIP-59 gift wraps (`kind: 1059`) & enforce `NIP42_AUTH_MODE=all`
+	// Prevent live broadcast leakage of NIP-59 gift wraps (`kind: 1059`), private DMs/order messages,
+	// auth credential events (`kind: 22242` NIP-42, `kind: 24242` Blossom), and enforce `NIP42_AUTH_MODE=all`.
 	rl.PreventBroadcast = func(ws *khatru.WebSocket, _ nostr.Filter, ev nostr.Event) bool {
+		if ev.Kind == domain.KindRelayAuth || ev.Kind == domain.KindBlossomAuth {
+			return true
+		}
 		if cfg.NIP42AuthEnabled && cfg.NIP42AuthMode == "all" && len(ws.AuthedPublicKeys) == 0 {
+			return true
+		}
+		if !cfg.NIP42AuthEnabled && (ev.Kind == domain.KindGiftWrap || isPrivateDirectMessageKind(ev.Kind)) {
+			// Without NIP-42 no subscriber can prove it is a participant, so private kinds are never broadcast.
 			return true
 		}
 		if ev.Kind == domain.KindGiftWrap && cfg.NIP42AuthEnabled {
@@ -171,6 +185,19 @@ func NewKhatruRelay(
 			if err != nil || !nostr.ContainsPubKey(ws.AuthedPublicKeys, targetPK) {
 				return true
 			}
+		}
+		if isPrivateDirectMessageKind(ev.Kind) && cfg.NIP42AuthEnabled {
+			if nostr.ContainsPubKey(ws.AuthedPublicKeys, ev.PubKey) {
+				return false
+			}
+			for _, tag := range ev.Tags {
+				if len(tag) >= 2 && tag[0] == "p" {
+					if targetPK, err := nostr.PubKeyFromHex(tag[1]); err == nil && nostr.ContainsPubKey(ws.AuthedPublicKeys, targetPK) {
+						return false
+					}
+				}
+			}
+			return true
 		}
 		return false
 	}
@@ -200,7 +227,7 @@ func NewKhatruRelay(
 					return
 				}
 				for _, ev := range res.RawEvents {
-					if ev.Kind == domain.KindGiftWrap {
+					if ev.Kind == domain.KindGiftWrap || isPrivateDirectMessageKind(ev.Kind) {
 						continue
 					}
 					if !yield(ev) {
@@ -208,6 +235,10 @@ func NewKhatruRelay(
 					}
 				}
 			}
+		}
+		if !cfg.NIP42AuthEnabled {
+			// Exclude private kinds in SQL (before ORDER BY/LIMIT) so kind-less filters still fill their limit with public events.
+			return store.QueryStoredExcluding(ctx, filter, privateMessageKinds())
 		}
 		return store.QueryStored(ctx, filter)
 	}
@@ -234,13 +265,17 @@ func enforceConduitWriteRules(
 	ctx context.Context,
 	cfg *config.Config,
 	db *pgxpool.Pool,
+	bs *brainstorm.Service,
 	giftWrapLimiter *security.RateLimiter,
 	ipExt *security.IPExtractor,
 	ev nostr.Event,
 ) (bool, string) {
-	// 1. Strict Marketplace & Agentic Commerce Kind Allowlist
+	// 1. Strict Marketplace & Agentic Commerce Kind Allowlist + valid signature check
 	if !allowedMarketplaceKinds[ev.Kind] {
 		return true, fmt.Sprintf("blocked: event kind %d is not accepted on ACE Relay", ev.Kind)
+	}
+	if !ev.CheckID() || !ev.VerifySignature() {
+		return true, "invalid: event must have a valid id and signature"
 	}
 
 	// 2. Cap tag count & individual tag size to prevent GIN index amplification DoS
@@ -252,14 +287,32 @@ func enforceConduitWriteRules(
 		return true, fmt.Sprintf("invalid: event exceeds maximum tag count (%d)", maxTags)
 	}
 	for _, t := range ev.Tags {
-		if len(t) > 16 {
+		maxElems := 16
+		maxElemLen := 4096
+		if len(t) > 0 {
+			switch {
+			case ev.Kind == domain.KindShippingOption && (t[0] == "country" || t[0] == "region"):
+				maxElems = 260
+			case ev.Kind == domain.KindShippingOption && t[0] == "conduit_shipping_policy":
+				maxElemLen = 65536
+			case ev.Kind == domain.KindProductListing && t[0] == "conduit_shipping_adjustments":
+				maxElemLen = 16384
+			}
+		}
+		if len(t) > maxElems {
 			return true, "invalid: tag tuple has too many elements"
 		}
 		for _, elem := range t {
-			if len(elem) > 4096 {
-				return true, "invalid: tag element exceeds 4096 bytes"
+			if len(elem) > maxElemLen {
+				return true, fmt.Sprintf("invalid: tag element exceeds %d bytes", maxElemLen)
 			}
 		}
+	}
+
+	// Ephemeral private kinds (NWC requests/responses, NIP-46 bunker) are never stored and cannot be broadcast
+	// without NIP-42, so accepting them would report a delivery that can never happen.
+	if !cfg.NIP42AuthEnabled && isPrivateDirectMessageKind(ev.Kind) && ev.Kind >= 20000 && ev.Kind < 30000 {
+		return true, "restricted: ephemeral private kinds require NIP-42 participant authentication, which is disabled on this relay"
 	}
 
 	// 3. Configurable NIP-42 Write Enforcement (`NIP42_AUTH_MODE="writes" | "all"`)
@@ -395,16 +448,36 @@ func enforceConduitWriteRules(
 		ev.Kind == domain.KindEventMarket || ev.Kind == domain.KindMerchantBooth
 
 	var wot float64
-	var policyStatus, role string
+	var policyStatus, role, subTier string
 	var capLimit int
-	var subExp *time.Time
+	var subExp, wotUpdatedAt *time.Time
 
-	profErr := db.QueryRow(ctx, `
-		SELECT wot_score, policy_status, role, active_listing_cap, subscription_expires_at
-		FROM public.profiles WHERE pubkey = $1`, authorHex).
-		Scan(&wot, &policyStatus, &role, &capLimit, &subExp)
+	readProfile := func() error {
+		return db.QueryRow(ctx, `
+			SELECT wot_score, policy_status, role, subscription_tier, active_listing_cap, subscription_expires_at, wot_updated_at
+			FROM public.profiles WHERE pubkey = $1`, authorHex).
+			Scan(&wot, &policyStatus, &role, &subTier, &capLimit, &subExp, &wotUpdatedAt)
+	}
+
+	profErr := readProfile()
 	if profErr == nil && policyStatus == "blocked" {
 		return true, "blocked: account suspended under ACE Relay marketplace policy"
+	}
+
+	// On-demand NIP-85 WoT lookup for commerce and profile writes when the author has not yet been hydrated
+	// or falls below the publish threshold locally.
+	if bs != nil && (isCommerceKind || ev.Kind == domain.KindProfile) &&
+		(profErr != nil || wotUpdatedAt == nil || (isCommerceKind && wot < cfg.MinPublishWoT)) {
+		if lookedUpScore, ok := bs.LookupAndReconcileWoT(ctx, authorHex); ok {
+			if reErr := readProfile(); reErr == nil {
+				profErr = nil
+				if policyStatus == "blocked" {
+					return true, "blocked: account suspended under ACE Relay marketplace policy"
+				}
+			} else {
+				wot = lookedUpScore
+			}
+		}
 	}
 
 	if isCommerceKind {
@@ -412,9 +485,7 @@ func enforceConduitWriteRules(
 			if role != "admin" && wot < cfg.MinPublishWoT {
 				return true, "blocked: insufficient Brainstorm Web of Trust score to publish commerce listings"
 			}
-			if subExp != nil && time.Now().After(*subExp) {
-				capLimit = cfg.FreeTierListingCap
-			}
+			capLimit = effectiveListingCap(subTier, capLimit, subExp, cfg.FreeTierListingCap, time.Now())
 		} else {
 			if cfg.MinPublishWoT > 0 {
 				return true, "blocked: pubkey not yet in Conduit Brainstorm Web of Trust"
@@ -442,8 +513,44 @@ func enforceConduitWriteRules(
 	return false, ""
 }
 
+func effectiveListingCap(tier string, storedCap int, subExp *time.Time, freeCap int, now time.Time) int {
+	t := strings.ToLower(strings.TrimSpace(tier))
+	if t == "" || t == "free" || (subExp != nil && now.After(*subExp)) {
+		return freeCap
+	}
+	if storedCap < 0 {
+		return 0
+	}
+	return storedCap
+}
+
+var privateDirectMessageKinds = []nostr.Kind{
+	domain.KindLegacyDM, domain.KindSeal, domain.KindChatMessage,
+	domain.KindFileMessage, domain.KindOrderMessage, domain.KindPaymentReceipt,
+	domain.KindNIP47Request, domain.KindNIP47Response, domain.KindNIP46Bunker,
+}
+
+func isPrivateDirectMessageKind(k nostr.Kind) bool {
+	return slices.Contains(privateDirectMessageKinds, k)
+}
+
+// privateMessageKinds lists every kind that requires NIP-42 participant authentication to read or receive.
+func privateMessageKinds() []nostr.Kind {
+	return append([]nostr.Kind{domain.KindGiftWrap}, privateDirectMessageKinds...)
+}
+
 func checkWSReadAuth(ctx context.Context, cfg *config.Config, filter nostr.Filter) (bool, string) {
+	for _, k := range filter.Kinds {
+		if k == domain.KindRelayAuth || k == domain.KindBlossomAuth {
+			return true, "restricted: authentication credential kinds cannot be queried"
+		}
+	}
 	if !cfg.NIP42AuthEnabled {
+		for _, k := range filter.Kinds {
+			if k == domain.KindGiftWrap || isPrivateDirectMessageKind(k) {
+				return true, "restricted: private message kinds require NIP-42 participant authentication, which is disabled on this relay"
+			}
+		}
 		return false, ""
 	}
 
@@ -452,33 +559,49 @@ func checkWSReadAuth(ctx context.Context, cfg *config.Config, filter nostr.Filte
 		return true, "auth-required: authenticate via NIP-42 to query ACE Relay"
 	}
 
-	requestsGiftWrap := len(filter.Kinds) == 0
-	for _, k := range filter.Kinds {
-		if k == domain.KindGiftWrap {
-			requestsGiftWrap = true
-			break
-		}
-	}
-	if !requestsGiftWrap {
-		return false, ""
-	}
-
 	if len(filter.Kinds) == 0 {
 		return true, "restricted: specify explicit event kinds"
 	}
 
-	pTags := filter.Tags["p"]
-	if len(pTags) != 1 {
-		return true, "auth-required: kind 1059 inbox reads require exact single #p recipient filter"
+	var requestsGiftWrap, requestsPrivateDM bool
+	for _, k := range filter.Kinds {
+		if k == domain.KindGiftWrap {
+			requestsGiftWrap = true
+		}
+		if isPrivateDirectMessageKind(k) {
+			requestsPrivateDM = true
+		}
 	}
 
-	targetPK, err := nostr.PubKeyFromHex(pTags[0])
-	if err != nil {
-		return true, "invalid: malformed #p pubkey"
+	if requestsGiftWrap {
+		pTags := filter.Tags["p"]
+		if len(pTags) != 1 {
+			return true, "auth-required: kind 1059 inbox reads require exact single #p recipient filter"
+		}
+		targetPK, err := nostr.PubKeyFromHex(pTags[0])
+		if err != nil {
+			return true, "invalid: malformed #p pubkey"
+		}
+		if !khatru.IsAuthed(ctx, targetPK) {
+			khatru.RequestAuth(ctx)
+			return true, "auth-required: authenticate with NIP-42 as the #p recipient to read NIP-59 gift wraps"
+		}
 	}
-	if !khatru.IsAuthed(ctx, targetPK) {
-		khatru.RequestAuth(ctx)
-		return true, "auth-required: authenticate with NIP-42 as the #p recipient to read NIP-59 gift wraps"
+
+	if requestsPrivateDM {
+		authedAsAuthor := len(filter.Authors) == 1 && khatru.IsAuthed(ctx, filter.Authors[0])
+		authedAsRecipient := false
+		if pTags := filter.Tags["p"]; len(pTags) == 1 {
+			targetPK, err := nostr.PubKeyFromHex(pTags[0])
+			if err != nil {
+				return true, "invalid: malformed #p pubkey"
+			}
+			authedAsRecipient = khatru.IsAuthed(ctx, targetPK)
+		}
+		if !authedAsAuthor && !authedAsRecipient {
+			khatru.RequestAuth(ctx)
+			return true, "auth-required: authenticate with NIP-42 as sender or #p recipient to read private messages"
+		}
 	}
 	return false, ""
 }

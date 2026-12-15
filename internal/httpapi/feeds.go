@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"time"
@@ -220,24 +221,32 @@ func (d *Dependencies) handleCategoryFeed(w http.ResponseWriter, r *http.Request
 	}
 
 	source := "category_preloaded_cache"
-	if (len(cachedCoords) == 0 || qFilter != "") && d.BS != nil {
-		effectiveQuery := bsQuery
-		if qFilter != "" {
-			effectiveQuery = bsQuery + " " + qFilter
+	var products []map[string]any
+	if qFilter != "" {
+		var queryCoords []string
+		if d.BS != nil {
+			bsCtx, bsCancel := context.WithTimeout(r.Context(), 5*time.Second)
+			qCoords, qSource := d.BS.SearchCategoryWithQuery(bsCtx, bsQuery, qFilter, loc.Country, minWoT, max(60, limit))
+			bsCancel()
+			queryCoords = qCoords
+			if qSource != "" {
+				source = qSource
+			}
 		}
-		if searchRes, sErr := d.BS.Search(r.Context(), brainstorm.SearchRequest{
-			Scope:   "category",
-			Query:   effectiveQuery,
-			Country: loc.Country,
-			MinWoT:  minWoT,
-			Limit:   limit,
-		}); sErr == nil {
-			cachedCoords = searchRes.Coordinates
-			source = searchRes.Source
+		seedCoords := mergeUniqueStrings(queryCoords, cachedCoords)
+		products = d.queryCategoryProductsBySearch(r.Context(), seedCoords, bsQuery, qFilter, loc.Country, minWoT, limit)
+	} else {
+		if len(cachedCoords) == 0 && d.BS != nil {
+			bsCtx, bsCancel := context.WithTimeout(r.Context(), 5*time.Second)
+			coords, resolvedSource := d.BS.ResolveCategoryCoordinatesForRequest(bsCtx, bsQuery, loc.Country, minWoT, max(60, limit))
+			bsCancel()
+			cachedCoords = coords
+			if resolvedSource != "" {
+				source = resolvedSource
+			}
 		}
+		products = d.hydrateCategoryProducts(r.Context(), cachedCoords, "", loc.Country, minWoT, limit)
 	}
-
-	products := d.hydrateProductsWithFoundationRules(r.Context(), cachedCoords, "", "", loc.Country, minWoT, limit)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"slug":                        slug,
 		"display_name":                displayName,

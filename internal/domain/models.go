@@ -5,22 +5,34 @@ import "fiatjaf.com/nostr"
 const (
 	KindProfile           nostr.Kind = 0
 	KindContacts          nostr.Kind = 3
+	KindLegacyDM          nostr.Kind = 4
 	KindDeletion          nostr.Kind = 5
 	KindReaction          nostr.Kind = 7
+	KindSeal              nostr.Kind = 13
+	KindChatMessage       nostr.Kind = 14
+	KindFileMessage       nostr.Kind = 15
+	KindOrderMessage      nostr.Kind = 16
+	KindPaymentReceipt    nostr.Kind = 17
 	KindGiftWrap          nostr.Kind = 1059
 	KindComment           nostr.Kind = 1111
 	KindReport            nostr.Kind = 1984
 	KindLabel             nostr.Kind = 1985
+	KindZapRequest        nostr.Kind = 9734
 	KindZapReceipt        nostr.Kind = 9735
 	KindRelayList         nostr.Kind = 10002
 	KindDMRelayList       nostr.Kind = 10050
 	KindBlossomServerList nostr.Kind = 10063
 	KindCtxVMServer       nostr.Kind = 11316
 	KindCtxVMToolsList    nostr.Kind = 11317
+	KindNIP47Info         nostr.Kind = 13194
+	KindRelayAuth         nostr.Kind = 22242
 	KindNIP47Request      nostr.Kind = 23194
 	KindNIP47Response     nostr.Kind = 23195
+	KindNIP46Bunker       nostr.Kind = 24133
+	KindBlossomAuth       nostr.Kind = 24242
 	KindCtxVMEphemeral    nostr.Kind = 25910
 	KindNIP98HTTPAuth     nostr.Kind = 27235
+	KindAppData           nostr.Kind = 30078
 	KindNIP85UserAssert   nostr.Kind = 30382
 	KindProductListing    nostr.Kind = 30402
 	KindProductCollection nostr.Kind = 30405
@@ -31,6 +43,8 @@ const (
 	KindCalendarTime      nostr.Kind = 31923
 	KindCalendarSeries    nostr.Kind = 31924
 	KindCalendarRSVP      nostr.Kind = 31925
+	KindAppRecommendation nostr.Kind = 31989
+	KindAppHandler        nostr.Kind = 31990
 )
 
 type ProductImage struct {
@@ -89,6 +103,7 @@ type ParsedShippingOption struct {
 	Title             string
 	Description       string
 	Service           string
+	HasFlatPrice      bool
 	BasePriceAmount   float64
 	BasePriceCurrency string
 	Carrier           string

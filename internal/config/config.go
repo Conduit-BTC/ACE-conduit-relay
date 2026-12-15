@@ -168,7 +168,7 @@ func Load() *Config {
 		ContextVMRateLimitPerMin:     getEnvInt("CONTEXTVM_RATE_LIMIT_PER_MIN", 20),
 		MaxPendingChallengesPerActor: getEnvInt("MAX_PENDING_CHALLENGES_PER_ACTOR", 5),
 		BlockedKeywords:              blocked,
-		FreeTierListingCap:           getEnvInt("FREE_TIER_LISTING_CAP", 10),
+		FreeTierListingCap:           getEnvInt("FREE_TIER_LISTING_CAP", 25),
 		ProTierListingCap:            getEnvInt("PRO_TIER_LISTING_CAP", 250),
 		ProTierPriceSats:             int64(getEnvInt("PRO_TIER_PRICE_SATS", 21000)),
 		FirehoseQueryPriceSats:       int64(getEnvInt("FIREHOSE_QUERY_PRICE_SATS", 25)),

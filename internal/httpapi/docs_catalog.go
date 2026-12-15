@@ -284,7 +284,7 @@ func docsCatalog(cfg *config.Config) []docsGroup {
 					Method:      "GET",
 					Path:        "/api/v1/merchants/{pubkey}",
 					Summary:     "Enriched merchant profile",
-					Description: "Returns profile, payment, WoT, policy, hours, tag, shipping, event, and linked-social sections. The fields query parameter selects a sparse fieldset for checkout-sized responses.",
+					Description: "Returns profile, payment, WoT, policy, hours, tag, shipping, event, and linked-social sections. The fields query parameter selects a sparse fieldset for checkout-sized responses. In shipping_options, flat-rate options report pricing_mode=\"flat\" with numeric base_price (including 0 for explicit free shipping), whereas weight-table conduit_shipping_policy options without a top-level price tag report pricing_mode=\"calculated\", base_price=null, constraints, and parsed shipping_policy.",
 					Auth:        "Public or NIP-98 if all REST reads are protected",
 					Access:      "Rate-limited public read",
 					Params: []docsParam{
@@ -333,7 +333,7 @@ func docsCatalog(cfg *config.Config) []docsGroup {
 					Method:      "GET",
 					Path:        "/api/v1/merchant/me/telemetry",
 					Summary:     "Authenticated merchant telemetry",
-					Description: "Returns the authenticated merchant's subscription tier, listing capacity usage, shopping-readiness checklist, WoT visibility score, and publication eligibility.",
+					Description: "Returns the authenticated merchant's effective subscription tier and listing capacity usage (free and expired accounts use the configured free-tier cap, default 25; active paid entitlements report their granted cap), shopping-readiness checklist, WoT visibility score, and publication eligibility.",
 					Auth:        "NIP-98 required",
 					Access:      "Merchant-private",
 					Responses: []docsResponse{

@@ -3,6 +3,8 @@ package httpapi
 import (
 	"net/http"
 	"strings"
+
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
 )
 
 type ShopperLocation struct {
@@ -16,12 +18,18 @@ type ShopperLocation struct {
 func ResolveShopperLocation(r *http.Request) ShopperLocation {
 	qCountry := sanitizeISO(r.URL.Query().Get("country"))
 	qRegion := sanitizeISO(r.URL.Query().Get("region"))
+	if qCountry == "" && qRegion != "" {
+		qCountry = domain.CountryFromISORegion(qRegion)
+	}
 	if qCountry != "" {
 		return ShopperLocation{Country: qCountry, Region: qRegion, Source: "query"}
 	}
 
 	hCountry := sanitizeISO(r.Header.Get("X-Shopper-Country"))
 	hRegion := sanitizeISO(r.Header.Get("X-Shopper-Region"))
+	if hCountry == "" && hRegion != "" {
+		hCountry = domain.CountryFromISORegion(hRegion)
+	}
 	if hCountry != "" {
 		return ShopperLocation{Country: hCountry, Region: hRegion, Source: "header"}
 	}

@@ -140,6 +140,26 @@ func (n *NWCProvider) LookupInvoice(ctx context.Context, paymentHash string) (*I
 	}, nil
 }
 
+func authenticateNWCRelay(ctx context.Context, relay *nostr.Relay, clientSK nostr.SecretKey) error {
+	signFn := func(_ context.Context, authEv *nostr.Event) error {
+		return authEv.Sign(clientSK)
+	}
+	var lastErr error
+	for attempt := 0; attempt < 6; attempt++ {
+		if err := relay.Auth(ctx, signFn); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(30 * time.Millisecond):
+		}
+	}
+	return lastErr
+}
+
 func (n *NWCProvider) rpc(ctx context.Context, payload map[string]any) (map[string]any, error) {
 	rpcCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
@@ -183,7 +203,7 @@ func (n *NWCProvider) rpc(ctx context.Context, payload map[string]any) (map[stri
 		return nil, fmt.Errorf("sign NWC request: %w", err)
 	}
 
-	sub, err := relay.Subscribe(rpcCtx, nostr.Filter{
+	respFilter := nostr.Filter{
 		Kinds:   []nostr.Kind{domain.KindNIP47Response},
 		Authors: []nostr.PubKey{n.WalletPubkey},
 		Tags: nostr.TagMap{
@@ -191,19 +211,67 @@ func (n *NWCProvider) rpc(ctx context.Context, payload map[string]any) (map[stri
 			"e": []string{reqEv.ID.Hex()},
 		},
 		Limit: 1,
-	}, nostr.SubscriptionOptions{})
+	}
+
+	sub, err := relay.Subscribe(rpcCtx, respFilter, nostr.SubscriptionOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("subscribe NWC response: %w", err)
+	}
+
+	// Wait for EOSE or NIP-42 auth-required CLOSED before publishing request so relays that
+	// gate kind:23195 behind participant NIP-42 auth (such as ACE in giftwrap/writes/all mode)
+	// complete authentication cleanly before the wallet replies.
+	needReSub := false
+	select {
+	case <-rpcCtx.Done():
+		sub.Unsub()
+		return nil, fmt.Errorf("NWC subscription timed out")
+	case <-sub.EndOfStoredEvents:
+	case reason := <-sub.ClosedReason:
+		sub.Unsub()
+		if !strings.Contains(strings.ToLower(reason), "auth-required") {
+			return nil, fmt.Errorf("NWC subscription closed by relay: %s", reason)
+		}
+		if authErr := authenticateNWCRelay(rpcCtx, relay, n.ClientSecret); authErr != nil {
+			return nil, fmt.Errorf("NWC relay NIP-42 auth failed: %w", authErr)
+		}
+		needReSub = true
+	}
+
+	if needReSub {
+		sub, err = relay.Subscribe(rpcCtx, respFilter, nostr.SubscriptionOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("resubscribe NWC response after NIP-42 auth: %w", err)
+		}
+		select {
+		case <-rpcCtx.Done():
+			sub.Unsub()
+			return nil, fmt.Errorf("NWC authenticated subscription timed out")
+		case <-sub.EndOfStoredEvents:
+		case reason := <-sub.ClosedReason:
+			sub.Unsub()
+			return nil, fmt.Errorf("NWC authenticated subscription closed: %s", reason)
+		}
 	}
 	defer sub.Unsub()
 
 	if err := relay.Publish(rpcCtx, reqEv); err != nil {
-		return nil, fmt.Errorf("publish NWC request: %w", err)
+		if strings.Contains(strings.ToLower(err.Error()), "auth-required") {
+			if authErr := authenticateNWCRelay(rpcCtx, relay, n.ClientSecret); authErr != nil {
+				return nil, fmt.Errorf("NWC publish NIP-42 auth failed: %w", authErr)
+			}
+			err = relay.Publish(rpcCtx, reqEv)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("publish NWC request: %w", err)
+		}
 	}
 
 	select {
 	case <-rpcCtx.Done():
 		return nil, fmt.Errorf("NWC wallet response timed out")
+	case reason := <-sub.ClosedReason:
+		return nil, fmt.Errorf("NWC subscription closed before response: %s", reason)
 	case respEv, ok := <-sub.Events:
 		if !ok {
 			return nil, fmt.Errorf("NWC subscription closed without response")

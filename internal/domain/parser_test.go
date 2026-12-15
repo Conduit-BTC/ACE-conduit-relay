@@ -235,4 +235,171 @@ func TestParserHardening_FirstDTagDuplicateBoothSKUAndNumericBounds(t *testing.T
 	if _, err := ParseShippingOption(badShipEv); err == nil {
 		t.Fatalf("expected invalid shipping duration unit to be rejected")
 	}
+
+	// 5. Conduit weight-table shipping policy (kind:30406) without a top-level price tag must parse cleanly
+	policyShipEv := nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Now(),
+		Kind:      KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "conduit-shipping-policy"},
+			{"title", "Standard shipping"},
+			{"country", "US", "CA"},
+			{"service", "standard"},
+			{"conduit_shipping_policy", "2", `{"version":2,"title":"Standard shipping","originCountry":"US","currency":"SATS","domestic":{"rules":[{"country":"US","bands":[{"maxWeightGrams":5000,"priceMinor":5000}]}]}}`},
+		},
+		Content: "Standard shipping.",
+	}
+	_ = policyShipEv.Sign(sk)
+	parsedPolicy, err := ParseShippingOption(policyShipEv)
+	if err != nil {
+		t.Fatalf("expected conduit_shipping_policy kind:30406 without price tag to parse, got %v", err)
+	}
+	if parsedPolicy.BasePriceCurrency != "SATS" || len(parsedPolicy.Countries) != 2 {
+		t.Fatalf("unexpected parsed shipping policy: %+v", parsedPolicy)
+	}
+	if parsedPolicy.HasFlatPrice || parsedPolicy.Constraints["pricing_mode"] != "calculated" {
+		t.Fatalf("expected policy-only shipping option to have HasFlatPrice=false and pricing_mode=calculated, got HasFlatPrice=%v mode=%v",
+			parsedPolicy.HasFlatPrice, parsedPolicy.Constraints["pricing_mode"])
+	}
+
+	freeFlatShipEv := nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Now(),
+		Kind:      KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "free-flat"},
+			{"title", "Free local pickup"},
+			{"price", "0", "SATS"},
+			{"country", "US", "us", "CA", "CA"},
+		},
+	}
+	_ = freeFlatShipEv.Sign(sk)
+	parsedFreeFlat, err := ParseShippingOption(freeFlatShipEv)
+	if err != nil {
+		t.Fatalf("expected explicit free flat shipping to parse, got %v", err)
+	}
+	if !parsedFreeFlat.HasFlatPrice || parsedFreeFlat.BasePriceAmount != 0 || len(parsedFreeFlat.Countries) != 2 {
+		t.Fatalf("unexpected explicit free flat shipping: %+v", parsedFreeFlat)
+	}
+
+	// 5b. Policy-only US domestic shipping WITHOUT a separate country tag must project ["US"], NOT worldwide
+	jsonOnlyUSPolicy := nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Now(),
+		Kind:      KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "us-only-policy"},
+			{"title", "US Domestic Weight Table"},
+			{"conduit_shipping_policy", "2", `{"version":2,"originCountry":"US","currency":"SATS","domestic":{"rules":[{"country":"US","bands":[{"maxWeightGrams":5000,"priceMinor":5000}]}]}}`},
+		},
+	}
+	_ = jsonOnlyUSPolicy.Sign(sk)
+	parsedUSOnly, err := ParseShippingOption(jsonOnlyUSPolicy)
+	if err != nil {
+		t.Fatalf("expected US-only JSON policy to parse, got %v", err)
+	}
+	if len(parsedUSOnly.Countries) != 1 || parsedUSOnly.Countries[0] != "US" || parsedUSOnly.Constraints["destination_scope"] != "countries" {
+		t.Fatalf("expected US-only JSON policy to project Countries=[US] and destination_scope=countries, got countries=%v scope=%v",
+			parsedUSOnly.Countries, parsedUSOnly.Constraints["destination_scope"])
+	}
+
+	// 5c. Policy with explicit international fallback marks destination_scope=worldwide
+	worldwidePolicy := nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Now(),
+		Kind:      KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "worldwide-policy"},
+			{"title", "Global Weight Table"},
+			{"conduit_shipping_policy", "2", `{"version":2,"originCountry":"US","currency":"SATS","domestic":{"rules":[{"country":"US","bands":[{"maxWeightGrams":5000,"priceMinor":5000}]}]},"international":{"enabled":true,"fallback":{"enabled":true,"bands":[{"maxWeightGrams":5000,"priceMinor":20000}]}}}`},
+		},
+	}
+	_ = worldwidePolicy.Sign(sk)
+	parsedWW, err := ParseShippingOption(worldwidePolicy)
+	if err != nil {
+		t.Fatalf("expected worldwide JSON policy to parse, got %v", err)
+	}
+	if parsedWW.Constraints["destination_scope"] != "worldwide" {
+		t.Fatalf("expected worldwide policy destination_scope=worldwide, got %v", parsedWW.Constraints["destination_scope"])
+	}
+
+	// 5d. Policy without any destination rules marks destination_scope=unresolved (not worldwide)
+	emptyDestPolicy := nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Now(),
+		Kind:      KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "empty-dest-policy"},
+			{"title", "Draft Weight Table"},
+			{"conduit_shipping_policy", "2", `{"version":2,"currency":"SATS"}`},
+		},
+	}
+	_ = emptyDestPolicy.Sign(sk)
+	parsedEmptyDest, err := ParseShippingOption(emptyDestPolicy)
+	if err != nil {
+		t.Fatalf("expected empty-destination JSON policy to parse, got %v", err)
+	}
+	if len(parsedEmptyDest.Countries) != 0 || parsedEmptyDest.Constraints["destination_scope"] != "unresolved" {
+		t.Fatalf("expected empty-destination policy to have destination_scope=unresolved, got countries=%v scope=%v",
+			parsedEmptyDest.Countries, parsedEmptyDest.Constraints["destination_scope"])
+	}
+
+	// 5e. Region-only policy (regions: ["US-TX"], no countries) projects parent country ["US"]
+	regionOnlyPolicy := nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Now(),
+		Kind:      KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "tx-only-policy"},
+			{"title", "Texas Regional Table"},
+			{"conduit_shipping_policy", "2", `{"version":2,"currency":"SATS","rules":[{"regions":["US-TX"],"bands":[{"maxWeightGrams":5000,"priceMinor":3500}]}]}`},
+		},
+	}
+	_ = regionOnlyPolicy.Sign(sk)
+	parsedRegionOnly, err := ParseShippingOption(regionOnlyPolicy)
+	if err != nil {
+		t.Fatalf("expected region-only JSON policy to parse, got %v", err)
+	}
+	if len(parsedRegionOnly.Countries) != 1 || parsedRegionOnly.Countries[0] != "US" || parsedRegionOnly.Constraints["destination_scope"] != "countries" {
+		t.Fatalf("expected region-only policy to project Countries=[US] and destination_scope=countries, got countries=%v scope=%v",
+			parsedRegionOnly.Countries, parsedRegionOnly.Constraints["destination_scope"])
+	}
+
+	// 5f. Disabled domestic shipping + priced international fallback + CA tag marks international_only (excludes origin US)
+	intlOnlyPolicy := nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Now(),
+		Kind:      KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "intl-only-policy"},
+			{"title", "International Export Only"},
+			{"country", "CA"},
+			{"conduit_shipping_policy", "2", `{"version":2,"originCountry":"US","currency":"SATS","domestic":{"enabled":false,"rules":[{"country":"US","bands":[{"maxWeightGrams":5000,"priceMinor":5000}]}]},"international":{"enabled":true,"countries":["CA"],"fallback":{"enabled":true,"bands":[{"maxWeightGrams":5000,"priceMinor":22000}]}}}`},
+		},
+	}
+	_ = intlOnlyPolicy.Sign(sk)
+	parsedIntlOnly, err := ParseShippingOption(intlOnlyPolicy)
+	if err != nil {
+		t.Fatalf("expected international-only JSON policy to parse, got %v", err)
+	}
+	if parsedIntlOnly.Constraints["destination_scope"] != "international_only" || parsedIntlOnly.Constraints["origin_country"] != "US" {
+		t.Fatalf("expected disabled-domestic + intl-fallback policy to have destination_scope=international_only and origin_country=US, got scope=%v origin=%v",
+			parsedIntlOnly.Constraints["destination_scope"], parsedIntlOnly.Constraints["origin_country"])
+	}
+
+	badPolicyShipEv := nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Now(),
+		Kind:      KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "conduit-shipping-policy"},
+			{"title", "Broken policy"},
+			{"conduit_shipping_policy", "2", `{not-json`},
+		},
+	}
+	_ = badPolicyShipEv.Sign(sk)
+	if _, err := ParseShippingOption(badPolicyShipEv); err == nil {
+		t.Fatalf("expected malformed conduit_shipping_policy JSON to be rejected")
+	}
 }

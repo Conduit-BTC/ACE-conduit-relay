@@ -113,7 +113,7 @@ func NewEngine(cfg *config.Config) *Engine {
 }
 
 func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
-	freeCap := 10
+	freeCap := 25
 	proCap := 250
 	proPrice := int64(21000)
 	firehosePrice := int64(25)
@@ -433,7 +433,7 @@ func (e *Engine) GrantSubscriptionEntitlement(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	freeCap := 10
+	freeCap := 25
 	if e.cfg != nil && e.cfg.FreeTierListingCap > 0 {
 		freeCap = e.cfg.FreeTierListingCap
 	}
