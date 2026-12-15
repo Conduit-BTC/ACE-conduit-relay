@@ -43,7 +43,7 @@ func TestEligibleListingWhereSQL(t *testing.T) {
 		"destination_scope' = 'worldwide'",
 		"destination_scope' = 'international_only'",
 		"NOT (('!' || $2) = ANY(ml_cov.shippable_countries))",
-		"unnest(p.service_areas)",
+		"unnest(p.declared_service_areas)",
 	} {
 		if !strings.Contains(merchSQL, frag) {
 			t.Errorf("EligibleMerchantCountrySQL missing expected clause %q in:\n%s", frag, merchSQL)

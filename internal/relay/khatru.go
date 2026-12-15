@@ -166,6 +166,10 @@ func NewKhatruRelay(
 		if cfg.NIP42AuthEnabled && cfg.NIP42AuthMode == "all" && len(ws.AuthedPublicKeys) == 0 {
 			return true
 		}
+		if !cfg.NIP42AuthEnabled && (ev.Kind == domain.KindGiftWrap || isPrivateDirectMessageKind(ev.Kind)) {
+			// Without NIP-42 no subscriber can prove it is a participant, so private kinds are never broadcast.
+			return true
+		}
 		if ev.Kind == domain.KindGiftWrap && cfg.NIP42AuthEnabled {
 			pTag := ev.Tags.Find("p")
 			if len(pTag) < 2 {
@@ -217,6 +221,19 @@ func NewKhatruRelay(
 					return
 				}
 				for _, ev := range res.RawEvents {
+					if ev.Kind == domain.KindGiftWrap || isPrivateDirectMessageKind(ev.Kind) {
+						continue
+					}
+					if !yield(ev) {
+						return
+					}
+				}
+			}
+		}
+		if !cfg.NIP42AuthEnabled {
+			// Kind-less filters could otherwise match stored private messages when participant auth is unavailable.
+			return func(yield func(nostr.Event) bool) {
+				for ev := range store.QueryStored(ctx, filter) {
 					if ev.Kind == domain.KindGiftWrap || isPrivateDirectMessageKind(ev.Kind) {
 						continue
 					}
@@ -522,6 +539,11 @@ func checkWSReadAuth(ctx context.Context, cfg *config.Config, filter nostr.Filte
 		}
 	}
 	if !cfg.NIP42AuthEnabled {
+		for _, k := range filter.Kinds {
+			if k == domain.KindGiftWrap || isPrivateDirectMessageKind(k) {
+				return true, "restricted: private message kinds require NIP-42 participant authentication, which is disabled on this relay"
+			}
+		}
 		return false, ""
 	}
 

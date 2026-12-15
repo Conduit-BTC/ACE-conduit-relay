@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -56,6 +57,9 @@ type nip85BackfillState struct {
 	nextLimit       int
 	tieTS           int64
 	tieAuthorIdx    int
+	capLimit        int
+	pendingShort    int
+	pendingShardMax int
 	completedWindow bool
 	ingestedHeadIDs map[nostr.ID]struct{}
 }
@@ -74,6 +78,7 @@ type Service struct {
 	nip85MaxPages        int
 	nip85MaxTieLimit     int
 	nip85HeadBudget      time.Duration
+	nip85WriteBudget     time.Duration
 	wotHydrateChunkSize  int
 	wotHydrateMaxPerCall int
 	categorySearchBudget time.Duration
@@ -83,11 +88,12 @@ type Service struct {
 }
 
 const (
-	negWoTCooldownTTL            = 3 * time.Minute
-	defaultWoTHydrateChunk       = 50
-	defaultWoTHydrateMaxBatch    = 200
-	defaultCategorySearchBudget  = 4 * time.Second
-	defaultNIP85HeadBudget       = 3 * time.Second
+	negWoTCooldownTTL           = 3 * time.Minute
+	defaultWoTHydrateChunk      = 50
+	defaultWoTHydrateMaxBatch   = 200
+	defaultCategorySearchBudget = 4 * time.Second
+	defaultNIP85HeadBudget      = 3 * time.Second
+	defaultNIP85WriteBudget     = 10 * time.Second
 )
 
 func NewService(cfg *config.Config, db *pgxpool.Pool, reconciler *reconcile.Reconciler) *Service {
@@ -608,6 +614,56 @@ func (s *Service) effectiveNIP85MaxTieLimit() int {
 	return maxNIP85TiePageLimit
 }
 
+func (s *Service) effectiveNIP85WriteBudget() time.Duration {
+	if s != nil && s.nip85WriteBudget > 0 {
+		return s.nip85WriteBudget
+	}
+	return defaultNIP85WriteBudget
+}
+
+var (
+	errNIP85CappedWindow         = errors.New("nip85 relay capped an exact-second window that cannot be drained")
+	errNIP85WriteBudgetExhausted = errors.New("nip85 write budget exhausted")
+)
+
+// persistNIP85Batch persists evs in order under an aggregate write budget that is independent of the fetch
+// deadline but still honors caller cancellation. It returns how many leading events were persisted.
+func (s *Service) persistNIP85Batch(ctx context.Context, relayURL string, evs []nostr.Event) (int, error) {
+	if len(evs) == 0 {
+		return 0, nil
+	}
+	if ctx.Err() == context.Canceled {
+		return 0, ctx.Err()
+	}
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.effectiveNIP85WriteBudget())
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() {
+		if ctx.Err() == context.Canceled {
+			cancel()
+		}
+	})
+	defer stop()
+
+	for i, ev := range evs {
+		if err := writeCtx.Err(); err != nil {
+			if ctx.Err() == context.Canceled {
+				return i, ctx.Err()
+			}
+			return i, fmt.Errorf("%w after %d/%d assertions from %s", errNIP85WriteBudgetExhausted, i, len(evs), relayURL)
+		}
+		pCtx, pCancel := context.WithTimeout(writeCtx, 5*time.Second)
+		err := s.persistRawAndReconcile(pCtx, ev, relayURL)
+		pCancel()
+		if err != nil && !reconcile.IsPermanentRejection(err) {
+			if writeCtx.Err() != nil && ctx.Err() != context.Canceled {
+				return i, fmt.Errorf("%w after %d/%d assertions from %s: %v", errNIP85WriteBudgetExhausted, i, len(evs), relayURL, err)
+			}
+			return i, err
+		}
+	}
+	return len(evs), nil
+}
+
 func (s *Service) effectiveNIP85HeadBudget() time.Duration {
 	if s != nil && s.nip85HeadBudget > 0 {
 		return s.nip85HeadBudget
@@ -751,7 +807,18 @@ type nip85PullProgress struct {
 	nextLimit    int
 	tieTS        int64
 	tieAuthorIdx int
-	complete     bool
+	// capLimit is the verified upstream response cap (0 = unknown); pendingShort is the size of a short page
+	// whose oldest second is being drained before probing strictly older assertions to verify the cap, and
+	// pendingShardMax is the largest exact-second shard seen while that verification is pending.
+	capLimit        int
+	pendingShort    int
+	pendingShardMax int
+	complete        bool
+}
+
+type nip85PageBoundary struct {
+	end  int
+	prog nip85PullProgress
 }
 
 func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers []nostr.PubKey, useMemoryCursor bool) error {
@@ -797,6 +864,8 @@ func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers [
 	windowMaxTS := sinceTS
 	initTieTS := int64(0)
 	initTieAuthor := 0
+	initCapLimit := 0
+	var initPending [2]int
 
 	if cp != nil {
 		if cp.windowMaxTS > windowMaxTS {
@@ -816,6 +885,8 @@ func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers [
 		}
 		initTieTS = cp.tieTS
 		initTieAuthor = cp.tieAuthorIdx
+		initCapLimit = cp.capLimit
+		initPending = [2]int{cp.pendingShort, cp.pendingShardMax}
 	}
 
 	histCtx := ctx
@@ -831,7 +902,7 @@ func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers [
 		defer histCancel()
 	}
 
-	_, prog, err := s.pullNIP85PagesWithShards(histCtx, relayURL, signers, startFilter, baseLimit, windowMaxTS, initTieTS, initTieAuthor, maxPages, maxTieLimit)
+	_, prog, err := s.pullNIP85PagesWithShards(histCtx, relayURL, signers, startFilter, baseLimit, windowMaxTS, initTieTS, initTieAuthor, initCapLimit, initPending, maxPages, maxTieLimit)
 	if !prog.complete && (prog.nextUntil > 0 || prog.tieTS > 0) {
 		s.mu.Lock()
 		if s.nip85Backfills == nil {
@@ -844,6 +915,9 @@ func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers [
 			nextLimit:       prog.nextLimit,
 			tieTS:           prog.tieTS,
 			tieAuthorIdx:    prog.tieAuthorIdx,
+			capLimit:        prog.capLimit,
+			pendingShort:    prog.pendingShort,
+			pendingShardMax: prog.pendingShardMax,
 			ingestedHeadIDs: ingestedHead,
 		}
 		s.mu.Unlock()
@@ -858,7 +932,7 @@ func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers [
 }
 
 func (s *Service) pullNIP85Pages(ctx context.Context, relayURL string, startFilter nostr.Filter, baseLimit int, windowMaxTS int64, maxPages, maxTieLimit int) ([]nostr.Event, int64, nostr.Timestamp, int, bool, error) {
-	evs, prog, err := s.pullNIP85PagesWithShards(ctx, relayURL, startFilter.Authors, startFilter, baseLimit, windowMaxTS, 0, 0, maxPages, maxTieLimit)
+	evs, prog, err := s.pullNIP85PagesWithShards(ctx, relayURL, startFilter.Authors, startFilter, baseLimit, windowMaxTS, 0, 0, 0, [2]int{}, maxPages, maxTieLimit)
 	return evs, prog.highestTS, prog.nextUntil, prog.nextLimit, prog.complete, err
 }
 
@@ -871,6 +945,8 @@ func (s *Service) pullNIP85PagesWithShards(
 	windowMaxTS int64,
 	initTieTS int64,
 	initTieAuthor int,
+	initCapLimit int,
+	initPending [2]int,
 	maxPages int,
 	maxTieLimit int,
 ) ([]nostr.Event, nip85PullProgress, error) {
@@ -891,11 +967,14 @@ func (s *Service) pullNIP85PagesWithShards(
 	}
 
 	initProg := nip85PullProgress{
-		highestTS:    windowMaxTS,
-		nextUntil:    startFilter.Until,
-		nextLimit:    startFilter.Limit,
-		tieTS:        initTieTS,
-		tieAuthorIdx: initTieAuthor,
+		highestTS:       windowMaxTS,
+		nextUntil:       startFilter.Until,
+		nextLimit:       startFilter.Limit,
+		tieTS:           initTieTS,
+		tieAuthorIdx:    initTieAuthor,
+		capLimit:        initCapLimit,
+		pendingShort:    initPending[0],
+		pendingShardMax: initPending[1],
 	}
 
 	relay, err := nostr.RelayConnect(ctx, relayURL, nostr.RelayOptions{})
@@ -907,11 +986,32 @@ func (s *Service) pullNIP85PagesWithShards(
 	filter := startFilter
 	tieTS := initTieTS
 	tieAuthorIdx := initTieAuthor
+	capLimit := initCapLimit
+	pendingShort := initPending[0]
+	pendingShardMax := initPending[1]
 	seenIDs := make(map[nostr.ID]struct{})
 	var toReconcile []nostr.Event
 	highestTS := windowMaxTS
 	complete := false
 	var pullErr error
+	progress := func() nip85PullProgress {
+		return nip85PullProgress{
+			highestTS:       highestTS,
+			nextUntil:       filter.Until,
+			nextLimit:       filter.Limit,
+			tieTS:           tieTS,
+			tieAuthorIdx:    tieAuthorIdx,
+			capLimit:        capLimit,
+			pendingShort:    pendingShort,
+			pendingShardMax: pendingShardMax,
+			complete:        complete,
+		}
+	}
+	// Progress may only be committed through pages whose assertions were all persisted.
+	var boundaries []nip85PageBoundary
+	markBoundary := func() {
+		boundaries = append(boundaries, nip85PageBoundary{end: len(toReconcile), prog: progress()})
+	}
 
 	for page := 0; page < maxPages; page++ {
 		if tieTS > 0 {
@@ -943,6 +1043,7 @@ func (s *Service) pullNIP85PagesWithShards(
 				break
 			}
 			shardErr := error(nil)
+			shardCount := 0
 		ShardLoop:
 			for {
 				select {
@@ -956,6 +1057,7 @@ func (s *Service) pullNIP85PagesWithShards(
 						shardErr = fmt.Errorf("relay %s closed before end of stored events", relayURL)
 						break ShardLoop
 					}
+					shardCount++
 					ts := int64(ev.CreatedAt)
 					if ev.CheckID() && ev.VerifySignature() {
 						if ts > highestTS {
@@ -973,6 +1075,16 @@ func (s *Service) pullNIP85PagesWithShards(
 				pullErr = shardErr
 				break
 			}
+			if pendingShort > 0 && shardCount > pendingShardMax {
+				pendingShardMax = shardCount
+			}
+			if capLimit > 0 && shardCount >= capLimit {
+				// The relay's verified cap also truncated this exact-second shard, so it cannot be drained;
+				// keep the cursor and checkpoint before this second rather than skipping unread assertions.
+				pullErr = fmt.Errorf("%w: relay %s returned %d (cap %d) assertions for signer %s at %d",
+					errNIP85CappedWindow, relayURL, shardCount, capLimit, signers[tieAuthorIdx].Hex(), tieTS)
+				break
+			}
 			tieAuthorIdx++
 			if tieAuthorIdx >= len(signers) {
 				prevTie := tieTS
@@ -980,11 +1092,14 @@ func (s *Service) pullNIP85PagesWithShards(
 				tieAuthorIdx = 0
 				if prevTie <= 1 || (startFilter.Since > 0 && prevTie-1 < int64(startFilter.Since)) {
 					complete = true
+					pendingShort, pendingShardMax = 0, 0
+					markBoundary()
 					break
 				}
 				filter.Until = nostr.Timestamp(prevTie - 1)
 				filter.Limit = baseLimit
 			}
+			markBoundary()
 			continue
 		}
 
@@ -1040,16 +1155,52 @@ func (s *Service) pullNIP85PagesWithShards(
 			break
 		}
 
-		// Fewer than Limit events before EOSE means the requested window is completely drained.
-		if rawCount < filter.Limit {
+		if pendingShort > 0 {
+			// Assertions older than a short page exist, so the relay capped that page below the requested Limit.
+			if rawCount > 0 {
+				if capLimit == 0 || pendingShort < capLimit {
+					capLimit = pendingShort
+				}
+				if pendingShardMax >= capLimit {
+					pullErr = fmt.Errorf("%w: relay %s returned %d (cap %d) assertions for one signer at %d",
+						errNIP85CappedWindow, relayURL, pendingShardMax, capLimit, int64(filter.Until)+1)
+					break
+				}
+			}
+			pendingShort, pendingShardMax = 0, 0
+		}
+		if rawCount == 0 {
 			complete = true
+			markBoundary()
 			break
 		}
 		if filter.Since > 0 && pageMinTS < int64(filter.Since) {
 			complete = true
+			markBoundary()
 			break
 		}
+		saturation := filter.Limit
+		if capLimit > 0 && capLimit < saturation {
+			saturation = capLimit
+		}
+		if rawCount < saturation {
+			if capLimit > 0 {
+				// Fewer events than the verified upstream cap before EOSE: the window is drained.
+				complete = true
+				markBoundary()
+				break
+			}
+			// A short page may be an upstream cap rather than a drained window. Drain its oldest second
+			// per signer, then probe strictly older; any older result proves the relay capped this page.
+			pendingShort = rawCount
+			tieTS = pageMinTS
+			tieAuthorIdx = 0
+			filter.Until = nostr.Timestamp(pageMinTS)
+			markBoundary()
+			continue
+		}
 		if pageMinTS <= 0 {
+			markBoundary()
 			break
 		}
 
@@ -1060,10 +1211,11 @@ func (s *Service) pullNIP85PagesWithShards(
 		} else {
 			// Every event in the page shared the exact same CreatedAt timestamp; widen Limit up to maxTieLimit,
 			// then partition the saturated second across per-author exact-second shards so sync never stalls.
-			if filter.Limit >= maxTieLimit {
+			if filter.Limit >= maxTieLimit || capLimit > 0 {
 				tieTS = pageMinTS
 				tieAuthorIdx = 0
 				filter.Until = nostr.Timestamp(pageMinTS)
+				markBoundary()
 				continue
 			}
 			nextLimit := filter.Limit * 2
@@ -1073,32 +1225,29 @@ func (s *Service) pullNIP85PagesWithShards(
 			filter.Until = nostr.Timestamp(pageMinTS)
 			filter.Limit = nextLimit
 		}
+		markBoundary()
 	}
 
-	var writeErr error
-	for _, ev := range toReconcile {
-		pCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		pErr := s.persistRawAndReconcile(pCtx, ev, relayURL)
-		pCancel()
-		if pErr != nil && !reconcile.IsPermanentRejection(pErr) {
-			if writeErr == nil {
-				writeErr = pErr
-			}
+	persisted, writeErr := s.persistNIP85Batch(ctx, relayURL, toReconcile)
+	if writeErr == nil {
+		return toReconcile, progress(), pullErr
+	}
+
+	// Do not advance the forward cursor or skip past unpersisted events: resume from the last fully persisted page.
+	prog := initProg
+	advanced := false
+	for _, b := range boundaries {
+		if b.end > persisted {
+			break
 		}
+		prog = b.prog
+		advanced = true
 	}
-	if writeErr != nil {
-		// Do not advance the forward cursor or skip past failed events in the backfill checkpoint.
-		return toReconcile, initProg, writeErr
+	if advanced && errors.Is(writeErr, errNIP85WriteBudgetExhausted) {
+		log.Printf("[brainstorm] nip85 sync on %s: %v; resuming from last persisted page", relayURL, writeErr)
+		return toReconcile, prog, pullErr
 	}
-
-	return toReconcile, nip85PullProgress{
-		highestTS:    highestTS,
-		nextUntil:    filter.Until,
-		nextLimit:    filter.Limit,
-		tieTS:        tieTS,
-		tieAuthorIdx: tieAuthorIdx,
-		complete:     complete,
-	}, pullErr
+	return toReconcile, prog, writeErr
 }
 
 func (s *Service) syncSearchRelay(ctx context.Context, relayURL string) error {

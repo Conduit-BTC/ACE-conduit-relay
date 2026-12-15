@@ -269,7 +269,7 @@ func TestCategoryKeywordWholeTokenMatching_RejectsSubstringCollisions(t *testing
 			cte_shipping(pubkey, service, countries, regions, constraints_json) AS (
 				VALUES ('pk1', $3::text, $4::text[], $5::text[], $6::jsonb)
 			),
-			cte_profile(pubkey, service_areas) AS (
+			cte_profile(pubkey, declared_service_areas) AS (
 				VALUES ('pk1', $7::text[])
 			)
 			SELECT ` + prodPred + ` FROM cte_profile AS p`

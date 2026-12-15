@@ -21,7 +21,7 @@ func EligibleListingWhereSQL(wotParam, countryParam string) string {
 // EligibleMerchantCountrySQL returns the SQL predicate determining whether merchant profile `p`
 // serves shopper `countryParam` (e.g. "$2"), accounting for active listing coverage (including
 // worldwide and international_only policies), published shipping_options scope, and separately
-// declared profile `service_areas`.
+// profile-declared service areas (`declared_service_areas`, never shipping-derived countries).
 func EligibleMerchantCountrySQL(countryParam string) string {
 	return fmt.Sprintf(`(%s = ''
 		  OR EXISTS (
@@ -59,13 +59,13 @@ func EligibleMerchantCountrySQL(countryParam string) string {
 		        END
 		  )
 		  OR EXISTS (
-		      SELECT 1 FROM unnest(p.service_areas) AS area
+		      SELECT 1 FROM unnest(p.declared_service_areas) AS area
 		      WHERE area = '*'
 		         OR upper(btrim(area)) = %s
 		         OR (upper(btrim(area)) ~ '^[A-Z]{2}-[A-Z0-9-]+$' AND split_part(upper(btrim(area)), '-', 1) = %s)
 		  )
 		  OR (
-		      cardinality(p.service_areas) = 0
+		      cardinality(p.declared_service_areas) = 0
 		      AND NOT EXISTS (
 		          SELECT 1 FROM public.marketplace_listings ml_any
 		          WHERE ml_any.pubkey = p.pubkey

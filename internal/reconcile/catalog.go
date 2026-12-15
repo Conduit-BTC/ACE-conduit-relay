@@ -90,7 +90,7 @@ func (r *Reconciler) refreshMerchantShippingDerivedState(ctx context.Context, me
 		    service_areas = COALESCE((
 		        SELECT array_agg(DISTINCT area ORDER BY area)
 		        FROM (
-		            SELECT unnest(p.service_areas) AS area
+		            SELECT unnest(p.declared_service_areas) AS area
 		            UNION
 		            SELECT unnest(s.countries) AS area
 		            FROM public.shipping_options s

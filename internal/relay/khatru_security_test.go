@@ -294,54 +294,36 @@ func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
 		t.Fatalf("expected unsigned kind:16 event to be rejected")
 	}
 
-	// 3d. Wallet Connect kind:23194 request + kind:23195 reply exchange between two clients
+	// 3d. With NIP-42 disabled, private kinds (NWC, DMs, gift wraps) MUST NOT be readable or broadcast to anyone
 	walletSK := nostr.Generate()
 	walletPK := nostr.GetPublicKey(walletSK)
-	walletClient, err := nostr.RelayConnect(ctx, "ws"+strings.TrimPrefix(tsOff.URL, "http"), nostr.RelayOptions{})
-	if err != nil {
-		t.Fatalf("connect walletClient failed: %v", err)
-	}
-	defer walletClient.Close()
-
-	nwcReplySub, err := clientOff.Subscribe(ctx, nostr.Filter{
-		Kinds: []nostr.Kind{domain.KindNIP47Response},
-		Tags:  nostr.TagMap{"p": []string{userPK.Hex()}},
-	}, nostr.SubscriptionOptions{})
-	if err != nil {
-		t.Fatalf("subscribe NWC reply failed: %v", err)
-	}
-	defer nwcReplySub.Unsub()
-	<-nwcReplySub.EndOfStoredEvents
-
-	nwcReq := nostr.Event{
-		PubKey:    userPK,
-		CreatedAt: nostr.Now(),
-		Kind:      domain.KindNIP47Request,
-		Tags:      nostr.Tags{{"p", walletPK.Hex()}},
-		Content:   "encrypted-nwc-request",
-	}
-	_ = nwcReq.Sign(userSK)
-	if err := clientOff.Publish(ctx, nwcReq); err != nil {
-		t.Fatalf("publish NWC 23194 request failed: %v", err)
-	}
-	nwcResp := nostr.Event{
-		PubKey:    walletPK,
-		CreatedAt: nostr.Now(),
-		Kind:      domain.KindNIP47Response,
-		Tags:      nostr.Tags{{"p", userPK.Hex()}, {"e", nwcReq.ID.Hex()}},
-		Content:   "encrypted-nwc-reply",
-	}
-	_ = nwcResp.Sign(walletSK)
-	if err := walletClient.Publish(ctx, nwcResp); err != nil {
-		t.Fatalf("publish NWC 23195 reply failed: %v", err)
-	}
-	select {
-	case got := <-nwcReplySub.Events:
-		if got.ID != nwcResp.ID {
-			t.Fatalf("unexpected NWC reply id: %s", got.ID.Hex())
+	for _, privKind := range []nostr.Kind{domain.KindGiftWrap, domain.KindLegacyDM, domain.KindNIP47Request, domain.KindNIP47Response, domain.KindNIP46Bunker} {
+		offSub, err := clientOff.Subscribe(ctx, nostr.Filter{
+			Kinds: []nostr.Kind{privKind},
+			Tags:  nostr.TagMap{"p": []string{userPK.Hex()}},
+		}, nostr.SubscriptionOptions{})
+		if err == nil {
+			select {
+			case <-offSub.ClosedReason:
+			case <-offSub.EndOfStoredEvents:
+				t.Fatalf("SECURITY FAILURE: private kind:%d subscription allowed with NIP-42 disabled", privKind)
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for private kind:%d rejection with NIP-42 disabled", privKind)
+			}
+			offSub.Unsub()
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for NWC kind:23195 reply broadcast")
+		privEv := nostr.Event{
+			PubKey:    walletPK,
+			CreatedAt: nostr.Now(),
+			Kind:      privKind,
+			Tags:      nostr.Tags{{"p", userPK.Hex()}},
+			Content:   "encrypted-private-payload",
+		}
+		_ = privEv.Sign(walletSK)
+		ws := &khatru.WebSocket{AuthedPublicKeys: []nostr.PubKey{userPK}}
+		if !rlOff.PreventBroadcast(ws, nostr.Filter{Kinds: []nostr.Kind{privKind}}, privEv) {
+			t.Fatalf("SECURITY FAILURE: private kind:%d broadcast allowed with NIP-42 disabled", privKind)
+		}
 	}
 
 	// 3e. NIP-04 kind:4 legacy DMs MUST require NIP-42 participant auth for reads and broadcasts
@@ -432,6 +414,36 @@ func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("expected authenticated recipient to receive kind:4 DM broadcast")
+	}
+
+	// Wallet Connect kind:23195 reply is delivered to the authenticated #p recipient
+	nwcReplySub, err := recipWS.Subscribe(ctx, nostr.Filter{
+		Kinds: []nostr.Kind{domain.KindNIP47Response},
+		Tags:  nostr.TagMap{"p": []string{recipPK.Hex()}},
+	}, nostr.SubscriptionOptions{})
+	if err != nil {
+		t.Fatalf("subscribe NWC reply failed: %v", err)
+	}
+	defer nwcReplySub.Unsub()
+	<-nwcReplySub.EndOfStoredEvents
+	nwcResp := nostr.Event{
+		PubKey:    walletPK,
+		CreatedAt: nostr.Now(),
+		Kind:      domain.KindNIP47Response,
+		Tags:      nostr.Tags{{"p", recipPK.Hex()}},
+		Content:   "encrypted-nwc-reply",
+	}
+	_ = nwcResp.Sign(walletSK)
+	if err := bystanderWS.Publish(ctx, nwcResp); err != nil {
+		t.Fatalf("publish NWC 23195 reply failed: %v", err)
+	}
+	select {
+	case got := <-nwcReplySub.Events:
+		if got.ID != nwcResp.ID {
+			t.Fatalf("unexpected NWC reply id: %s", got.ID.Hex())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for NWC kind:23195 reply broadcast")
 	}
 
 	// 3f. effectiveListingCap uses configured free cap for legacy free profiles and expired paid profiles
