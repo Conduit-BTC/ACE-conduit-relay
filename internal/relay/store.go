@@ -35,11 +35,16 @@ func (s *PostgresStore) DeleteByID(ctx context.Context, id nostr.ID) error {
 }
 
 func (s *PostgresStore) QueryStored(ctx context.Context, filter nostr.Filter) iter.Seq[nostr.Event] {
+	return s.QueryStoredExcluding(ctx, filter, nil)
+}
+
+// QueryStoredExcluding is QueryStored with excludeKinds filtered out in SQL before ordering and limiting.
+func (s *PostgresStore) QueryStoredExcluding(ctx context.Context, filter nostr.Filter, excludeKinds []nostr.Kind) iter.Seq[nostr.Event] {
 	return func(yield func(nostr.Event) bool) {
 		if s == nil || s.db == nil || filter.LimitZero {
 			return
 		}
-		sqlStr, args := buildFilterSQL("SELECT id, pubkey, created_at, kind, tags, content, sig FROM public.nostr_events", filter, true)
+		sqlStr, args := buildFilterSQL("SELECT id, pubkey, created_at, kind, tags, content, sig FROM public.nostr_events", filter, true, excludeKinds)
 		rows, err := s.db.Query(ctx, sqlStr, args...)
 		if err != nil {
 			return
@@ -84,13 +89,17 @@ func (s *PostgresStore) QueryStored(ctx context.Context, filter nostr.Filter) it
 }
 
 func (s *PostgresStore) CountEvents(ctx context.Context, filter nostr.Filter) (uint32, error) {
-	sqlStr, args := buildFilterSQL("SELECT COUNT(*) FROM public.nostr_events", filter, false)
+	return s.CountEventsExcluding(ctx, filter, nil)
+}
+
+func (s *PostgresStore) CountEventsExcluding(ctx context.Context, filter nostr.Filter, excludeKinds []nostr.Kind) (uint32, error) {
+	sqlStr, args := buildFilterSQL("SELECT COUNT(*) FROM public.nostr_events", filter, false, excludeKinds)
 	var cnt uint32
 	err := s.db.QueryRow(ctx, sqlStr, args...).Scan(&cnt)
 	return cnt, err
 }
 
-func buildFilterSQL(selectClause string, filter nostr.Filter, includeOrderAndLimit bool) (string, []any) {
+func buildFilterSQL(selectClause string, filter nostr.Filter, includeOrderAndLimit bool, excludeKinds []nostr.Kind) (string, []any) {
 	clauses := []string{
 		fmt.Sprintf("kind NOT IN (%d, %d)", int(domain.KindRelayAuth), int(domain.KindBlossomAuth)),
 	}
@@ -120,6 +129,13 @@ func buildFilterSQL(selectClause string, filter nostr.Filter, includeOrderAndLim
 			ks = append(ks, int(k))
 		}
 		clauses = append(clauses, "kind = ANY("+nextArg(ks)+")")
+	}
+	if len(excludeKinds) > 0 {
+		ks := make([]int, 0, len(excludeKinds))
+		for _, k := range excludeKinds {
+			ks = append(ks, int(k))
+		}
+		clauses = append(clauses, "kind <> ALL("+nextArg(ks)+")")
 	}
 	if filter.Since > 0 {
 		clauses = append(clauses, "created_at >= "+nextArg(int64(filter.Since)))

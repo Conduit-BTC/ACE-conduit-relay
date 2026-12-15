@@ -821,6 +821,12 @@ type nip85PageBoundary struct {
 	prog nip85PullProgress
 }
 
+// nip85FetchedPage is a regular (non-shard) page whose assertions occupy toReconcile[start:end].
+type nip85FetchedPage struct {
+	start, end int
+	until      nostr.Timestamp
+}
+
 func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers []nostr.PubKey, useMemoryCursor bool) error {
 	sinceTS := s.loadNIP85Cursor(ctx, relayURL, useMemoryCursor)
 
@@ -1009,6 +1015,7 @@ func (s *Service) pullNIP85PagesWithShards(
 	}
 	// Progress may only be committed through pages whose assertions were all persisted.
 	var boundaries []nip85PageBoundary
+	var pages []nip85FetchedPage
 	markBoundary := func() {
 		boundaries = append(boundaries, nip85PageBoundary{end: len(toReconcile), prog: progress()})
 	}
@@ -1109,6 +1116,7 @@ func (s *Service) pullNIP85PagesWithShards(
 			break
 		}
 
+		pageStart := len(toReconcile)
 		rawCount := 0
 		pageMinTS := int64(0)
 		pageMaxTS := int64(0)
@@ -1154,6 +1162,7 @@ func (s *Service) pullNIP85PagesWithShards(
 			pullErr = pageErr
 			break
 		}
+		pages = append(pages, nip85FetchedPage{start: pageStart, end: len(toReconcile), until: filter.Until})
 
 		if pendingShort > 0 {
 			// Assertions older than a short page exist, so the relay capped that page below the requested Limit.
@@ -1162,8 +1171,16 @@ func (s *Service) pullNIP85PagesWithShards(
 					capLimit = pendingShort
 				}
 				if pendingShardMax >= capLimit {
+					// Keep the learned cap but resume at the blocked second with a fresh shard scan, so a
+					// later pass can drain it once the signer's assertions there fit under the cap.
+					blockedTS := int64(filter.Until) + 1
 					pullErr = fmt.Errorf("%w: relay %s returned %d (cap %d) assertions for one signer at %d",
-						errNIP85CappedWindow, relayURL, pendingShardMax, capLimit, int64(filter.Until)+1)
+						errNIP85CappedWindow, relayURL, pendingShardMax, capLimit, blockedTS)
+					tieTS = blockedTS
+					tieAuthorIdx = 0
+					filter.Until = nostr.Timestamp(blockedTS)
+					filter.Limit = baseLimit
+					pendingShort, pendingShardMax = 0, 0
 					break
 				}
 			}
@@ -1235,13 +1252,38 @@ func (s *Service) pullNIP85PagesWithShards(
 
 	// Do not advance the forward cursor or skip past unpersisted events: resume from the last fully persisted page.
 	prog := initProg
+	lastEnd := 0
 	advanced := false
 	for _, b := range boundaries {
 		if b.end > persisted {
 			break
 		}
 		prog = b.prog
+		lastEnd = b.end
 		advanced = true
+	}
+	// A regular page covers every assertion in (its oldest timestamp, until], so when only part of it was
+	// persisted, resume inclusively at the newest unpersisted timestamp instead of re-saving the whole page.
+	if prog.tieTS == 0 {
+		for _, pg := range pages {
+			if pg.start != lastEnd || persisted <= pg.start || persisted >= pg.end {
+				continue
+			}
+			maxUnpersisted := int64(0)
+			for _, ev := range toReconcile[persisted:pg.end] {
+				maxUnpersisted = max(maxUnpersisted, int64(ev.CreatedAt))
+			}
+			if maxUnpersisted <= 0 || (pg.until > 0 && maxUnpersisted >= int64(pg.until)) {
+				break
+			}
+			for _, ev := range toReconcile[pg.start:persisted] {
+				prog.highestTS = max(prog.highestTS, int64(ev.CreatedAt))
+			}
+			prog.nextUntil = nostr.Timestamp(maxUnpersisted)
+			prog.complete = false
+			advanced = true
+			break
+		}
 	}
 	if advanced && errors.Is(writeErr, errNIP85WriteBudgetExhausted) {
 		log.Printf("[brainstorm] nip85 sync on %s: %v; resuming from last persisted page", relayURL, writeErr)

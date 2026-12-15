@@ -13,7 +13,10 @@ CREATE INDEX IF NOT EXISTS idx_profiles_declared_service_areas
     ON public.profiles USING GIN (declared_service_areas);
 
 -- Backfill declared areas from the stored kind:0 `service_area` tags (mirrors domain.ParseProfile:
--- upper-cased codes plus the ISO-3166-1 prefix of ISO-3166-2 subdivisions).
+-- upper-cased codes plus the ISO-3166-1 prefix of ISO-3166-2 subdivisions). ReconcileProfile retains earlier
+-- declarations when a newer kind:0 omits the tags, so also keep existing service_areas entries that no current
+-- shipping policy explains (neither a listed country nor a policy origin). Countries derived from shipping
+-- policies that were since deleted cannot be told apart from retained declarations and are kept.
 UPDATE public.profiles p
 SET declared_service_areas = COALESCE((
         SELECT array_agg(DISTINCT area ORDER BY area)
@@ -29,6 +32,16 @@ SET declared_service_areas = COALESCE((
             WHERE tag->>0 = 'service_area' AND code.ord > 1
               AND strpos(upper(btrim(code.value)), '-') > 0
               AND length(split_part(upper(btrim(code.value)), '-', 1)) = 2
+            UNION
+            SELECT existing.area
+            FROM unnest(p.service_areas) AS existing(area)
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM public.shipping_options s
+                WHERE s.pubkey = p.pubkey
+                  AND (existing.area = ANY(s.countries)
+                       OR existing.area = upper(btrim(COALESCE(s.constraints_json->>'origin_country', ''))))
+            )
         ) declared
         WHERE area <> ''
     ), '{}'::text[]);

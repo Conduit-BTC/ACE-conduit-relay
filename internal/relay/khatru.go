@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"iter"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -115,6 +116,11 @@ func NewKhatruRelay(
 	rl.ReplaceEvent = store.SaveEvent
 	rl.DeleteEvent = store.DeleteByID
 	rl.Count = store.CountEvents
+	if !cfg.NIP42AuthEnabled {
+		rl.Count = func(ctx context.Context, filter nostr.Filter) (uint32, error) {
+			return store.CountEventsExcluding(ctx, filter, privateMessageKinds())
+		}
+	}
 
 	// 3. ContextVM Ephemeral MCP Transport (`kind: 25910`)
 	rl.OnEphemeralEvent = func(ctx context.Context, ev nostr.Event) {
@@ -231,17 +237,8 @@ func NewKhatruRelay(
 			}
 		}
 		if !cfg.NIP42AuthEnabled {
-			// Kind-less filters could otherwise match stored private messages when participant auth is unavailable.
-			return func(yield func(nostr.Event) bool) {
-				for ev := range store.QueryStored(ctx, filter) {
-					if ev.Kind == domain.KindGiftWrap || isPrivateDirectMessageKind(ev.Kind) {
-						continue
-					}
-					if !yield(ev) {
-						return
-					}
-				}
-			}
+			// Exclude private kinds in SQL (before ORDER BY/LIMIT) so kind-less filters still fill their limit with public events.
+			return store.QueryStoredExcluding(ctx, filter, privateMessageKinds())
 		}
 		return store.QueryStored(ctx, filter)
 	}
@@ -310,6 +307,12 @@ func enforceConduitWriteRules(
 				return true, fmt.Sprintf("invalid: tag element exceeds %d bytes", maxElemLen)
 			}
 		}
+	}
+
+	// Ephemeral private kinds (NWC requests/responses, NIP-46 bunker) are never stored and cannot be broadcast
+	// without NIP-42, so accepting them would report a delivery that can never happen.
+	if !cfg.NIP42AuthEnabled && isPrivateDirectMessageKind(ev.Kind) && ev.Kind >= 20000 && ev.Kind < 30000 {
+		return true, "restricted: ephemeral private kinds require NIP-42 participant authentication, which is disabled on this relay"
 	}
 
 	// 3. Configurable NIP-42 Write Enforcement (`NIP42_AUTH_MODE="writes" | "all"`)
@@ -521,15 +524,19 @@ func effectiveListingCap(tier string, storedCap int, subExp *time.Time, freeCap 
 	return storedCap
 }
 
+var privateDirectMessageKinds = []nostr.Kind{
+	domain.KindLegacyDM, domain.KindSeal, domain.KindChatMessage,
+	domain.KindFileMessage, domain.KindOrderMessage, domain.KindPaymentReceipt,
+	domain.KindNIP47Request, domain.KindNIP47Response, domain.KindNIP46Bunker,
+}
+
 func isPrivateDirectMessageKind(k nostr.Kind) bool {
-	switch k {
-	case domain.KindLegacyDM, domain.KindSeal, domain.KindChatMessage,
-		domain.KindFileMessage, domain.KindOrderMessage, domain.KindPaymentReceipt,
-		domain.KindNIP47Request, domain.KindNIP47Response, domain.KindNIP46Bunker:
-		return true
-	default:
-		return false
-	}
+	return slices.Contains(privateDirectMessageKinds, k)
+}
+
+// privateMessageKinds lists every kind that requires NIP-42 participant authentication to read or receive.
+func privateMessageKinds() []nostr.Kind {
+	return append([]nostr.Kind{domain.KindGiftWrap}, privateDirectMessageKinds...)
 }
 
 func checkWSReadAuth(ctx context.Context, cfg *config.Config, filter nostr.Filter) (bool, string) {

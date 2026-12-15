@@ -3,6 +3,7 @@ package brainstorm
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"net/http/httptest"
 	"sort"
@@ -35,11 +36,16 @@ func makeNIP85Assert(t *testing.T, sk nostr.SecretKey, ts nostr.Timestamp) nostr
 // per REQ regardless of the requested Limit (respCap <= 0 disables the cap).
 func startNIP85Relay(t *testing.T, events []nostr.Event, respCap int) string {
 	t.Helper()
+	return startMutableNIP85Relay(t, func() []nostr.Event { return events }, respCap)
+}
+
+func startMutableNIP85Relay(t *testing.T, snapshot func() []nostr.Event, respCap int) string {
+	t.Helper()
 	rl := khatru.NewRelay()
 	rl.QueryStored = func(_ context.Context, filter nostr.Filter) iter.Seq[nostr.Event] {
 		return func(yield func(nostr.Event) bool) {
 			var matched []nostr.Event
-			for _, ev := range events {
+			for _, ev := range snapshot() {
 				if filter.Matches(ev) {
 					matched = append(matched, ev)
 				}
@@ -121,11 +127,16 @@ func TestSyncNIP85Relay_CappedExactSecondKeepsCursor(t *testing.T) {
 	now := nostr.Now()
 	tiedTS := now - 50
 
+	var mu sync.Mutex
 	events := []nostr.Event{makeNIP85Assert(t, signerSK, now-5), makeNIP85Assert(t, signerSK, now-500)}
 	for i := 0; i < 5; i++ {
 		events = append(events, makeNIP85Assert(t, signerSK, tiedTS))
 	}
-	wsURL := startNIP85Relay(t, events, 3)
+	wsURL := startMutableNIP85Relay(t, func() []nostr.Event {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]nostr.Event(nil), events...)
+	}, 3)
 
 	svc := NewService(&config.Config{BrainstormTimeout: 3 * time.Second}, nil, nil)
 	svc.persistFn = func(context.Context, nostr.Event, string) error { return nil }
@@ -144,9 +155,32 @@ func TestSyncNIP85Relay_CappedExactSecondKeepsCursor(t *testing.T) {
 			t.Fatalf("pass %d: cursor must not advance past an undrained capped second, got %d", pass, cur)
 		}
 	}
+
+	// The signer replaces most assertions at the blocked second; the next pass must rescan it and finish.
+	mu.Lock()
+	events = events[:4]
+	mu.Unlock()
+	if err := svc.syncNIP85Relay(ctx, wsURL, []nostr.PubKey{signerPK}, true); err != nil {
+		t.Fatalf("expected blocked second to drain once it fits under the cap, got %v", err)
+	}
+	svc.mu.RLock()
+	cur := svc.nip85Cursors[wsURL]
+	cp := svc.nip85Backfills[wsURL]
+	svc.mu.RUnlock()
+	if cp != nil || cur != int64(now-5) {
+		t.Fatalf("expected completed window with cursor %d, got cursor=%d checkpoint=%v", int64(now-5), cur, cp)
+	}
 }
 
 func TestSyncNIP85Relay_WriteBudgetBoundsBatchAndResumesFromPersistedPage(t *testing.T) {
+	for _, pageLimit := range []int{2, 400} {
+		t.Run(fmt.Sprintf("page_limit_%d", pageLimit), func(t *testing.T) {
+			testNIP85WriteBudgetResume(t, pageLimit)
+		})
+	}
+}
+
+func testNIP85WriteBudgetResume(t *testing.T, pageLimit int) {
 	signerSK := nostr.Generate()
 	signerPK := nostr.GetPublicKey(signerSK)
 	now := nostr.Now()
@@ -158,7 +192,7 @@ func TestSyncNIP85Relay_WriteBudgetBoundsBatchAndResumesFromPersistedPage(t *tes
 	wsURL := startNIP85Relay(t, events, 0)
 
 	svc := NewService(&config.Config{BrainstormTimeout: 3 * time.Second}, nil, nil)
-	svc.nip85PageLimit = 2
+	svc.nip85PageLimit = pageLimit
 	svc.nip85WriteBudget = 150 * time.Millisecond
 	svc.nip85HeadBudget = 50 * time.Millisecond
 	var mu sync.Mutex

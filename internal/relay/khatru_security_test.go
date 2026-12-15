@@ -241,9 +241,6 @@ func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
 		domain.KindPaymentReceipt,
 		domain.KindZapRequest,
 		domain.KindNIP47Info,
-		domain.KindNIP47Request,
-		domain.KindNIP47Response,
-		domain.KindNIP46Bunker,
 		domain.KindAppRecommendation,
 		domain.KindAppHandler,
 	}
@@ -262,6 +259,21 @@ func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
 		_ = ev.Sign(userSK)
 		if err := clientOff.Publish(ctx, ev); err != nil {
 			t.Fatalf("expected signed Conduit kind:%d to be accepted, got %v", k, err)
+		}
+	}
+
+	// Ephemeral private kinds can never be delivered with NIP-42 disabled, so publishing them MUST fail
+	for _, k := range []nostr.Kind{domain.KindNIP47Request, domain.KindNIP47Response, domain.KindNIP46Bunker} {
+		ev := nostr.Event{
+			PubKey:    userPK,
+			CreatedAt: nostr.Now(),
+			Kind:      k,
+			Tags:      nostr.Tags{{"p", victimPK.Hex()}},
+			Content:   "encrypted-private-payload",
+		}
+		_ = ev.Sign(userSK)
+		if err := clientOff.Publish(ctx, ev); err == nil {
+			t.Fatalf("expected undeliverable ephemeral private kind:%d to be rejected with NIP-42 disabled", k)
 		}
 	}
 
