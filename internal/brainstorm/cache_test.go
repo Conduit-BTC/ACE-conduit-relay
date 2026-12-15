@@ -1233,3 +1233,153 @@ func TestSyncNIP85Relay_CursorCommitsAfterFetchDeadlineExpiresAndRetainsCheckpoi
 		t.Fatalf("expected committed DB cursor %d after crossing fetch deadline, got %d", int64(assertEv.CreatedAt), dbCursor.Load())
 	}
 }
+
+func TestSyncNIP85Relay_SlowHeadWritesDoNotStallHistoricalBackfill(t *testing.T) {
+	signerSK := nostr.Generate()
+	signerPK := nostr.GetPublicKey(signerSK)
+	now := nostr.Now()
+
+	// Historical assertions from now-500 down to now-505 (6 events, baseLimit=2, maxPages=1 -> 3+ passes)
+	var relayEvents []nostr.Event
+	var mu sync.Mutex
+	var oldestEv nostr.Event
+	for i := 0; i < 6; i++ {
+		ev := nostr.Event{
+			PubKey:    signerPK,
+			CreatedAt: now - nostr.Timestamp(500+i),
+			Kind:      domain.KindNIP85UserAssert,
+			Tags:      nostr.Tags{{"d", nostr.GetPublicKey(nostr.Generate()).Hex()}, {"rank", "70"}},
+		}
+		_ = ev.Sign(signerSK)
+		relayEvents = append(relayEvents, ev)
+		oldestEv = ev
+	}
+
+	// 8 newer head assertions whose slow DB writes (60ms each = 480ms total) outlast both headBudget (90ms)
+	// and the 250ms per-pass syncCtx if not independently bounded!
+	headIDs := make(map[nostr.ID]bool)
+	var headEvents []nostr.Event
+	for i := 0; i < 8; i++ {
+		hev := nostr.Event{
+			PubKey:    signerPK,
+			CreatedAt: now - nostr.Timestamp(10+i),
+			Kind:      domain.KindNIP85UserAssert,
+			Tags:      nostr.Tags{{"d", nostr.GetPublicKey(nostr.Generate()).Hex()}, {"rank", "90"}},
+		}
+		_ = hev.Sign(signerSK)
+		headIDs[hev.ID] = true
+		headEvents = append(headEvents, hev)
+	}
+
+	mockRelay := khatru.NewRelay()
+	mockRelay.QueryStored = func(_ context.Context, filter nostr.Filter) iter.Seq[nostr.Event] {
+		return func(yield func(nostr.Event) bool) {
+			mu.Lock()
+			snap := append([]nostr.Event(nil), relayEvents...)
+			mu.Unlock()
+			var matched []nostr.Event
+			for _, ev := range snap {
+				if filter.Matches(ev) {
+					matched = append(matched, ev)
+				}
+			}
+			for i := 0; i < len(matched); i++ {
+				for j := i + 1; j < len(matched); j++ {
+					if matched[j].CreatedAt > matched[i].CreatedAt ||
+						(matched[j].CreatedAt == matched[i].CreatedAt && matched[j].ID.Hex() < matched[i].ID.Hex()) {
+						matched[i], matched[j] = matched[j], matched[i]
+					}
+				}
+			}
+			sent := 0
+			for _, ev := range matched {
+				if filter.Limit > 0 && sent >= filter.Limit {
+					break
+				}
+				sent++
+				if !yield(ev) {
+					return
+				}
+			}
+		}
+	}
+	ts := httptest.NewServer(mockRelay)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	svc := NewService(&config.Config{BrainstormTimeout: 2 * time.Second}, nil, nil)
+	svc.nip85PageLimit = 2
+	svc.nip85MaxPages = 1
+	svc.nip85HeadBudget = 90 * time.Millisecond
+
+	var persistedMu sync.Mutex
+	persisted := make(map[nostr.ID]bool)
+	svc.persistFn = func(pCtx context.Context, ev nostr.Event, _ string) error {
+		if headIDs[ev.ID] {
+			select {
+			case <-pCtx.Done():
+				return pCtx.Err()
+			case <-time.After(60 * time.Millisecond):
+			}
+		}
+		persistedMu.Lock()
+		persisted[ev.ID] = true
+		persistedMu.Unlock()
+		return nil
+	}
+
+	// Pass 1 starts the historical backfill (saves checkpoint at Until=now-501, windowMaxTS=now-500)
+	p1Ctx, c1 := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	if err := svc.syncNIP85Relay(p1Ctx, wsURL, []nostr.PubKey{signerPK}, true); err != nil {
+		c1()
+		t.Fatalf("pass 1 failed: %v", err)
+	}
+	c1()
+
+	// Add the 8 slow-writing head events before Pass 2
+	mu.Lock()
+	relayEvents = append(relayEvents, headEvents...)
+	mu.Unlock()
+
+	svc.mu.RLock()
+	untilBefore := svc.nip85Backfills[wsURL].nextUntil
+	svc.mu.RUnlock()
+
+	// Pass 2: head write loop hits its 90ms budget, while historical work keeps its full 250ms budget and advances!
+	p2Ctx, c2 := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	err2 := svc.syncNIP85Relay(p2Ctx, wsURL, []nostr.PubKey{signerPK}, true)
+	c2()
+	if err2 != nil {
+		t.Fatalf("pass 2 failed when head writes outlasted headBudget: %v", err2)
+	}
+
+	svc.mu.RLock()
+	cpAfter2 := svc.nip85Backfills[wsURL]
+	svc.mu.RUnlock()
+	if cpAfter2 == nil || cpAfter2.nextUntil >= untilBefore {
+		t.Fatalf("expected historical checkpoint nextUntil to advance backward (< %d), got %+v", untilBefore, cpAfter2)
+	}
+
+	// Run remaining passes to drain historical backfill and reach oldestEv
+	for pass := 3; pass <= 8; pass++ {
+		pCtx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		err := svc.syncNIP85Relay(pCtx, wsURL, []nostr.PubKey{signerPK}, true)
+		cancel()
+		if err != nil {
+			t.Fatalf("pass %d failed: %v", pass, err)
+		}
+		persistedMu.Lock()
+		gotOldest := persisted[oldestEv.ID]
+		persistedMu.Unlock()
+		if gotOldest {
+			break
+		}
+	}
+
+	persistedMu.Lock()
+	gotOldest := persisted[oldestEv.ID]
+	persistedMu.Unlock()
+	if !gotOldest {
+		t.Fatalf("historical backfill never reached oldestEv behind slow head writes")
+	}
+}

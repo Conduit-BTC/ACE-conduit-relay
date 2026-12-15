@@ -57,6 +57,7 @@ type nip85BackfillState struct {
 	tieTS           int64
 	tieAuthorIdx    int
 	completedWindow bool
+	ingestedHeadIDs map[nostr.ID]struct{}
 }
 
 type Service struct {
@@ -72,6 +73,7 @@ type Service struct {
 	nip85PageLimit       int
 	nip85MaxPages        int
 	nip85MaxTieLimit     int
+	nip85HeadBudget      time.Duration
 	wotHydrateChunkSize  int
 	wotHydrateMaxPerCall int
 	categorySearchBudget time.Duration
@@ -85,6 +87,7 @@ const (
 	defaultWoTHydrateChunk       = 50
 	defaultWoTHydrateMaxBatch    = 200
 	defaultCategorySearchBudget  = 4 * time.Second
+	defaultNIP85HeadBudget       = 3 * time.Second
 )
 
 func NewService(cfg *config.Config, db *pgxpool.Pool, reconciler *reconcile.Reconciler) *Service {
@@ -605,6 +608,85 @@ func (s *Service) effectiveNIP85MaxTieLimit() int {
 	return maxNIP85TiePageLimit
 }
 
+func (s *Service) effectiveNIP85HeadBudget() time.Duration {
+	if s != nil && s.nip85HeadBudget > 0 {
+		return s.nip85HeadBudget
+	}
+	return defaultNIP85HeadBudget
+}
+
+// ingestNIP85HeadOpportunistic runs a strictly bounded opportunistic head poll (including DB writes)
+// during an active backfill without detaching writes past headBudget and skipping already-ingested head IDs.
+func (s *Service) ingestNIP85HeadOpportunistic(
+	parentCtx context.Context,
+	relayURL string,
+	signers []nostr.PubKey,
+	windowMaxTS int64,
+	baseLimit int,
+	ingested map[nostr.ID]struct{},
+) {
+	if windowMaxTS <= 0 || parentCtx.Err() != nil {
+		return
+	}
+	headCtx, cancel := context.WithTimeout(context.WithoutCancel(parentCtx), s.effectiveNIP85HeadBudget())
+	defer cancel()
+
+	relay, err := nostr.RelayConnect(headCtx, relayURL, nostr.RelayOptions{})
+	if err != nil {
+		return
+	}
+	defer relay.Close()
+
+	headFilter := nostr.Filter{
+		Kinds:   []nostr.Kind{domain.KindNIP85UserAssert},
+		Authors: signers,
+		Since:   nostr.Timestamp(windowMaxTS),
+		Limit:   baseLimit,
+	}
+	sub, err := relay.Subscribe(headCtx, headFilter, nostr.SubscriptionOptions{})
+	if err != nil {
+		return
+	}
+	var fresh []nostr.Event
+HeadFetch:
+	for {
+		select {
+		case <-parentCtx.Done():
+			if parentCtx.Err() == context.Canceled {
+				sub.Unsub()
+				return
+			}
+			break HeadFetch
+		case <-headCtx.Done():
+			break HeadFetch
+		case <-sub.EndOfStoredEvents:
+			break HeadFetch
+		case ev, ok := <-sub.Events:
+			if !ok {
+				break HeadFetch
+			}
+			if _, already := ingested[ev.ID]; already {
+				continue
+			}
+			if ev.CheckID() && ev.VerifySignature() {
+				fresh = append(fresh, ev)
+			}
+		}
+	}
+	sub.Unsub()
+
+	for _, ev := range fresh {
+		if headCtx.Err() != nil || parentCtx.Err() == context.Canceled {
+			break
+		}
+		if err := s.persistRawAndReconcile(headCtx, ev, relayURL); err == nil {
+			if len(ingested) < 8192 {
+				ingested[ev.ID] = struct{}{}
+			}
+		}
+	}
+}
+
 func (s *Service) loadNIP85Cursor(ctx context.Context, relayURL string, useMemoryCursor bool) int64 {
 	if useMemoryCursor {
 		s.mu.RLock()
@@ -680,9 +762,15 @@ func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers [
 	maxTieLimit := s.effectiveNIP85MaxTieLimit()
 
 	var cp *nip85BackfillState
+	var ingestedHead map[nostr.ID]struct{}
 	s.mu.RLock()
 	if existing := s.nip85Backfills[relayURL]; existing != nil && existing.windowSinceTS == sinceTS {
 		cpCopy := *existing
+		ingestedHead = make(map[nostr.ID]struct{}, len(existing.ingestedHeadIDs))
+		for id := range existing.ingestedHeadIDs {
+			ingestedHead[id] = struct{}{}
+		}
+		cpCopy.ingestedHeadIDs = ingestedHead
 		cp = &cpCopy
 	}
 	s.mu.RUnlock()
@@ -697,6 +785,13 @@ func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers [
 		cp = nil
 	}
 
+	// Capture the caller's historical deadline budget upfront before any opportunistic head poll
+	// so head writes can never consume or cancel the historical backfill's reserved deadline.
+	var origHistBudget time.Duration
+	if dl, ok := ctx.Deadline(); ok {
+		origHistBudget = time.Until(dl)
+	}
+
 	startFilter := buildNIP85SyncFilter(signers, sinceTS)
 	startFilter.Limit = baseLimit
 	windowMaxTS := sinceTS
@@ -707,19 +802,13 @@ func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers [
 		if cp.windowMaxTS > windowMaxTS {
 			windowMaxTS = cp.windowMaxTS
 		}
-		// While an older backfill checkpoint is active, opportunistically ingest newly published head
-		// assertions so fresh scores land promptly, while keeping windowMaxTS pinned to the historical
-		// window's original high watermark until backfill finishes (so late out-of-order arrivals above
-		// windowMaxTS are swept cleanly by the subsequent incremental forward pass).
-		if windowMaxTS > 0 && ctx.Err() == nil {
-			headFilter := nostr.Filter{
-				Kinds:   []nostr.Kind{domain.KindNIP85UserAssert},
-				Authors: signers,
-				Since:   nostr.Timestamp(windowMaxTS),
-				Limit:   baseLimit,
-			}
-			_, _, _ = s.pullNIP85PagesWithShards(ctx, relayURL, signers, headFilter, baseLimit, windowMaxTS, 0, 0, 1, maxTieLimit)
+		if ingestedHead == nil {
+			ingestedHead = make(map[nostr.ID]struct{})
 		}
+		// While an older backfill checkpoint is active, opportunistically ingest newly published head
+		// assertions within an independent bounded budget (including DB writes), while keeping windowMaxTS
+		// pinned to the historical window's original high watermark until backfill finishes.
+		s.ingestNIP85HeadOpportunistic(ctx, relayURL, signers, windowMaxTS, baseLimit, ingestedHead)
 
 		startFilter.Until = cp.nextUntil
 		if cp.nextLimit > 0 {
@@ -729,19 +818,33 @@ func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers [
 		initTieAuthor = cp.tieAuthorIdx
 	}
 
-	_, prog, err := s.pullNIP85PagesWithShards(ctx, relayURL, signers, startFilter, baseLimit, windowMaxTS, initTieTS, initTieAuthor, maxPages, maxTieLimit)
+	histCtx := ctx
+	var histCancel context.CancelFunc
+	if cp != nil && origHistBudget > 0 && ctx.Err() != context.Canceled {
+		histCtx, histCancel = context.WithTimeout(context.WithoutCancel(ctx), origHistBudget)
+		stopProp := context.AfterFunc(ctx, func() {
+			if ctx.Err() == context.Canceled {
+				histCancel()
+			}
+		})
+		defer stopProp()
+		defer histCancel()
+	}
+
+	_, prog, err := s.pullNIP85PagesWithShards(histCtx, relayURL, signers, startFilter, baseLimit, windowMaxTS, initTieTS, initTieAuthor, maxPages, maxTieLimit)
 	if !prog.complete && (prog.nextUntil > 0 || prog.tieTS > 0) {
 		s.mu.Lock()
 		if s.nip85Backfills == nil {
 			s.nip85Backfills = make(map[string]*nip85BackfillState)
 		}
 		s.nip85Backfills[relayURL] = &nip85BackfillState{
-			windowSinceTS: sinceTS,
-			windowMaxTS:   prog.highestTS,
-			nextUntil:     prog.nextUntil,
-			nextLimit:     prog.nextLimit,
-			tieTS:         prog.tieTS,
-			tieAuthorIdx:  prog.tieAuthorIdx,
+			windowSinceTS:   sinceTS,
+			windowMaxTS:     prog.highestTS,
+			nextUntil:       prog.nextUntil,
+			nextLimit:       prog.nextLimit,
+			tieTS:           prog.tieTS,
+			tieAuthorIdx:    prog.tieAuthorIdx,
+			ingestedHeadIDs: ingestedHead,
 		}
 		s.mu.Unlock()
 	}
@@ -749,7 +852,7 @@ func (s *Service) syncNIP85Relay(ctx context.Context, relayURL string, signers [
 		return err
 	}
 	if prog.complete {
-		return s.commitNIP85Cursor(ctx, relayURL, sinceTS, prog.highestTS, useMemoryCursor)
+		return s.commitNIP85Cursor(histCtx, relayURL, sinceTS, prog.highestTS, useMemoryCursor)
 	}
 	return nil
 }
