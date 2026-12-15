@@ -345,6 +345,49 @@ func TestParserHardening_FirstDTagDuplicateBoothSKUAndNumericBounds(t *testing.T
 			parsedEmptyDest.Countries, parsedEmptyDest.Constraints["destination_scope"])
 	}
 
+	// 5e. Region-only policy (regions: ["US-TX"], no countries) projects parent country ["US"]
+	regionOnlyPolicy := nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Now(),
+		Kind:      KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "tx-only-policy"},
+			{"title", "Texas Regional Table"},
+			{"conduit_shipping_policy", "2", `{"version":2,"currency":"SATS","rules":[{"regions":["US-TX"],"bands":[{"maxWeightGrams":5000,"priceMinor":3500}]}]}`},
+		},
+	}
+	_ = regionOnlyPolicy.Sign(sk)
+	parsedRegionOnly, err := ParseShippingOption(regionOnlyPolicy)
+	if err != nil {
+		t.Fatalf("expected region-only JSON policy to parse, got %v", err)
+	}
+	if len(parsedRegionOnly.Countries) != 1 || parsedRegionOnly.Countries[0] != "US" || parsedRegionOnly.Constraints["destination_scope"] != "countries" {
+		t.Fatalf("expected region-only policy to project Countries=[US] and destination_scope=countries, got countries=%v scope=%v",
+			parsedRegionOnly.Countries, parsedRegionOnly.Constraints["destination_scope"])
+	}
+
+	// 5f. Disabled domestic shipping + priced international fallback + CA tag marks international_only (excludes origin US)
+	intlOnlyPolicy := nostr.Event{
+		PubKey:    pk,
+		CreatedAt: nostr.Now(),
+		Kind:      KindShippingOption,
+		Tags: nostr.Tags{
+			{"d", "intl-only-policy"},
+			{"title", "International Export Only"},
+			{"country", "CA"},
+			{"conduit_shipping_policy", "2", `{"version":2,"originCountry":"US","currency":"SATS","domestic":{"enabled":false,"rules":[{"country":"US","bands":[{"maxWeightGrams":5000,"priceMinor":5000}]}]},"international":{"enabled":true,"countries":["CA"],"fallback":{"enabled":true,"bands":[{"maxWeightGrams":5000,"priceMinor":22000}]}}}`},
+		},
+	}
+	_ = intlOnlyPolicy.Sign(sk)
+	parsedIntlOnly, err := ParseShippingOption(intlOnlyPolicy)
+	if err != nil {
+		t.Fatalf("expected international-only JSON policy to parse, got %v", err)
+	}
+	if parsedIntlOnly.Constraints["destination_scope"] != "international_only" || parsedIntlOnly.Constraints["origin_country"] != "US" {
+		t.Fatalf("expected disabled-domestic + intl-fallback policy to have destination_scope=international_only and origin_country=US, got scope=%v origin=%v",
+			parsedIntlOnly.Constraints["destination_scope"], parsedIntlOnly.Constraints["origin_country"])
+	}
+
 	badPolicyShipEv := nostr.Event{
 		PubKey:    pk,
 		CreatedAt: nostr.Now(),

@@ -120,7 +120,7 @@
 * **`.env` Controls for NIP-42 WebSocket Auth**:
   * `NIP42_AUTH_ENABLED=true|false` *(default: `true`)* — Master on/off toggle for NIP-42 `AUTH` over WebSockets. When `true`, ACE Relay proactively issues `["AUTH", "<challenge>"]` on WebSocket connect so clients can authenticate optionally or when required.
   * `NIP42_AUTH_MODE`:
-    * `"giftwrap"` *(default)*: Allows optional NIP-42 `AUTH` on all connections (enabling `observer:me` search) and **strictly enforces** `#p` recipient `AUTH` on `kind: 1059` `REQ`, `COUNT`, and live `PreventBroadcast`, as well as sender or `#p` recipient `AUTH` on private direct-message and order kinds (`4`, `13`–`17`).
+    * `"giftwrap"` *(default)*: Allows optional NIP-42 `AUTH` on all connections (enabling `observer:me` search) and **strictly enforces** `#p` recipient `AUTH` on `kind: 1059` `REQ`, `COUNT`, and live `PreventBroadcast`, as well as sender or `#p` recipient `AUTH` on private direct-message, order, wallet, and remote-signer kinds (`4`, `13`–`17`, `23194`, `23195`, `24133`). Ephemeral kinds (`20000`–`29999`) are never persisted to PostgreSQL.
     * `"writes"`: Requires NIP-42 `AUTH` on **all `EVENT` writes** (`ev.PubKey` must match an authenticated socket pubkey, or any authenticated pubkey on the socket for ephemeral-sender `kind: 1059` gift wraps) + `kind: 1059` and `kind: 4`/`13`–`17` read/broadcast protection.
     * `"all"`: Full authenticated WebSocket relay — requires NIP-42 `AUTH` for every `REQ`, `COUNT`, and `EVENT`.
 * **Anti-Spam, Protocol & DoS Defenses**:

@@ -202,18 +202,31 @@ func (s *Service) preloadCategories(ctx context.Context) {
 	}
 }
 
-// ResolveCategoryCoordinates executes the category query and falls back to round-robin
-// per-keyword union when Brainstorm's multi-word AND query returns no results.
+// ResolveCategoryCoordinates executes the category query for background preloading (shopper-independent)
+// and falls back to round-robin per-keyword union when Brainstorm's multi-word AND query returns no results.
 func (s *Service) ResolveCategoryCoordinates(ctx context.Context, query string) ([]string, string) {
 	if s == nil || s.cfg == nil {
 		return nil, "category_empty"
 	}
+	return s.ResolveCategoryCoordinatesForRequest(ctx, query, "", s.cfg.MinDiscoverWoT, 60)
+}
+
+// ResolveCategoryCoordinatesForRequest resolves category coordinates using the caller's shopper country,
+// minimum WoT floor, and candidate limit across both the full query and per-keyword fallback paths.
+func (s *Service) ResolveCategoryCoordinatesForRequest(ctx context.Context, query, country string, minWoT float64, limit int) ([]string, string) {
+	if s == nil || s.cfg == nil {
+		return nil, "category_empty"
+	}
+	if limit <= 0 {
+		limit = 60
+	}
 	res, err := s.Search(ctx, SearchRequest{
 		Scope:          "category",
 		Query:          query,
+		Country:        country,
 		ObserverPubkey: s.cfg.ConduitRootObserverPubkey,
-		MinWoT:         s.cfg.MinDiscoverWoT,
-		Limit:          60,
+		MinWoT:         minWoT,
+		Limit:          limit,
 	})
 	if err == nil && len(res.Coordinates) > 0 {
 		return res.Coordinates, res.Source
@@ -225,17 +238,20 @@ func (s *Service) ResolveCategoryCoordinates(ctx context.Context, query string) 
 		}
 		return nil, "category_empty"
 	}
-	// Brainstorm NIP-50 treats multi-word queries as logical AND, so query every configured term
-	// and round-robin merge into the cache so later keywords are never crowded out.
+	perTermLimit := 20
+	if limit > perTermLimit {
+		perTermLimit = limit
+	}
 	termLists := make([][]string, 0, len(terms))
 	source := "category_term_union"
 	for _, term := range terms {
 		tRes, tErr := s.Search(ctx, SearchRequest{
 			Scope:          "category",
 			Query:          term,
+			Country:        country,
 			ObserverPubkey: s.cfg.ConduitRootObserverPubkey,
-			MinWoT:         s.cfg.MinDiscoverWoT,
-			Limit:          20,
+			MinWoT:         minWoT,
+			Limit:          perTermLimit,
 		})
 		if tErr == nil && len(tRes.Coordinates) > 0 {
 			termLists = append(termLists, tRes.Coordinates)
@@ -244,7 +260,63 @@ func (s *Service) ResolveCategoryCoordinates(ctx context.Context, query string) 
 			}
 		}
 	}
-	return mergeCategoryTermCoords(termLists, 60), source
+	return mergeCategoryTermCoords(termLists, limit), source
+}
+
+// SearchCategoryWithQuery executes a query-specific category search (<category term> + <q>)
+// using the caller's country and minWoT floor before capping candidates.
+func (s *Service) SearchCategoryWithQuery(ctx context.Context, categoryQuery, shopperQuery, country string, minWoT float64, limit int) ([]string, string) {
+	if s == nil || s.cfg == nil {
+		return nil, "category_query"
+	}
+	q := strings.TrimSpace(shopperQuery)
+	if q == "" {
+		return s.ResolveCategoryCoordinatesForRequest(ctx, categoryQuery, country, minWoT, limit)
+	}
+	if limit <= 0 {
+		limit = 60
+	}
+	terms := uniqueSearchTerms(categoryQuery)
+	if len(terms) <= 1 {
+		combined := strings.TrimSpace(categoryQuery + " " + q)
+		res, err := s.Search(ctx, SearchRequest{
+			Scope:          "category",
+			Query:          combined,
+			Country:        country,
+			ObserverPubkey: s.cfg.ConduitRootObserverPubkey,
+			MinWoT:         minWoT,
+			Limit:          limit,
+		})
+		if err == nil && res != nil {
+			return res.Coordinates, res.Source
+		}
+		return nil, "category_query"
+	}
+
+	termLists := make([][]string, 0, len(terms))
+	source := "category_query_union"
+	for _, term := range terms {
+		tRes, tErr := s.Search(ctx, SearchRequest{
+			Scope:          "category",
+			Query:          term + " " + q,
+			Country:        country,
+			ObserverPubkey: s.cfg.ConduitRootObserverPubkey,
+			MinWoT:         minWoT,
+			Limit:          limit,
+		})
+		if tErr == nil && len(tRes.Coordinates) > 0 {
+			termLists = append(termLists, tRes.Coordinates)
+			if tRes.Source != "" {
+				source = tRes.Source
+			}
+		}
+	}
+	return mergeCategoryTermCoords(termLists, max(limit, 100)), source
+}
+
+// UniqueSearchTerms splits a whitespace-delimited query into lowercase unique tokens in order.
+func UniqueSearchTerms(query string) []string {
+	return uniqueSearchTerms(query)
 }
 
 func uniqueSearchTerms(query string) []string {

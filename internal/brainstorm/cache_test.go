@@ -724,3 +724,106 @@ func TestHydrateMissingWoTAuthors_BoundedChunksAndFairRotationAfterNegCacheExpir
 		t.Fatalf("expected pass 2 after negWoTCache expiry to hydrate later authors [a2, a3] instead of starving them, got %v", pass2)
 	}
 }
+
+func TestCategoryResolutionAndQuerySpecificSearch_ForwardsCountryMinWoTAndFindsDeepMatches(t *testing.T) {
+	merchSK := nostr.Generate()
+	merchPK := nostr.GetPublicKey(merchSK)
+	now := nostr.Now()
+
+	// Build 65 coffee listings + 1 oolong tea listing at rank 65 (outside a 60-item general shortlist)
+	var coffeeEvents []nostr.Event
+	for i := 0; i < 65; i++ {
+		dTag := fmt.Sprintf("coffee-lot-%02d", i)
+		ev := nostr.Event{
+			PubKey:    merchPK,
+			CreatedAt: now - nostr.Timestamp(i),
+			Kind:      domain.KindProductListing,
+			Tags:      nostr.Tags{{"d", dTag}, {"title", fmt.Sprintf("Coffee Beans Lot %d", i)}, {"price", "12", "USD"}},
+		}
+		_ = ev.Sign(merchSK)
+		coffeeEvents = append(coffeeEvents, ev)
+	}
+	oolongEv := nostr.Event{
+		PubKey:    merchPK,
+		CreatedAt: now - 100,
+		Kind:      domain.KindProductListing,
+		Tags:      nostr.Tags{{"d", "high-mountain-oolong"}, {"title", "High Mountain Oolong Tea"}, {"price", "18", "USD"}},
+	}
+	_ = oolongEv.Sign(merchSK)
+
+	mockRelay := khatru.NewRelay()
+	mockRelay.QueryStored = func(_ context.Context, filter nostr.Filter) iter.Seq[nostr.Event] {
+		return func(yield func(nostr.Event) bool) {
+			s := strings.ToLower(filter.Search)
+			hasCoffee := strings.Contains(s, "coffee")
+			hasTea := strings.Contains(s, "tea")
+			hasOolong := strings.Contains(s, "oolong")
+			// Multi-word AND semantics: full category query returns 0 hits
+			if hasCoffee && hasTea {
+				return
+			}
+			if hasTea && hasOolong {
+				_ = yield(oolongEv)
+				return
+			}
+			if hasCoffee && !hasOolong {
+				sent := 0
+				for _, ev := range coffeeEvents {
+					if filter.Limit > 0 && sent >= filter.Limit {
+						break
+					}
+					sent++
+					if !yield(ev) {
+						return
+					}
+				}
+			}
+		}
+	}
+	ts := httptest.NewServer(mockRelay)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. Query-specific category search finds the 65th+ oolong listing via <term> + <q> ("tea oolong")
+	svc := NewService(&config.Config{
+		ConduitRootObserverPubkey: "9d92077c5e35af76f7b1cd84738000b7bafb43d20b0a26c18fe29fa838d27146",
+		BrainstormSearchRelays:    []string{wsURL},
+		BrainstormTimeout:         3 * time.Second,
+		MinDiscoverWoT:            0.05,
+	}, nil, nil)
+
+	wantOolong := fmt.Sprintf("30402:%s:high-mountain-oolong", merchPK.Hex())
+	qCoords, _ := svc.SearchCategoryWithQuery(ctx, "coffee beans espresso roast tea honey cacao", "oolong", "CA", 0.0, 60)
+	foundOolong := false
+	for _, c := range qCoords {
+		if c == wantOolong {
+			foundOolong = true
+		}
+	}
+	if !foundOolong {
+		t.Fatalf("expected query-specific category search for 'oolong' to find %s, got %v", wantOolong, qCoords)
+	}
+
+	// 2. Request-time cold category resolution forwards caller Country & MinWoT (tested via HashSearchQuery/SearchRequest path)
+	// When Brainstorm relays are empty, ResolveCategoryCoordinatesForRequest passes Country="CA" and MinWoT=0.0
+	// without mutating or coupling to the default MinDiscoverWoT=0.05 used by background ResolveCategoryCoordinates.
+	emptyRelay := khatru.NewRelay()
+	emptyRelay.QueryStored = func(_ context.Context, _ nostr.Filter) iter.Seq[nostr.Event] {
+		return func(_ func(nostr.Event) bool) {}
+	}
+	emptyTS := httptest.NewServer(emptyRelay)
+	defer emptyTS.Close()
+	coldSvc := NewService(&config.Config{
+		ConduitRootObserverPubkey: "9d92077c5e35af76f7b1cd84738000b7bafb43d20b0a26c18fe29fa838d27146",
+		BrainstormSearchRelays:    []string{"ws" + strings.TrimPrefix(emptyTS.URL, "http")},
+		BrainstormTimeout:         2 * time.Second,
+		MinDiscoverWoT:            0.05,
+	}, nil, nil)
+	coldCoords, _ := coldSvc.ResolveCategoryCoordinatesForRequest(ctx, "coffee tea", "CA", 0.0, 24)
+	if len(coldCoords) != 0 {
+		t.Fatalf("expected 0 coords on empty relay without DB, got %v", coldCoords)
+	}
+}

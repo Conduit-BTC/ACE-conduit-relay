@@ -26,6 +26,7 @@ func TestEligibleListingWhereSQL(t *testing.T) {
 		"p.policy_status = 'allowed'",
 		"p.wot_score >= $1",
 		"$4 = ''",
+		"NOT (('!' || $4) = ANY(ml.shippable_countries))",
 		"'*' = ANY(ml.shippable_countries)",
 		"$4 = ANY(ml.shippable_countries)",
 		"cardinality(ml.shippable_countries) = 0",

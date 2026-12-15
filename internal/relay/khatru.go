@@ -507,7 +507,8 @@ func effectiveListingCap(tier string, storedCap int, subExp *time.Time, freeCap 
 func isPrivateDirectMessageKind(k nostr.Kind) bool {
 	switch k {
 	case domain.KindLegacyDM, domain.KindSeal, domain.KindChatMessage,
-		domain.KindFileMessage, domain.KindOrderMessage, domain.KindPaymentReceipt:
+		domain.KindFileMessage, domain.KindOrderMessage, domain.KindPaymentReceipt,
+		domain.KindNIP47Request, domain.KindNIP47Response, domain.KindNIP46Bunker:
 		return true
 	default:
 		return false

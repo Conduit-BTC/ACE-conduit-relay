@@ -22,4 +22,11 @@ func TestResolveShopperLocationPriority(t *testing.T) {
 	if loc2.Country != "US" || loc2.Source != "edge_ip" {
 		t.Fatalf("unexpected edge_ip fallback: %+v", loc2)
 	}
+
+	// 3. Region-only query derives ISO-3166-1 country prefix
+	r3 := httptest.NewRequest(http.MethodGet, "/api/v1/feeds/favorites?region=us-tx", nil)
+	loc3 := ResolveShopperLocation(r3)
+	if loc3.Country != "US" || loc3.Region != "US-TX" || loc3.Source != "query" {
+		t.Fatalf("expected region=us-tx to derive Country=US, got %+v", loc3)
+	}
 }

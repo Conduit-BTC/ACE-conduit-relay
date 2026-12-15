@@ -35,6 +35,12 @@ func SaveRawAndReconcile(ctx context.Context, db *pgxpool.Pool, r *Reconciler, e
 		}
 	}
 
+	// NIP-01 ephemeral kinds (20000..29999 — including NIP-47 NWC 23194/23195, NIP-46 bunker 24133,
+	// and ContextVM 25910) are live transport messages and must never be persisted to Postgres.
+	if ev.Kind >= 20000 && ev.Kind < 30000 {
+		return nil
+	}
+
 	if db != nil {
 		dTag, tagVals := domain.ExtractIndexedTagValues(ev.Tags)
 		tagsJSON := marshalJSONStr(ev.Tags)

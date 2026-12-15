@@ -57,83 +57,132 @@ func boolEnabled(b *bool) bool {
 	return b == nil || *b
 }
 
-func extractConduitPolicyDestinations(policy conduitShippingPolicyPayload) (countries, regions []string, worldwide bool) {
+// CountryFromISORegion extracts the 2-letter ISO-3166-1 country code from a valid
+// ISO-3166-2 subdivision code (e.g. "US-TX" -> "US", "CA-ON" -> "CA").
+func CountryFromISORegion(raw string) string {
+	rg := strings.ToUpper(strings.TrimSpace(raw))
+	idx := strings.IndexByte(rg, '-')
+	if idx != 2 || len(rg) < 4 {
+		return ""
+	}
+	if rg[0] < 'A' || rg[0] > 'Z' || rg[1] < 'A' || rg[1] > 'Z' {
+		return ""
+	}
+	for i := 3; i < len(rg); i++ {
+		ch := rg[i]
+		if !((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-') {
+			return ""
+		}
+	}
+	return rg[:2]
+}
+
+type policyDestinationsResult struct {
+	countries            []string
+	regions              []string
+	explicitWorldwide    bool
+	intlWildcard         bool
+	originCountry        string
+	originCoveredByRules bool
+}
+
+func extractConduitPolicyDestinations(policy conduitShippingPolicyPayload) policyDestinationsResult {
+	var res policyDestinationsResult
+	orig := strings.ToUpper(strings.TrimSpace(policy.OriginCountry))
+	if len(orig) == 2 && orig[0] >= 'A' && orig[0] <= 'Z' && orig[1] >= 'A' && orig[1] <= 'Z' {
+		res.originCountry = orig
+	}
+
 	seenC := make(map[string]struct{})
 	seenR := make(map[string]struct{})
-	addCountry := func(raw string) {
+	addCountry := func(raw string, fromIntl bool) {
 		c := strings.ToUpper(strings.TrimSpace(raw))
 		if c == "" {
 			return
 		}
 		if c == "*" || c == "WORLDWIDE" {
-			worldwide = true
+			if fromIntl {
+				res.intlWildcard = true
+			} else {
+				res.explicitWorldwide = true
+			}
 			return
+		}
+		if res.originCountry != "" && c == res.originCountry {
+			res.originCoveredByRules = true
 		}
 		if _, dup := seenC[c]; !dup {
 			seenC[c] = struct{}{}
-			countries = append(countries, c)
+			res.countries = append(res.countries, c)
 		}
 	}
-	addRegion := func(raw string) {
+	addRegion := func(raw string, fromIntl bool) {
 		rg := strings.ToUpper(strings.TrimSpace(raw))
 		if rg == "" {
 			return
 		}
 		if _, dup := seenR[rg]; !dup {
 			seenR[rg] = struct{}{}
-			regions = append(regions, rg)
+			res.regions = append(res.regions, rg)
+		}
+		if cc := CountryFromISORegion(rg); cc != "" {
+			addCountry(cc, fromIntl)
 		}
 	}
-	addRules := func(rules []conduitShippingPolicyRule) {
+	addRules := func(rules []conduitShippingPolicyRule, fromIntl bool) {
 		for _, rule := range rules {
 			if !boolEnabled(rule.Enabled) {
 				continue
 			}
-			addCountry(rule.Country)
+			addCountry(rule.Country, fromIntl)
 			for _, c := range rule.Countries {
-				addCountry(c)
+				addCountry(c, fromIntl)
 			}
 			for _, rg := range rule.Regions {
-				addRegion(rg)
+				addRegion(rg, fromIntl)
 			}
 		}
 	}
-	addSection := func(sec *conduitShippingPolicySection, fallbackOrigin string) {
+	addSection := func(sec *conduitShippingPolicySection, isIntl bool) {
 		if sec == nil || !boolEnabled(sec.Enabled) {
 			return
 		}
 		if sec.Worldwide {
-			worldwide = true
-		}
-		if sec.Fallback != nil && boolEnabled(sec.Fallback.Enabled) && (len(sec.Fallback.Bands) > 0 || sec.Fallback.PriceMinor != nil) {
-			if fallbackOrigin == "" {
-				worldwide = true
+			if isIntl {
+				res.intlWildcard = true
 			} else {
-				addCountry(fallbackOrigin)
+				res.explicitWorldwide = true
 			}
 		}
-		addCountry(sec.Country)
-		for _, c := range sec.Countries {
-			addCountry(c)
+		if sec.Fallback != nil && boolEnabled(sec.Fallback.Enabled) && (len(sec.Fallback.Bands) > 0 || sec.Fallback.PriceMinor != nil) {
+			if isIntl {
+				res.intlWildcard = true
+			} else if res.originCountry != "" {
+				addCountry(res.originCountry, false)
+			}
 		}
-		addRules(sec.Rules)
-		addRules(sec.Zones)
-		if len(sec.Bands) > 0 && fallbackOrigin != "" {
-			addCountry(fallbackOrigin)
+		addCountry(sec.Country, isIntl)
+		for _, c := range sec.Countries {
+			addCountry(c, isIntl)
+		}
+		addRules(sec.Rules, isIntl)
+		addRules(sec.Zones, isIntl)
+		if !isIntl && len(sec.Bands) > 0 && res.originCountry != "" {
+			addCountry(res.originCountry, false)
 		}
 	}
 
 	if policy.Worldwide {
-		worldwide = true
+		res.explicitWorldwide = true
 	}
 	for _, c := range policy.Countries {
-		addCountry(c)
+		addCountry(c, false)
 	}
-	addSection(policy.Domestic, policy.OriginCountry)
-	addSection(policy.International, "")
-	addRules(policy.Rules)
-	addRules(policy.Zones)
-	return countries, regions, worldwide
+	addSection(policy.Domestic, false)
+	addSection(policy.International, true)
+	addRules(policy.Rules, false)
+	addRules(policy.Zones, false)
+	return res
 }
 
 func ParseShippingOption(ev nostr.Event) (*ParsedShippingOption, error) {
@@ -151,7 +200,8 @@ func ParseShippingOption(ev nostr.Event) (*ParsedShippingOption, error) {
 		CreatedAt:         int64(ev.CreatedAt),
 	}
 
-	var hasPrice, hasShippingPolicy, policyWorldwide, sawD bool
+	var hasPrice, hasShippingPolicy, tagWorldwide, sawD bool
+	var policyDest policyDestinationsResult
 	seenCountries := make(map[string]struct{})
 	seenRegions := make(map[string]struct{})
 	addCountry := func(raw string) {
@@ -160,7 +210,7 @@ func ParseShippingOption(ev nostr.Event) (*ParsedShippingOption, error) {
 			return
 		}
 		if cc == "*" || cc == "WORLDWIDE" {
-			policyWorldwide = true
+			tagWorldwide = true
 			return
 		}
 		if _, dup := seenCountries[cc]; !dup {
@@ -250,14 +300,11 @@ func ParseShippingOption(ev nostr.Event) (*ParsedShippingOption, error) {
 					out.BasePriceCurrency = cur
 				}
 			}
-			pCountries, pRegions, pWorld := extractConduitPolicyDestinations(typedPolicy)
-			if pWorld {
-				policyWorldwide = true
-			}
-			for _, c := range pCountries {
+			policyDest = extractConduitPolicyDestinations(typedPolicy)
+			for _, c := range policyDest.countries {
 				addCountry(c)
 			}
-			for _, rg := range pRegions {
+			for _, rg := range policyDest.regions {
 				addRegion(rg)
 			}
 		case "weight-min", "weight-max", "dim-min", "dim-max", "price-weight", "price-volume", "price-distance":
@@ -268,6 +315,15 @@ func ParseShippingOption(ev nostr.Event) (*ParsedShippingOption, error) {
 	if strings.TrimSpace(out.DTag) == "" || out.Title == "" || (!hasPrice && !hasShippingPolicy) {
 		return nil, fmt.Errorf("kind:30406 requires d, title, and price or conduit_shipping_policy tags")
 	}
+
+	// Project country prefixes from ISO-3166-2 regions (e.g. "US-TX" -> "US") so region-scoped
+	// options remain discoverable under country-level eligibility checks.
+	for _, rg := range out.Regions {
+		if cc := CountryFromISORegion(rg); cc != "" {
+			addCountry(cc)
+		}
+	}
+
 	out.HasFlatPrice = hasPrice
 	if hasShippingPolicy {
 		if hasPrice {
@@ -275,15 +331,22 @@ func ParseShippingOption(ev nostr.Event) (*ParsedShippingOption, error) {
 		} else {
 			out.Constraints["pricing_mode"] = "calculated"
 		}
+		if policyDest.originCountry != "" {
+			out.Constraints["origin_country"] = policyDest.originCountry
+		}
+		originCovered := policyDest.originCoveredByRules
+
 		switch {
-		case policyWorldwide:
+		case tagWorldwide || policyDest.explicitWorldwide || (policyDest.intlWildcard && (policyDest.originCountry == "" || originCovered)):
 			out.Constraints["destination_scope"] = "worldwide"
+		case policyDest.intlWildcard && policyDest.originCountry != "" && !originCovered:
+			out.Constraints["destination_scope"] = "international_only"
 		case len(out.Countries) > 0:
 			out.Constraints["destination_scope"] = "countries"
 		default:
 			out.Constraints["destination_scope"] = "unresolved"
 		}
-	} else if policyWorldwide {
+	} else if tagWorldwide {
 		out.Constraints["destination_scope"] = "worldwide"
 	}
 	out.Coordinate = fmt.Sprintf("30406:%s:%s", pk, out.DTag)

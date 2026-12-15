@@ -370,20 +370,22 @@ func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	_ = bystanderWS.Auth(ctx, func(_ context.Context, authEv *nostr.Event) error { return authEv.Sign(bystanderSK) })
 
-	// Nonparticipant MUST be rejected when subscribing to sender/recipient kind:4 DMs
-	bystanderSub, err := bystanderWS.Subscribe(ctx, nostr.Filter{
-		Kinds: []nostr.Kind{domain.KindLegacyDM},
-		Tags:  nostr.TagMap{"p": []string{recipPK.Hex()}},
-	}, nostr.SubscriptionOptions{})
-	if err == nil {
-		select {
-		case <-bystanderSub.ClosedReason:
-		case <-bystanderSub.EndOfStoredEvents:
-			t.Fatalf("SECURITY FAILURE: nonparticipant subscription to kind:4 DM was allowed")
-		case <-time.After(2 * time.Second):
-			t.Fatalf("timed out waiting for nonparticipant kind:4 rejection")
+	// Nonparticipant MUST be rejected when subscribing to sender/recipient kind:4 DMs and NIP-47/NIP-46 RPCs
+	for _, privKind := range []nostr.Kind{domain.KindLegacyDM, domain.KindNIP47Request, domain.KindNIP47Response, domain.KindNIP46Bunker} {
+		bystanderSub, err := bystanderWS.Subscribe(ctx, nostr.Filter{
+			Kinds: []nostr.Kind{privKind},
+			Tags:  nostr.TagMap{"p": []string{recipPK.Hex()}},
+		}, nostr.SubscriptionOptions{})
+		if err == nil {
+			select {
+			case <-bystanderSub.ClosedReason:
+			case <-bystanderSub.EndOfStoredEvents:
+				t.Fatalf("SECURITY FAILURE: nonparticipant subscription to private kind:%d was allowed", privKind)
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for nonparticipant kind:%d rejection", privKind)
+			}
+			bystanderSub.Unsub()
 		}
-		bystanderSub.Unsub()
 	}
 
 	// Authenticated recipient CAN subscribe and receive live kind:4 DM broadcast

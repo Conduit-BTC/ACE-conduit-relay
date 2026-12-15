@@ -113,4 +113,29 @@ func TestResolveListingShippableDestinations_CalculatedPolicyVsFlatRate(t *testi
 	if len(flatWorldwide) != 1 || flatWorldwide[0] != "*" {
 		t.Fatalf("expected countryless flat-rate shipping option to preserve [*], got %v", flatWorldwide)
 	}
+
+	// 5. Region-only calculated policy (regions: ["US-TX"], countries: nil) projects [US] instead of [__NONE__]
+	regionOnly, regionsOut, _ := resolveListingShippableDestinations([]resolvedShippingOptionRow{
+		{service: "standard", countries: nil, regions: []string{"US-TX"}, constraints: []byte(`{"pricing_mode":"calculated","destination_scope":"countries","conduit_shipping_policy":["2","{}"]}`)},
+	})
+	if len(regionOnly) != 1 || regionOnly[0] != "US" || len(regionsOut) != 1 || regionsOut[0] != "US-TX" {
+		t.Fatalf("expected region-only calculated policy to resolve countries=[US] regions=[US-TX], got countries=%v regions=%v", regionOnly, regionsOut)
+	}
+
+	// 6. International-only fallback (disabled US domestic) resolves to [*, !US] when no option covers US
+	intlOnly, _, _ := resolveListingShippableDestinations([]resolvedShippingOptionRow{
+		{service: "standard", countries: []string{"CA"}, constraints: []byte(`{"pricing_mode":"calculated","destination_scope":"international_only","origin_country":"US","conduit_shipping_policy":["2","{}"]}`)},
+	})
+	if len(intlOnly) != 2 || intlOnly[0] != "*" || intlOnly[1] != "!US" {
+		t.Fatalf("expected international_only policy with disabled US domestic to resolve to [*, !US], got %v", intlOnly)
+	}
+
+	// 7. International-only fallback + separate US domestic delivery option combines to full worldwide [*]
+	intlPlusDomestic, _, _ := resolveListingShippableDestinations([]resolvedShippingOptionRow{
+		{service: "standard", countries: []string{"CA"}, constraints: []byte(`{"pricing_mode":"calculated","destination_scope":"international_only","origin_country":"US","conduit_shipping_policy":["2","{}"]}`)},
+		{service: "express", countries: []string{"US"}, constraints: []byte(`{"pricing_mode":"calculated","destination_scope":"countries","conduit_shipping_policy":["2","{}"]}`)},
+	})
+	if len(intlPlusDomestic) != 1 || intlPlusDomestic[0] != "*" {
+		t.Fatalf("expected international_only + US domestic option to combine to [*], got %v", intlPlusDomestic)
+	}
 }

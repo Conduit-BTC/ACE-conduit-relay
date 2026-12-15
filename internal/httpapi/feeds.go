@@ -220,15 +220,28 @@ func (d *Dependencies) handleCategoryFeed(w http.ResponseWriter, r *http.Request
 	}
 
 	source := "category_preloaded_cache"
-	if len(cachedCoords) == 0 && d.BS != nil {
-		coords, resolvedSource := d.BS.ResolveCategoryCoordinates(r.Context(), bsQuery)
-		cachedCoords = coords
-		if resolvedSource != "" {
-			source = resolvedSource
+	var products []map[string]any
+	if qFilter != "" {
+		var queryCoords []string
+		if d.BS != nil {
+			qCoords, qSource := d.BS.SearchCategoryWithQuery(r.Context(), bsQuery, qFilter, loc.Country, minWoT, max(60, limit))
+			queryCoords = qCoords
+			if qSource != "" {
+				source = qSource
+			}
 		}
+		seedCoords := mergeUniqueStrings(queryCoords, cachedCoords)
+		products = d.queryCategoryProductsBySearch(r.Context(), seedCoords, bsQuery, qFilter, loc.Country, minWoT, limit)
+	} else {
+		if len(cachedCoords) == 0 && d.BS != nil {
+			coords, resolvedSource := d.BS.ResolveCategoryCoordinatesForRequest(r.Context(), bsQuery, loc.Country, minWoT, max(60, limit))
+			cachedCoords = coords
+			if resolvedSource != "" {
+				source = resolvedSource
+			}
+		}
+		products = d.hydrateCategoryProducts(r.Context(), cachedCoords, "", loc.Country, minWoT, limit)
 	}
-
-	products := d.hydrateCategoryProducts(r.Context(), cachedCoords, qFilter, loc.Country, minWoT, limit)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"slug":                        slug,
 		"display_name":                displayName,

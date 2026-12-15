@@ -11,6 +11,9 @@ func EligibleListingWhereSQL(wotParam, countryParam string) string {
 		  AND ml.policy_status = 'allowed'
 		  AND p.policy_status = 'allowed'
 		  AND p.wot_score >= %s
-		  AND (%s = '' OR '*' = ANY(ml.shippable_countries) OR %s = ANY(ml.shippable_countries) OR cardinality(ml.shippable_countries) = 0)`,
-		wotParam, countryParam, countryParam)
+		  AND (%s = '' OR (
+		      NOT (('!' || %s) = ANY(ml.shippable_countries))
+		      AND ('*' = ANY(ml.shippable_countries) OR %s = ANY(ml.shippable_countries) OR cardinality(ml.shippable_countries) = 0)
+		  ))`,
+		wotParam, countryParam, countryParam, countryParam)
 }

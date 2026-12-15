@@ -118,16 +118,72 @@ func (r *Reconciler) refreshMerchantShippingDerivedState(ctx context.Context, me
 		                  so.constraints_json->>'destination_scope' = 'worldwide'
 		                  OR (
 		                      cardinality(so.countries) = 0
+		                      AND NOT EXISTS (SELECT 1 FROM unnest(so.regions) AS rg WHERE upper(btrim(rg)) ~ '^[A-Z]{2}-[A-Z0-9-]+$')
 		                      AND COALESCE(so.constraints_json->>'pricing_mode', '') <> 'calculated'
 		                      AND NOT (so.constraints_json ? 'conduit_shipping_policy')
 		                  )
 		              )
 		        ) THEN ARRAY['*']::text[]
+		        WHEN EXISTS (
+		            SELECT 1
+		            FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
+		            JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
+		            WHERE so.service <> 'pickup'
+		              AND so.constraints_json->>'destination_scope' = 'international_only'
+		        ) THEN COALESCE(
+		            (
+		                SELECT CASE
+		                    WHEN count(*) = 0 THEN ARRAY['*']::text[]
+		                    ELSE ARRAY['*']::text[] || array_agg('!' || excl.orig ORDER BY excl.orig)
+		                END
+		                FROM (
+		                    SELECT DISTINCT upper(btrim(so_intl.constraints_json->>'origin_country')) AS orig
+		                    FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref_i
+		                    JOIN public.shipping_options so_intl ON so_intl.coordinate = (ref_i->>'coordinate')
+		                    WHERE so_intl.service <> 'pickup'
+		                      AND so_intl.constraints_json->>'destination_scope' = 'international_only'
+		                      AND COALESCE(btrim(so_intl.constraints_json->>'origin_country'), '') <> ''
+		                      AND NOT EXISTS (
+		                          SELECT 1
+		                          FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref_o
+		                          JOIN public.shipping_options so_other ON so_other.coordinate = (ref_o->>'coordinate')
+		                          WHERE so_other.service <> 'pickup'
+		                            AND so_other.constraints_json->>'destination_scope' = 'international_only'
+		                            AND upper(btrim(COALESCE(so_other.constraints_json->>'origin_country', ''))) <> upper(btrim(so_intl.constraints_json->>'origin_country'))
+		                      )
+		                      AND NOT EXISTS (
+		                          SELECT 1
+		                          FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref_c
+		                          JOIN public.shipping_options so_cov ON so_cov.coordinate = (ref_c->>'coordinate')
+		                          WHERE so_cov.service <> 'pickup'
+		                            AND COALESCE(so_cov.constraints_json->>'destination_scope', '') <> 'international_only'
+		                            AND (
+		                                upper(btrim(so_intl.constraints_json->>'origin_country')) = ANY(so_cov.countries)
+		                                OR EXISTS (
+		                                    SELECT 1 FROM unnest(so_cov.regions) AS rg
+		                                    WHERE upper(btrim(rg)) ~ '^[A-Z]{2}-[A-Z0-9-]+$'
+		                                      AND split_part(upper(btrim(rg)), '-', 1) = upper(btrim(so_intl.constraints_json->>'origin_country'))
+		                                )
+		                            )
+		                      )
+		                ) AS excl
+		            ),
+		            ARRAY['*']::text[]
+		        )
 		        ELSE COALESCE(
-		            (SELECT array_agg(DISTINCT c ORDER BY c)
-		             FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
-		             JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
-		             CROSS JOIN LATERAL unnest(so.countries) AS c),
+		            (SELECT array_agg(DISTINCT cov_c ORDER BY cov_c)
+		             FROM (
+		                 SELECT c AS cov_c
+		                 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
+		                 JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
+		                 CROSS JOIN LATERAL unnest(so.countries) AS c
+		                 UNION
+		                 SELECT split_part(upper(btrim(rg)), '-', 1) AS cov_c
+		                 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(ml.shipping_option_refs) = 'array' THEN ml.shipping_option_refs ELSE '[]'::jsonb END) AS ref
+		                 JOIN public.shipping_options so ON so.coordinate = (ref->>'coordinate')
+		                 CROSS JOIN LATERAL unnest(so.regions) AS rg
+		                 WHERE upper(btrim(rg)) ~ '^[A-Z]{2}-[A-Z0-9-]+$'
+		             ) AS derived_countries),
 		            CASE
 		                WHEN EXISTS (
 		                    SELECT 1
@@ -198,31 +254,82 @@ func resolveListingShippableDestinations(options []resolvedShippingOptionRow) ([
 	}
 	var shipCountries, shipRegions []string
 	var supportsPickup, hasUnrestrictedDelivery bool
+	deliveryCovered := make(map[string]struct{})
+	var intlExcludedOrigins []string
+
 	for _, opt := range options {
-		if opt.service == "pickup" {
-			supportsPickup = true
-		} else {
-			var constraints map[string]any
-			if len(opt.constraints) > 0 {
-				_ = json.Unmarshal(opt.constraints, &constraints)
-			}
-			destScope, _ := constraints["destination_scope"].(string)
-			pricingMode, _ := constraints["pricing_mode"].(string)
-			_, hasPolicy := constraints["conduit_shipping_policy"]
-			isCalculatedPolicy := pricingMode == "calculated" || hasPolicy
-			if destScope == "worldwide" || (!isCalculatedPolicy && len(opt.countries) == 0) {
-				hasUnrestrictedDelivery = true
-			}
-		}
-		for _, c := range opt.countries {
-			shipCountries = appendUnique(shipCountries, c)
-		}
 		for _, rg := range opt.regions {
 			shipRegions = appendUnique(shipRegions, rg)
 		}
+		var optCountries []string
+		for _, c := range opt.countries {
+			cc := strings.ToUpper(strings.TrimSpace(c))
+			if cc != "" {
+				optCountries = appendUnique(optCountries, cc)
+				shipCountries = appendUnique(shipCountries, cc)
+			}
+		}
+		for _, rg := range opt.regions {
+			if cc := domain.CountryFromISORegion(rg); cc != "" {
+				optCountries = appendUnique(optCountries, cc)
+				shipCountries = appendUnique(shipCountries, cc)
+			}
+		}
+
+		if opt.service == "pickup" {
+			supportsPickup = true
+			continue
+		}
+
+		var constraints map[string]any
+		if len(opt.constraints) > 0 {
+			_ = json.Unmarshal(opt.constraints, &constraints)
+		}
+		destScope, _ := constraints["destination_scope"].(string)
+		pricingMode, _ := constraints["pricing_mode"].(string)
+		originCountry, _ := constraints["origin_country"].(string)
+		originCountry = strings.ToUpper(strings.TrimSpace(originCountry))
+		_, hasPolicy := constraints["conduit_shipping_policy"]
+		isCalculatedPolicy := pricingMode == "calculated" || hasPolicy
+
+		switch {
+		case destScope == "worldwide" || (!isCalculatedPolicy && len(optCountries) == 0):
+			hasUnrestrictedDelivery = true
+		case destScope == "international_only":
+			if originCountry == "" {
+				hasUnrestrictedDelivery = true
+			} else {
+				intlExcludedOrigins = append(intlExcludedOrigins, originCountry)
+			}
+		default:
+			for _, cc := range optCountries {
+				deliveryCovered[cc] = struct{}{}
+			}
+		}
 	}
+
 	if hasUnrestrictedDelivery {
 		return []string{"*"}, shipRegions, supportsPickup
+	}
+	if len(intlExcludedOrigins) > 0 {
+		// An international_only option covers all countries except its origin_country.
+		// An origin remains excluded only if EVERY international_only option excludes it
+		// AND no other delivery option explicitly covers it.
+		candidateOrig := intlExcludedOrigins[0]
+		allSameOrigin := true
+		for _, orig := range intlExcludedOrigins[1:] {
+			if orig != candidateOrig {
+				allSameOrigin = false
+				break
+			}
+		}
+		if !allSameOrigin {
+			return []string{"*"}, shipRegions, supportsPickup
+		}
+		if _, coveredElsewhere := deliveryCovered[candidateOrig]; coveredElsewhere {
+			return []string{"*"}, shipRegions, supportsPickup
+		}
+		return []string{"*", "!" + candidateOrig}, shipRegions, supportsPickup
 	}
 	if len(shipCountries) == 0 {
 		if supportsPickup {
