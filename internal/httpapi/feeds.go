@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -67,11 +68,10 @@ func (d *Dependencies) handleSearchFeed(w http.ResponseWriter, r *http.Request) 
 		if authedPK, ok := auth.GetNIP98Pubkey(r.Context()); ok {
 			observer = authedPK
 		} else {
-			observer = d.Cfg.ConduitRootObserverPubkey
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "observer=me requires NIP-98 authentication"})
+			return
 		}
-	} else if observer == "" {
-		observer = d.Cfg.ConduitRootObserverPubkey
-	} else if !nostr.IsValid32ByteHex(observer) {
+	} else if observer != "" && !nostr.IsValid32ByteHex(observer) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid 64-hex observer pubkey"})
 		return
 	}
@@ -116,6 +116,10 @@ func (d *Dependencies) handleSearchFeed(w http.ResponseWriter, r *http.Request) 
 		MinWoT:         minWoT,
 		Limit:          limit,
 	})
+	if errors.Is(err, brainstorm.ErrInvalidObserver) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -125,10 +129,14 @@ func (d *Dependencies) handleSearchFeed(w http.ResponseWriter, r *http.Request) 
 		"scope":                       scope,
 		"source":                      res.Source,
 		"observer_pubkey":             res.ObserverPubkey,
+		"observer_fallback":           res.ObserverFallback,
 		"shopper_location":            loc,
 		"non_reservable_display_only": true,
 	}
 
+	if res.ObserverFallback {
+		resp["requested_observer_pubkey"] = res.RequestedObserverPubkey
+	}
 	if scope == "all" || scope == "products" {
 		prods := []map[string]any{}
 		if len(res.Coordinates) > 0 {

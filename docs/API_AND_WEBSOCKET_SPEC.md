@@ -48,13 +48,15 @@
     * `merchant_pubkey`: Scope search to one merchant's catalog
     * `market` & `occurrence`: Required when `scope=event_catalog` (searches only Organizer-approved + `terms_hash`-verified booth SKUs)
     * `country`, `region`: Shopper delivery/pickup location context
-    * `observer`: Optional 64-hex WoT observer override
+    * `observer`: Optional 64-hex WoT observer override or `me` with NIP-98 (401 without authentication). Applies to product and merchant search.
     * `limit` (max `100`), `offset`
   * **4-Tier Resilience Pipeline**:
     1. `cache_fresh`: Fresh `public.brainstorm_search_cache` hit (`expires_at > NOW()`).
     2. `brainstorm_live`: Live NIP-50 query to `BRAINSTORM_SEARCH_RELAYS`, verifying Schnorr signatures and reconciling `0`, `30402`, `30409` into Supabase.
     3. `cache_stale_fallback`: Long-term cached Brainstorm results (`stale_until > NOW()`, default 30 days) if Brainstorm goes offline or disappears.
     4. `postgres_local_fallback`: Local PostgreSQL `tsvector` (`websearch_to_tsquery`) + cached `wot_score` + `readiness_score` ranking.
+  * **Personal WoT** — ACE queries an existing perspective. Brainstorm handles calculation and refresh separately. On an upstream outage ACE uses the same observer's cache first. If only local ranking is available, REST and ContextVM report `observer_fallback: true`, the original `requested_observer_pubkey`, and the root `observer_pubkey` actually used. Personal WebSocket searches return no substitute events because NIP-50 cannot report that distinction.
+  * A completed personal search with no hits returns `source: "brainstorm_empty"`. It provides no evidence of whether a calculation exists. Personal search cannot be combined with `include:spam`, which waives observer filtering.
 * **`GET /api/v1/feeds/categories`**
   * Lists active predefined Brainstorm category searches (`slug`, `display_name`, `brainstorm_query`, `cached_item_count`, `last_preloaded_at`).
 * **`GET /api/v1/feeds/categories/{slug}`**
