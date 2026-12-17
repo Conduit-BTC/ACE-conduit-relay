@@ -66,7 +66,8 @@ erDiagram
         text_array entitled_capabilities "e.g. feed:firehose, wot:export, *"
         numeric placement_boost "Ranking multiplier (>= 1.00)"
         text payment_hash FK "References payment_challenges"
-        text source "l402 | contextvm_cep8 | admin_grant | promo"
+        text source "Grant origin"
+        text external_subscription_id "Optional upstream reference"
         timestamptz starts_at
         timestamptz expires_at
     }
@@ -110,6 +111,25 @@ erDiagram
 
 ### Automatic Trigger Synchronization (`private.sync_profile_from_entitlement`)
 Whenever ACE Relay (via L402 / ContextVM) **or** an operator in **Supabase Studio Table Editor** inserts, updates, or deletes a row in `public.subscriber_entitlements`, the PostgreSQL trigger `trg_sync_profile_entitlement` (`private.sync_profile_from_entitlement()`, pinned with `SET search_path = ''`) automatically recalculates the highest active unexpired entitlement for that `pubkey` and updates `profiles.subscription_tier`, `profiles.active_listing_cap`, and `profiles.subscription_expires_at` — or reverts the account cleanly to `'free'` (`cap = 25`) when `status` is changed to `'revoked'` or `'paused'` or the entitlement is deleted.
+
+### Grant sources and subscription references
+
+| Source | Origin |
+|---|---|
+| `l402`, `contextvm_cep8` | Direct Lightning purchases |
+| `turnkey_account` | Managed subscription through Conduit |
+| `self_hosted_account` | Self-hosted subscription through Conduit |
+| `admin_grant`, `promo`, `partner`, `internal`, `trial` | Manual, promotional, partner, internal or trial grant |
+
+For account grants, supply the opaque Conduit billing reference in `external_subscription_id`. Leave it null for independent grants. Keep payment details and personal data in the billing system. Source records provenance only. The tier, quota, capabilities, dates and status still control access.
+
+Each store pubkey gets its own grant and quota. A managed subscription can cover several pubkeys with the same reference. To find all grants for a subscription, filter by **both** source and reference. To change a single store, also filter by pubkey and the intended grant ID. A reference can recur in renewal history.
+
+```sql
+SELECT id, pubkey, tier, status, expires_at
+FROM public.subscriber_entitlements
+WHERE source = 'turnkey_account' AND external_subscription_id = 'sub_123';
+```
 
 ### Common Admin SQL Controls in Supabase Studio
 
