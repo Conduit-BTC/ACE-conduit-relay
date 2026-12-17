@@ -52,7 +52,7 @@ erDiagram
         boolean merchant_shopping_ready "Generated readiness flag"
         text role "buyer | merchant | organizer | admin"
         text subscription_tier "Synced from subscriber_entitlements"
-        integer active_listing_cap "Synced quota (e.g. 25 / 250 / 5000)"
+        integer active_listing_cap "Synced quota (e.g. 21 / 210 / 2100)"
         timestamptz subscription_expires_at "Synced active expiry"
         text policy_status "allowed | flagged | blocked"
     }
@@ -109,7 +109,7 @@ erDiagram
 ```
 
 ### Automatic Trigger Synchronization (`private.sync_profile_from_entitlement`)
-Whenever ACE Relay (via L402 / ContextVM) **or** an operator in **Supabase Studio Table Editor** inserts, updates, or deletes a row in `public.subscriber_entitlements`, the PostgreSQL trigger `trg_sync_profile_entitlement` (`private.sync_profile_from_entitlement()`, pinned with `SET search_path = ''`) automatically recalculates the highest active unexpired entitlement for that `pubkey` and updates `profiles.subscription_tier`, `profiles.active_listing_cap`, and `profiles.subscription_expires_at` — or reverts the account cleanly to `'free'` (`cap = 25`) when `status` is changed to `'revoked'` or `'paused'` or the entitlement is deleted.
+Whenever ACE Relay (via L402 / ContextVM) **or** an operator in **Supabase Studio Table Editor** inserts, updates, or deletes a row in `public.subscriber_entitlements`, the PostgreSQL trigger `trg_sync_profile_entitlement` (`private.sync_profile_from_entitlement()`, pinned with `SET search_path = ''`) automatically recalculates the highest active unexpired entitlement for that `pubkey` and updates `profiles.subscription_tier`, `profiles.active_listing_cap`, and `profiles.subscription_expires_at` — or reverts the account cleanly to `'free'` (`cap = 21`) when `status` is changed to `'revoked'` or `'paused'` or the entitlement is deleted.
 
 ### Common Admin SQL Controls in Supabase Studio
 

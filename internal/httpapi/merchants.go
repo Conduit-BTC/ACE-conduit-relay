@@ -9,6 +9,7 @@ import (
 	"fiatjaf.com/nostr"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/auth"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/rules"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -295,7 +296,7 @@ func (d *Dependencies) handleMerchantTelemetry(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	effectiveTier, effectiveCap := effectiveMerchantQuota(tier, capLimit, subExp, d.Cfg.FreeTierListingCap, time.Now())
+	effectiveTier, effectiveCap := rules.EffectiveMerchantQuota(tier, capLimit, subExp, d.Cfg.FreeTierListingCap, time.Now())
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"pubkey": pubkey,
@@ -319,17 +320,6 @@ func (d *Dependencies) handleMerchantTelemetry(w http.ResponseWriter, r *http.Re
 			"discover_feed_eligible": wotScore >= d.Cfg.MinDiscoverWoT,
 		},
 	})
-}
-
-func effectiveMerchantQuota(tier string, storedCap int, subExp *time.Time, freeCap int, now time.Time) (string, int) {
-	t := strings.ToLower(strings.TrimSpace(tier))
-	if t == "" || t == "free" || (subExp != nil && now.After(*subExp)) {
-		return "free", freeCap
-	}
-	if storedCap < 0 {
-		return t, 0
-	}
-	return t, storedCap
 }
 
 func buildMerchantShippingOptionItem(

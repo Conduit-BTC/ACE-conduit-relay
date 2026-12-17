@@ -35,7 +35,7 @@ VALUES (
           "display_name": "Free Merchant / Buyer",
           "price_sats": 0,
           "duration_days": 0,
-          "active_listing_cap": 25,
+          "active_listing_cap": 21,
           "placement_boost_multiplier": 1.0,
           "entitled_capabilities": ["feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following"]
         },
@@ -43,7 +43,7 @@ VALUES (
           "display_name": "Pro Merchant & Agent Subscriber",
           "price_sats": 21000,
           "duration_days": 30,
-          "active_listing_cap": 250,
+          "active_listing_cap": 210,
           "placement_boost_multiplier": 1.15,
           "entitled_capabilities": ["feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following", "feed:firehose", "wot:export", "feed:custom:verified_ready"]
         },
@@ -51,7 +51,7 @@ VALUES (
           "display_name": "Enterprise Indexer & Aggregator",
           "price_sats": 100000,
           "duration_days": 30,
-          "active_listing_cap": 5000,
+          "active_listing_cap": 2100,
           "placement_boost_multiplier": 1.25,
           "entitled_capabilities": ["*"]
         }

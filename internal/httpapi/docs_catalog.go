@@ -333,7 +333,7 @@ func docsCatalog(cfg *config.Config) []docsGroup {
 					Method:      "GET",
 					Path:        "/api/v1/merchant/me/telemetry",
 					Summary:     "Authenticated merchant telemetry",
-					Description: "Returns the authenticated merchant's effective subscription tier and listing capacity usage (free and expired accounts use the configured free-tier cap, default 25; active paid entitlements report their granted cap), shopping-readiness checklist, WoT visibility score, and publication eligibility.",
+					Description: "Returns the authenticated merchant's effective subscription tier and listing capacity usage (free and expired accounts use the configured free-tier cap, default 21; active paid entitlements report their granted cap), shopping-readiness checklist, WoT visibility score, and publication eligibility.",
 					Auth:        "NIP-98 required",
 					Access:      "Merchant-private",
 					Responses: []docsResponse{

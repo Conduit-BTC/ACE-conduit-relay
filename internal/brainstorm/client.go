@@ -1903,15 +1903,22 @@ func (s *Service) queryBrainstormLive(ctx context.Context, req SearchRequest) ([
 		relay.Close()
 		cancel()
 
+		accepted := out[:0]
 		for _, ev := range out {
 			if ctx.Err() != nil {
 				break
 			}
 			pCtx, pCancel := context.WithTimeout(ctx, 3*time.Second)
-			_ = s.persistRawAndReconcile(pCtx, ev, rURL)
+			err := s.persistRawAndReconcile(pCtx, ev, rURL)
 			pCancel()
+			// Keep rejected listings out of both live results and the search cache.
+			if ev.Kind == domain.KindProductListing && err != nil {
+				continue
+			}
+			accepted = append(accepted, ev)
 		}
 
+		out = accepted
 		s.recordSuccess(ctx, rURL, "search")
 		if len(out) > 0 {
 			return out, rURL, nil

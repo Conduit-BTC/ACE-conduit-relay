@@ -6,6 +6,20 @@ Because exact commercial policies for paid data feeds, subscriber perks, field r
 * **Live Supabase Override**: `public.monetization_rulesets` (`is_active = TRUE`, polled automatically every 60 seconds when `MONETIZATION_LOAD_FROM_DB=true`)
 * **Public Inspection Endpoint**: `GET /api/v1/payments/ruleset` (and summarized in `GET /api/v1/payments/discovery`)
 
+## Active listing quotas
+
+| Self-hosted plan | Tier ID | Default active records per pubkey |
+| --- | --- | ---: |
+| Journeyman | `free` | 21 |
+| Artisan | `pro` | 210 |
+| Patron | `enterprise` | 2,100 |
+
+Each active kind `30402` address counts once across direct publishes and imports from any relay. A parent and four variations use five slots. Editing or replaying the same active address uses no additional slot. Draft, hidden and sold records use none. Deletion frees a slot. Reactivation requires an available slot.
+
+Free and expired accounts use `FREE_TIER_LISTING_CAP`. New paid grants take their cap from the selected ruleset. Existing paid grants keep their stored limits. If a merchant is over the limit, ACE keeps their records and permits updates or removals, but blocks additions until usage drops below the limit.
+
+Check deployment overrides and any active Supabase ruleset before rollout. The migration updates matching legacy caps in the version 1 default template and leaves other rulesets alone.
+
 ---
 
 ## 1. JSON Ruleset Structure (`config/monetization_rules.json`)
@@ -19,7 +33,7 @@ Because exact commercial policies for paid data feeds, subscriber perks, field r
       "display_name": "Free Merchant / Buyer",
       "price_sats": 0,
       "duration_days": 0,
-      "active_listing_cap": 25,
+      "active_listing_cap": 21,
       "placement_boost_multiplier": 1.0,
       "entitled_capabilities": ["feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following"]
     },
@@ -27,7 +41,7 @@ Because exact commercial policies for paid data feeds, subscriber perks, field r
       "display_name": "Pro Merchant & Agent Subscriber",
       "price_sats": 21000,
       "duration_days": 30,
-      "active_listing_cap": 250,
+      "active_listing_cap": 210,
       "placement_boost_multiplier": 1.15,
       "entitled_capabilities": ["feed:favorites", "feed:search", "feed:firehose", "wot:export", "feed:custom:verified_ready"]
     },
@@ -35,7 +49,7 @@ Because exact commercial policies for paid data feeds, subscriber perks, field r
       "display_name": "Enterprise Indexer & Aggregator",
       "price_sats": 100000,
       "duration_days": 30,
-      "active_listing_cap": 5000,
+      "active_listing_cap": 2100,
       "placement_boost_multiplier": 1.25,
       "entitled_capabilities": ["*"]
     }

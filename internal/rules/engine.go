@@ -113,8 +113,8 @@ func NewEngine(cfg *config.Config) *Engine {
 }
 
 func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
-	freeCap := 25
-	proCap := 250
+	freeCap := config.DefaultFreeListingCap
+	proCap := config.DefaultProListingCap
 	proPrice := int64(21000)
 	firehosePrice := int64(25)
 	wotPrice := int64(10)
@@ -166,7 +166,7 @@ func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
 				DisplayName:              "Enterprise Subscriber",
 				PriceSats:                100000,
 				DurationDays:             30,
-				ActiveListingCap:         5000,
+				ActiveListingCap:         config.DefaultEnterpriseListingCap,
 				PlacementBoostMultiplier: 1.25,
 				EntitledCapabilities:     []string{"*"},
 			},
@@ -411,7 +411,7 @@ func (e *Engine) GrantSubscriptionEntitlement(
 		tierSpec = TierSpec{
 			DisplayName:              tierName,
 			DurationDays:             30,
-			ActiveListingCap:         250,
+			ActiveListingCap:         config.DefaultProListingCap,
 			PlacementBoostMultiplier: 1.0,
 			EntitledCapabilities:     []string{"feed:firehose", "wot:export"},
 		}
@@ -433,7 +433,7 @@ func (e *Engine) GrantSubscriptionEntitlement(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	freeCap := 25
+	freeCap := config.DefaultFreeListingCap
 	if e.cfg != nil && e.cfg.FreeTierListingCap > 0 {
 		freeCap = e.cfg.FreeTierListingCap
 	}

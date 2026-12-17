@@ -115,7 +115,7 @@ var browserIndexTemplate = template.Must(template.New("browser-index").Parse(`<!
     <section>
       <h2>Relay limitations and admission policy</h2>
       <ul>
-        <li>Commerce writes (<code>30402</code>, <code>30406</code>, <code>30409</code>, <code>30410</code>) are subject to signature verification, moderation status, Brainstorm Web-of-Trust minimums (with on-demand NIP-85 <code>kind: 30382</code> hydration), schema validation, and free/paid listing quotas (default 25 active listings on the free tier).</li>
+        <li>Commerce writes (<code>30402</code>, <code>30406</code>, <code>30409</code>, <code>30410</code>) are subject to signature verification, moderation status, Brainstorm Web-of-Trust minimums (with on-demand NIP-85 <code>kind: 30382</code> hydration), schema validation, and free/paid listing quotas (default 21 active listings on the free tier).</li>
         <li><code>kind: 1059</code> gift wraps require a valid recipient tag and optional proof-of-work; stored or live inbox reads are restricted to the <code>#p</code> recipient authenticated with NIP-42. Private direct-message, order, wallet, and signer kinds (<code>4</code>, <code>13</code>–<code>17</code>, <code>23194</code>, <code>23195</code>, <code>24133</code>) also require NIP-42 sender or <code>#p</code> recipient authentication for queries and live broadcasts.</li>
         <li><code>kind: 22242</code> (NIP-42 relay auth) and <code>kind: 24242</code> (Blossom HTTP auth) are authentication credentials and are rejected when submitted as ordinary <code>EVENT</code> writes.</li>
         <li><code>kind: 30382</code> Web-of-Trust assertions are accepted only from configured trusted Brainstorm signers.</li>
