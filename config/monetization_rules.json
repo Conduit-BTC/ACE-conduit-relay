@@ -46,6 +46,12 @@
     }
   },
   "capabilities": {
+    "event:host": {
+      "enabled": true,
+      "access_mode": "subscriber_only",
+      "price_sats": 0,
+      "allowed_tiers": ["pro", "enterprise"]
+    },
     "feed:favorites": {
       "enabled": true,
       "access_mode": "public",

@@ -129,3 +129,25 @@ ON CONFLICT (id) DO UPDATE SET
   is_active = EXCLUDED.is_active,
   rules_json = EXCLUDED.rules_json;
 ```
+
+### Hosting an event market
+
+The signing organizer needs an active, unexpired grant for a tier listed in
+`capabilities["event:host"].allowed_tiers` to create or replace a kind 30409
+market on ACE. The default tiers are `pro` and `enterprise`. This applies to
+local writes and imports. A wildcard on an old grant cannot bypass the list.
+Calendar events, merchant booths (30410), deletions and reads do not require
+this permission. Expiry blocks subsequent edits and leaves existing events intact.
+
+If using a Supabase ruleset override, add the following entry under
+`capabilities` before rollout. A missing or disabled policy, an empty tier
+list or an access mode other than `subscriber_only` disables new market writes.
+
+```json
+"event:host": {
+  "enabled": true,
+  "access_mode": "subscriber_only",
+  "price_sats": 0,
+  "allowed_tiers": ["pro", "enterprise"]
+}
+```

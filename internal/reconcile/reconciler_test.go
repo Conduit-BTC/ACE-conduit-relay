@@ -21,13 +21,13 @@ func TestIsTrustedAssertionSigner(t *testing.T) {
 	untrustedEv := nostr.Event{PubKey: untrustedPK, Kind: domain.KindNIP85UserAssert}
 
 	// Empty allowlist trusts all signers
-	openRec := NewReconciler(&config.Config{}, nil)
+	openRec := NewReconciler(&config.Config{}, nil, nil)
 	if !openRec.IsTrustedAssertionSigner(untrustedEv) {
 		t.Fatalf("expected empty allowlist to trust any signer")
 	}
 
 	// Configured allowlist permits only listed signers
-	strictRec := NewReconciler(&config.Config{BrainstormTrustedSigners: []string{trustedPK.Hex()}}, nil)
+	strictRec := NewReconciler(&config.Config{BrainstormTrustedSigners: []string{trustedPK.Hex()}}, nil, nil)
 	if !strictRec.IsTrustedAssertionSigner(trustedEv) {
 		t.Fatalf("expected configured trusted signer to pass")
 	}
@@ -45,7 +45,7 @@ func TestIsTrustedAssertionSigner(t *testing.T) {
 }
 
 func TestEvaluatePolicy(t *testing.T) {
-	r := NewReconciler(&config.Config{BlockedKeywords: []string{"contraband", "scam"}}, nil)
+	r := NewReconciler(&config.Config{BlockedKeywords: []string{"contraband", "scam"}}, nil, nil)
 
 	status, reason := r.evaluatePolicy("Handcrafted Ceramic Mug", "Kiln-fired stoneware")
 	if status != "allowed" || reason != nil {

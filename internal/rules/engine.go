@@ -172,6 +172,10 @@ func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
 			},
 		},
 		Capabilities: map[string]CapabilityPolicy{
+			"event:host": {
+				Enabled: true, AccessMode: AccessSubscriberOnly,
+				AllowedTiers: []string{"pro", "enterprise"},
+			},
 			"feed:favorites": {
 				Enabled:      true,
 				AccessMode:   AccessPublic,
