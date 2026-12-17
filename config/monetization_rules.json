@@ -8,6 +8,9 @@
       "price_sats": 0,
       "duration_days": 0,
       "active_listing_cap": 25,
+      "open_market_cap": 0,
+      "merchants_per_market_cap": 0,
+      "commercial_hosting_allowed": false,
       "placement_boost_multiplier": 1.0,
       "entitled_capabilities": [
         "feed:favorites",
@@ -22,6 +25,9 @@
       "price_sats": 21000,
       "duration_days": 30,
       "active_listing_cap": 250,
+      "open_market_cap": 1,
+      "merchants_per_market_cap": 25,
+      "commercial_hosting_allowed": false,
       "placement_boost_multiplier": 1.15,
       "entitled_capabilities": [
         "feed:favorites",
@@ -39,6 +45,9 @@
       "price_sats": 100000,
       "duration_days": 30,
       "active_listing_cap": 5000,
+      "open_market_cap": 3,
+      "merchants_per_market_cap": 250,
+      "commercial_hosting_allowed": true,
       "placement_boost_multiplier": 1.25,
       "entitled_capabilities": [
         "*"

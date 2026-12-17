@@ -151,3 +151,32 @@ list or an access mode other than `subscriber_only` disables new market writes.
   "allowed_tiers": ["pro", "enterprise"]
 }
 ```
+
+#### Organizer limits
+
+Copy these fields into each existing `tiers` entry if a Supabase ruleset
+overrides the file. Missing or nonpositive caps disable hosting for that tier.
+One active grant must cover all limits. Multiple grants do not add slots.
+
+| Tier | `open_market_cap` | `merchants_per_market_cap` | `commercial_hosting_allowed` |
+|---|---:|---:|---|
+| Journeyman (`free`) | 0 | 0 | false |
+| Artisan (`pro`) | 1 | 25 | false |
+| Patron (`enterprise`) | 3 | 250 | true |
+
+ACE counts open 30409 markets per signing pubkey, including upcoming markets.
+A recurring series uses one slot per market regardless of the number of dates.
+Editing the same market uses its existing slot. Close or delete it to free the
+slot. A past calendar date alone does not close a market. The roster counts
+distinct admitted merchant pubkeys, independent of booth and product counts.
+
+Charging a fee requires Patron. ACE can enforce a positive `collection` rate
+on a market, including optional and legacy rates. Use zero for a free market.
+Voluntary tips separate from collection terms are allowed. Fixed booth fees,
+tickets and off-platform arrangements are policy obligations that ACE cannot
+verify from the rate. ACE rejects conflicting collection tags.
+
+A downgrade leaves published markets visible. With an active hosting grant,
+an organizer over quota can close an existing market or shrink a free roster
+in steps without adding new merchants. Remove any positive rate to keep
+editing an open market on Artisan. Deletion remains available after expiry.

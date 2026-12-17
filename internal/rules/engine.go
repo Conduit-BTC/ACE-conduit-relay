@@ -33,6 +33,9 @@ const (
 )
 
 type TierSpec struct {
+	OpenMarketCap            int      `json:"open_market_cap"`
+	MerchantsPerMarketCap    int      `json:"merchants_per_market_cap"`
+	CommercialHostingAllowed bool     `json:"commercial_hosting_allowed"`
 	DisplayName              string   `json:"display_name"`
 	PriceSats                int64    `json:"price_sats"`
 	DurationDays             int      `json:"duration_days"`
@@ -155,6 +158,8 @@ func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
 				EntitledCapabilities:     []string{"feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following"},
 			},
 			"pro": {
+				OpenMarketCap:            1,
+				MerchantsPerMarketCap:    25,
 				DisplayName:              "Pro Subscriber",
 				PriceSats:                proPrice,
 				DurationDays:             30,
@@ -163,6 +168,9 @@ func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
 				EntitledCapabilities:     []string{"feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following", "feed:firehose", "wot:export", "feed:custom:verified_ready"},
 			},
 			"enterprise": {
+				OpenMarketCap:            3,
+				MerchantsPerMarketCap:    250,
+				CommercialHostingAllowed: true,
 				DisplayName:              "Enterprise Subscriber",
 				PriceSats:                100000,
 				DurationDays:             30,

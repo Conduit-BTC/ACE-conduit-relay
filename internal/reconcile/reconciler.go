@@ -12,17 +12,32 @@ import (
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/rules"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// Both pgxpool.Pool and pgx.Tx support reconciliation. Market writes use the
+// transaction for every query, including raw storage and booth verification.
+type reconcileDB interface {
+	winnerRowQuerier
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	Begin(context.Context) (pgx.Tx, error)
+}
+
 type Reconciler struct {
 	cfg   *config.Config
-	db    *pgxpool.Pool
+	db    reconcileDB
 	rules *rules.Engine
 }
 
 func NewReconciler(cfg *config.Config, db *pgxpool.Pool, engine *rules.Engine) *Reconciler {
-	return &Reconciler{cfg: cfg, db: db, rules: engine}
+	r := &Reconciler{cfg: cfg, rules: engine}
+	if db != nil {
+		r.db = db
+	}
+	return r
 }
 
 // IngestEvent routes any verified Nostr event into normalized domain tables for fast feed queries.

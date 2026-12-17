@@ -819,7 +819,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 		t.Fatalf("unauthorized market stored=%v, err=%v", stored, err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO public.subscriber_entitlements
-        (pubkey, tier, source, expires_at) VALUES ($1, 'pro', 'admin_grant', NOW()+interval '1 day')`, orgPK.Hex()); err != nil {
+        (pubkey, tier, source, expires_at) VALUES ($1, 'enterprise', 'admin_grant', NOW()+interval '1 day')`, orgPK.Hex()); err != nil {
 		t.Fatal(err)
 	}
 	if err := wsClient.Publish(ctx, mktEv); err != nil {

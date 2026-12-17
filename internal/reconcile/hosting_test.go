@@ -32,3 +32,56 @@ func TestMarketAdmissionFailsClosed(t *testing.T) {
 		}
 	}
 }
+
+func TestMarketTierLimits(t *testing.T) {
+	engine := rules.NewEngine(&config.Config{})
+	if err := engine.LoadFromFile("../../config/monetization_rules.json"); err != nil {
+		t.Fatal(err)
+	}
+	file, _ := engine.Snapshot()
+	for _, spec := range []rules.MonetizationRuleset{rules.DefaultRuleset(nil), file} {
+		for _, tc := range []struct {
+			tier                    string
+			others, merchants, rate int
+			want                    bool
+		}{
+			{"free", 0, 0, 0, false},
+			{"pro", 0, 25, 0, true},
+			{"pro", 1, 1, 0, false},
+			{"pro", 0, 26, 0, false},
+			{"pro", 0, 1, 1, false},
+			{"enterprise", 2, 250, 500, true},
+			{"enterprise", 2, 251, 0, false},
+			{"enterprise", 3, 1, 0, false},
+			{"unknown", 0, 0, 0, false},
+		} {
+			m := &domain.ParsedEventMarket{Status: "open", AdmittedPubkeys: make([]string, tc.merchants), CollectionRateBPS: tc.rate}
+			if (marketUsage{otherOpen: tc.others}).allows(spec.Tiers[tc.tier], m) != tc.want {
+				t.Errorf("wrong decision for %+v", tc)
+			}
+		}
+	}
+}
+
+func TestMarketDowngrade(t *testing.T) {
+	tier := rules.TierSpec{OpenMarketCap: 1, MerchantsPerMarketCap: 1}
+	u := marketUsage{wasOpen: true, otherOpen: 1, merchants: []string{"a", "b", "c"}, rate: 100}
+	m := &domain.ParsedEventMarket{Status: "open", AdmittedPubkeys: []string{"a", "b"}}
+	if !u.allows(tier, m) {
+		t.Fatal("cannot shrink roster")
+	}
+	m.AdmittedPubkeys[1] = "d"
+	if u.allows(tier, m) {
+		t.Fatal("substituted merchant while over quota")
+	}
+	m.AdmittedPubkeys = u.merchants
+	m.CollectionRateBPS = 100
+	m.Status = "closed"
+	if !u.allows(tier, m) {
+		t.Fatal("cannot close existing paid market")
+	}
+	m.Status = "open"
+	if u.allows(tier, m) {
+		t.Fatal("reopened commercial market")
+	}
+}
