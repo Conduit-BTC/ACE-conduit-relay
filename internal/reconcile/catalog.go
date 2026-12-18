@@ -5,11 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
-	"time"
 
 	"fiatjaf.com/nostr"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
-	"github.com/Conduit-BTC/ACE-conduit-relay/internal/rules"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -22,8 +20,8 @@ func (r *Reconciler) ReconcileShippingOption(ctx context.Context, ev nostr.Event
 		return nil
 	}
 
-	_, _ = r.db.Exec(ctx, `INSERT INTO public.profiles (pubkey, active_listing_cap) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-		so.Pubkey, r.cfg.JourneymanTierListingCap)
+	_, _ = r.db.Exec(ctx, `INSERT INTO public.profiles (pubkey) VALUES ($1) ON CONFLICT DO NOTHING`,
+		so.Pubkey)
 
 	rawJSON := marshalJSONStr(ev)
 	constraintsJSON := marshalJSONStr(so.Constraints)
@@ -380,23 +378,15 @@ var ErrListingCap = errors.New("blocked: active listing cap reached; upgrade via
 // Lock the author's profile before counting. Under READ COMMITTED the second
 // statement sees the previous publisher's changes after waiting for the lock.
 func (r *Reconciler) checkListingQuota(ctx context.Context, tx pgx.Tx, pl *domain.ParsedProductListing) error {
-	var tier string
-	var storedCap int
-	var expires *time.Time
-	err := tx.QueryRow(ctx, `
-		SELECT subscription_tier, active_listing_cap, subscription_expires_at
-		FROM public.profiles WHERE pubkey = $1 FOR NO KEY UPDATE`,
-		pl.Pubkey).Scan(&tier, &storedCap, &expires)
-	if err != nil {
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM public.profiles WHERE pubkey=$1 FOR NO KEY UPDATE`, pl.Pubkey); err != nil {
 		return err
 	}
-	_, limit := rules.EffectiveMerchantQuota(tier, storedCap, expires, r.cfg.JourneymanTierListingCap, time.Now())
-	var count int
+	var count, limit int
 	var alreadyActive bool
-	err = tx.QueryRow(ctx, `
-		SELECT count(*), COALESCE(bool_or(d_tag = $2), false)
-		FROM public.marketplace_listings WHERE pubkey = $1 AND status = 'active'`,
-		pl.Pubkey, pl.DTag).Scan(&count, &alreadyActive)
+	err := tx.QueryRow(ctx, `SELECT count(*),COALESCE(bool_or(d_tag=$2),false),
+    COALESCE((SELECT active_listing_cap FROM private.active_grants WHERE pubkey=$1),$3::integer)
+    FROM public.marketplace_listings WHERE pubkey=$1 AND status='active'`,
+		pl.Pubkey, pl.DTag, r.cfg.JourneymanTierListingCap).Scan(&count, &alreadyActive, &limit)
 	if err != nil {
 		return err
 	}
@@ -411,8 +401,8 @@ func (r *Reconciler) reconcileListing(ctx context.Context, tx pgx.Tx, ev nostr.E
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO public.profiles (pubkey, active_listing_cap) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-		pl.Pubkey, r.cfg.JourneymanTierListingCap)
+	_, err = tx.Exec(ctx, `INSERT INTO public.profiles (pubkey) VALUES ($1) ON CONFLICT DO NOTHING`,
+		pl.Pubkey)
 	if err != nil {
 		return err
 	}

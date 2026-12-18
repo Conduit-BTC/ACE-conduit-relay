@@ -1,6 +1,7 @@
 package rules
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"reflect"
@@ -31,17 +32,21 @@ func TestManagedGrantContract(t *testing.T) {
 		t.Fatal("external grant used checkout")
 	}
 	type grant struct {
-		Role   string
-		Count  int
-		Tier   string
-		Cap    int      `json:"active_listing_cap"`
-		Rights []string `json:"entitled_capabilities"`
+		Role      string
+		Count     int
+		Markets   int      `json:"open_market_cap"`
+		Merchants int      `json:"merchants_per_market_cap"`
+		Fees      bool     `json:"commercial_hosting_allowed"`
+		Boost     float64  `json:"placement_boost"`
+		Cap       int      `json:"active_listing_cap"`
+		Rights    []string `json:"entitled_capabilities"`
 	}
 	var catalog struct {
 		Source string
 		Offers map[string]struct {
 			Grants []grant
 			AddOns []struct {
+				ID    string
 				Role  string
 				Max   int `json:"max_quantity"`
 				Extra int `json:"additional_active_listings"`
@@ -49,15 +54,17 @@ func TestManagedGrantContract(t *testing.T) {
 			} `json:"add_ons"`
 		}
 	}
-	if err := json.Unmarshal(raw, &catalog); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&catalog); err != nil {
 		t.Fatal(err)
 	}
 	wot := []string{"wot:personal"}
-	owner := grant{"owner", 1, "journeyman", 21, wot}
+	owner := grant{"owner", 1, 0, 0, false, 1, 21, wot}
 	expected := map[string][]grant{
-		"explorer":    {owner, {"store", 1, "craftsman", 42, wot}},
-		"pioneer":     {owner, {"store", 1, "artisan", 210, wot}},
-		"renaissance": {owner, {"store", 3, "guildmaster", 690, wot}, {"assigned_team_member", 2, "journeyman", 21, wot}},
+		"explorer":    {owner, {"store", 1, 0, 0, false, 1, 42, wot}},
+		"pioneer":     {owner, {"store", 1, 1, 25, false, 1, 210, wot}},
+		"renaissance": {owner, {"store", 3, 2, 100, true, 1, 690, wot}, {"assigned_team_member", 2, 0, 0, false, 1, 21, wot}},
 	}
 	if catalog.Source != "turnkey_account" || len(catalog.Offers) != len(expected) {
 		t.Fatal("invalid managed catalog")
@@ -72,7 +79,7 @@ func TestManagedGrantContract(t *testing.T) {
 				t.Fatal("expected one Pioneer option")
 			}
 			add := offer.AddOns[0]
-			if add.Role != "store" || add.Max != 1 || add.Extra != 210 || add.Cap != 420 {
+			if add.ID != "pioneer_store_capacity" || add.Role != "store" || add.Max != 1 || add.Extra != 210 || add.Cap != 420 {
 				t.Fatal("invalid store top-up")
 			}
 		} else if len(offer.AddOns) != 0 {
@@ -82,7 +89,7 @@ func TestManagedGrantContract(t *testing.T) {
 }
 
 // Run on a disposable database with the account-source and catalog migrations.
-func TestManagedAndDirectTermsPostgres(t *testing.T) {
+func TestReplaceGrantBothDirectionsPostgres(t *testing.T) {
 	if os.Getenv("CONDUIT_LIVE_SUPABASE_TEST") != "1" {
 		t.Skip("requires isolated PostgreSQL with ACE migrations")
 	}
@@ -99,33 +106,35 @@ func TestManagedAndDirectTermsPostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	exec("INSERT INTO public.profiles(pubkey) VALUES ($1)")
 	defer exec("DELETE FROM public.profiles WHERE pubkey=$1")
-	// Simulate a Pioneer store with the extra 210 slots. Only the external
-	// service supplies this term, reference and cap. No relay invoice exists.
-	exec(`INSERT INTO public.subscriber_entitlements
-		(pubkey,source,external_subscription_id,tier,active_listing_cap,entitled_capabilities,expires_at)
-		VALUES ($1,'turnkey_account','managed-'||$1,'artisan',420,ARRAY['wot:personal'],now()+interval '1 year')`)
-	checkCap := func(want int) {
+	check := func(condition string) {
 		t.Helper()
-		var cap int
-		if err := pool.QueryRow(ctx, "SELECT active_listing_cap FROM public.profiles WHERE pubkey=$1", pk).Scan(&cap); err != nil || cap != want {
-			t.Fatalf("cap=%d want=%d: %v", cap, want, err)
+		var ok bool
+		err := pool.QueryRow(ctx, "SELECT count(*)=1 AND bool_and("+condition+") FROM private.active_grants WHERE pubkey=$1", pk).Scan(&ok)
+		if err != nil || !ok {
+			t.Fatalf("expected %s: %v", condition, err)
 		}
 	}
-	checkCap(420)
+	exec(`SELECT private.replace_grant($1,'renaissance','turnkey_account','account-a',NULL,
+    now(),now()+interval '1 year',690,2,100,true,ARRAY['wot:personal'],1)`)
+	check("open_market_cap=2 AND merchants_per_market_cap=100 AND commercial_hosting_allowed")
 	e := NewEngine(nil)
-	for i, source := range []string{"l402", "contextvm_cep8"} {
+	for _, source := range []string{"l402", "contextvm_cep8"} {
 		if _, err := e.GrantSubscriptionEntitlement(ctx, pool, pk, "artisan", source, ""); err != nil {
 			t.Fatal(err)
 		}
-		var days int
-		if err := pool.QueryRow(ctx, `SELECT round(extract(epoch FROM expires_at-now())/86400)::int
-			FROM public.subscriber_entitlements WHERE pubkey=$1 AND source=$2`, pk, source).Scan(&days); err != nil || days != 30*(i+1) {
-			t.Fatalf("%s: %d days, %v", source, days, err)
-		}
-		checkCap(420)
+		check(`tier='artisan' AND active_listing_cap=210 AND open_market_cap=1 AND merchants_per_market_cap=25
+        AND NOT commercial_hosting_allowed AND external_subscription_id IS NULL AND placement_boost=1.15
+        AND expires_at-starts_at=interval '30 days' AND entitled_capabilities=ARRAY['wot:personal']`)
+		exec(`SELECT private.replace_grant($1,'explorer','turnkey_account','account-b',NULL,
+       now(),now()+interval '1 day',42,0,0,false,ARRAY['wot:personal'],1)`)
+		check(`tier='explorer' AND active_listing_cap=42 AND open_market_cap=0 AND merchants_per_market_cap=0
+        AND NOT commercial_hosting_allowed AND external_subscription_id='account-b' AND placement_boost=1
+        AND payment_hash IS NULL AND expires_at-starts_at=interval '1 day'`)
 	}
-	exec("UPDATE public.subscriber_entitlements SET status='revoked' WHERE pubkey=$1 AND source='turnkey_account' AND payment_hash IS NULL")
-	checkCap(210)
+	exec("UPDATE public.subscriber_entitlements SET expires_at=now() WHERE pubkey=$1")
+	var cap int
+	if err := pool.QueryRow(ctx, `SELECT COALESCE((SELECT active_listing_cap FROM private.active_grants WHERE pubkey=$1),21)`, pk).Scan(&cap); err != nil || cap != 21 {
+		t.Fatalf("expected baseline, got %d: %v", cap, err)
+	}
 }

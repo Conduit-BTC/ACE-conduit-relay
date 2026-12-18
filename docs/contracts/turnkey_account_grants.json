@@ -6,16 +6,26 @@
         {
           "role": "owner",
           "count": 1,
-          "tier": "journeyman",
           "active_listing_cap": 21,
-          "entitled_capabilities": ["wot:personal"]
+          "entitled_capabilities": [
+            "wot:personal"
+          ],
+          "open_market_cap": 0,
+          "merchants_per_market_cap": 0,
+          "commercial_hosting_allowed": false,
+          "placement_boost": 1
         },
         {
           "role": "store",
           "count": 1,
-          "tier": "craftsman",
           "active_listing_cap": 42,
-          "entitled_capabilities": ["wot:personal"]
+          "entitled_capabilities": [
+            "wot:personal"
+          ],
+          "open_market_cap": 0,
+          "merchants_per_market_cap": 0,
+          "commercial_hosting_allowed": false,
+          "placement_boost": 1
         }
       ]
     },
@@ -24,16 +34,26 @@
         {
           "role": "owner",
           "count": 1,
-          "tier": "journeyman",
           "active_listing_cap": 21,
-          "entitled_capabilities": ["wot:personal"]
+          "entitled_capabilities": [
+            "wot:personal"
+          ],
+          "open_market_cap": 0,
+          "merchants_per_market_cap": 0,
+          "commercial_hosting_allowed": false,
+          "placement_boost": 1
         },
         {
           "role": "store",
           "count": 1,
-          "tier": "artisan",
           "active_listing_cap": 210,
-          "entitled_capabilities": ["wot:personal"]
+          "entitled_capabilities": [
+            "wot:personal"
+          ],
+          "open_market_cap": 1,
+          "merchants_per_market_cap": 25,
+          "commercial_hosting_allowed": false,
+          "placement_boost": 1
         }
       ],
       "add_ons": [
@@ -51,23 +71,38 @@
         {
           "role": "owner",
           "count": 1,
-          "tier": "journeyman",
           "active_listing_cap": 21,
-          "entitled_capabilities": ["wot:personal"]
+          "entitled_capabilities": [
+            "wot:personal"
+          ],
+          "open_market_cap": 0,
+          "merchants_per_market_cap": 0,
+          "commercial_hosting_allowed": false,
+          "placement_boost": 1
         },
         {
           "role": "store",
           "count": 3,
-          "tier": "guildmaster",
           "active_listing_cap": 690,
-          "entitled_capabilities": ["wot:personal"]
+          "entitled_capabilities": [
+            "wot:personal"
+          ],
+          "open_market_cap": 2,
+          "merchants_per_market_cap": 100,
+          "commercial_hosting_allowed": true,
+          "placement_boost": 1
         },
         {
           "role": "assigned_team_member",
           "count": 2,
-          "tier": "journeyman",
           "active_listing_cap": 21,
-          "entitled_capabilities": ["wot:personal"]
+          "entitled_capabilities": [
+            "wot:personal"
+          ],
+          "open_market_cap": 0,
+          "merchants_per_market_cap": 0,
+          "commercial_hosting_allowed": false,
+          "placement_boost": 1
         }
       ]
     }

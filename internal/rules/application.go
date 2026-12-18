@@ -1,12 +1,10 @@
 package rules
 
 import (
-	"slices"
 	"strings"
 )
 
-// These capabilities belong to API callers. User subscriptions (including old
-// wildcard grants) never pay for them, even when both use the same public key.
+// User grants never authorize API delivery, even for the same public key.
 func IsApplicationCapability(key string) bool {
 	return strings.HasPrefix(key, "feed:") || key == "wot:export" || key == "merchant:profile"
 }
@@ -15,28 +13,6 @@ const (
 	AccessAppOrL402 AccessMode = "app_or_l402"
 	AccessAppOnly   AccessMode = "app_only"
 )
-
-// Normalize active Supabase overrides as well as files. Do not rewrite issued
-// grants or turn an old subscriber-only route into a public endpoint.
-func separateApplicationAccess(rs *MonetizationRuleset) {
-	for name, tier := range rs.Tiers {
-		tier.EntitledCapabilities = slices.DeleteFunc(tier.EntitledCapabilities, IsApplicationCapability)
-		rs.Tiers[name] = tier
-	}
-	for key, pol := range rs.Capabilities {
-		if !IsApplicationCapability(key) {
-			continue
-		}
-		pol.AllowedTiers = nil
-		switch pol.AccessMode {
-		case AccessSubscriberOrL402:
-			pol.AccessMode = AccessAppOrL402
-		case AccessSubscriberOnly:
-			pol.AccessMode = AccessAppOnly
-		}
-		rs.Capabilities[key] = pol
-	}
-}
 
 // ApplicationPolicy returns the same decision inputs for HTTP and ContextVM.
 // Only existing zero-price routes default to public. Paid routes fail closed

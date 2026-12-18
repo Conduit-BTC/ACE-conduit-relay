@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"time"
 
@@ -26,15 +25,6 @@ func (d *Dependencies) queryWeightedProducts(ctx context.Context, country string
 	if wotW <= 0 && readyW <= 0 {
 		wotW, readyW = 0.60, 0.40
 	}
-	tierBoosts := make(map[string]float64, len(snap.Tiers))
-	for k, ts := range snap.Tiers {
-		if ts.PlacementBoostMultiplier > 1.0 {
-			tierBoosts[strings.ToLower(k)] = ts.PlacementBoostMultiplier
-		}
-	}
-	tierBoostsBytes, _ := json.Marshal(tierBoosts)
-	tierBoostsJSON := string(tierBoostsBytes)
-
 	rows, err := d.DB.Query(ctx, `
 		SELECT ml.coordinate, ml.event_id, ml.pubkey, ml.d_tag, ml.title, ml.summary,
 		       ml.price_amount, ml.price_currency, ml.image_urls,
@@ -46,24 +36,10 @@ func (d *Dependencies) queryWeightedProducts(ctx context.Context, country string
 		ORDER BY
 		  CASE WHEN $6 THEN (p.merchant_shopping_ready AND ml.product_shopping_ready) ELSE TRUE END DESC,
 		  (-LN(GREATEST(RANDOM(), 0.000001)) / GREATEST((p.wot_score * $4 + ml.readiness_score * $5) *
-		    CASE
-		      WHEN $7 AND p.subscription_tier <> 'journeyman' AND (p.subscription_expires_at IS NULL OR p.subscription_expires_at > NOW()) THEN
-		        GREATEST(
-		          COALESCE(
-		            (SELECT MAX(se.placement_boost)::float8
-		             FROM public.subscriber_entitlements se
-		             WHERE se.pubkey = p.pubkey
-		               AND se.status = 'active'
-		               AND se.starts_at <= NOW()
-		               AND se.expires_at > NOW()),
-		            ($8::jsonb ->> lower(p.subscription_tier))::float8,
-		            1.0
-		          ),
-		          1.0
-		        )
-		      ELSE 1.0
-		    END, 0.05)) ASC
-		LIMIT $3`, minWoT, country, limit, wotW, readyW, pl.PrioritizeShoppingReady, pl.EnableSubscriberPlacementBoost, tierBoostsJSON)
+		    CASE WHEN $7 THEN COALESCE(
+                (SELECT placement_boost::float8 FROM private.active_grants WHERE pubkey=p.pubkey),1.0)
+            ELSE 1.0 END, 0.05)) ASC
+		LIMIT $3`, minWoT, country, limit, wotW, readyW, pl.PrioritizeShoppingReady, pl.EnableSubscriberPlacementBoost)
 	if err != nil {
 		return []map[string]any{}
 	}

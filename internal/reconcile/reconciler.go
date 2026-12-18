@@ -11,7 +11,6 @@ import (
 	"fiatjaf.com/nostr"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
-	"github.com/Conduit-BTC/ACE-conduit-relay/internal/rules"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -27,13 +26,12 @@ type reconcileDB interface {
 }
 
 type Reconciler struct {
-	cfg   *config.Config
-	db    reconcileDB
-	rules *rules.Engine
+	cfg *config.Config
+	db  reconcileDB
 }
 
-func NewReconciler(cfg *config.Config, db *pgxpool.Pool, engine *rules.Engine) *Reconciler {
-	r := &Reconciler{cfg: cfg, rules: engine}
+func NewReconciler(cfg *config.Config, db *pgxpool.Pool) *Reconciler {
+	r := &Reconciler{cfg: cfg}
 	if db != nil {
 		r.db = db
 	}

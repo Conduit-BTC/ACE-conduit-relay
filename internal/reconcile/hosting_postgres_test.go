@@ -10,7 +10,6 @@ import (
 	"fiatjaf.com/nostr"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
-	"github.com/Conduit-BTC/ACE-conduit-relay/internal/rules"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -38,8 +37,8 @@ func TestConcurrentMarketAdmission(t *testing.T) {
 	exec(`INSERT INTO public.profiles(pubkey) VALUES ($1)`)
 	defer exec(`DELETE FROM public.profiles WHERE pubkey=$1`)
 	defer exec(`DELETE FROM public.nostr_events WHERE pubkey=$1`)
-	exec(`INSERT INTO public.subscriber_entitlements(pubkey,tier,expires_at) VALUES ($1,'artisan',now()+interval '1 day')`)
-	r := NewReconciler(&config.Config{}, db, rules.NewEngine(nil))
+	exec(`INSERT INTO public.subscriber_entitlements(pubkey,tier,active_listing_cap,open_market_cap,merchants_per_market_cap,expires_at) VALUES ($1,'example',210,1,25,now()+interval '1 day')`)
+	r := NewReconciler(&config.Config{}, db)
 	ts := nostr.Now()
 	market := func(d, status string, extra ...nostr.Tag) nostr.Event {
 		ts++
@@ -90,18 +89,28 @@ func TestConcurrentMarketAdmission(t *testing.T) {
 	write(market(winner, "closed"), true)
 	write(market(loser, "open"), true)
 	write(market(winner, "open"), false)
-	exec(`UPDATE public.subscriber_entitlements SET tier='guildmaster' WHERE pubkey=$1`)
+	exec(`UPDATE public.subscriber_entitlements SET tier='patron',source='turnkey_account' WHERE pubkey=$1`)
+	write(market(winner, "open"), false)
+	write(market(loser, "open", fee), false)
+	exec(`UPDATE public.subscriber_entitlements SET tier='renaissance', open_market_cap=2,
+    merchants_per_market_cap=100,commercial_hosting_allowed=true WHERE pubkey=$1`)
 	for i := 26; i <= 100; i++ {
 		roster = append(roster, nostr.Tag{"merchant", fmt.Sprintf("%064x", i)})
 	}
 	write(market(winner, "open", append(roster, fee)...), true)
 	write(market(winner, "open", append(roster, nostr.Tag{"merchant", fmt.Sprintf("%064x", 101)})...), false)
 	write(market("third", "open"), false)
-	exec(`UPDATE public.subscriber_entitlements SET tier='patron' WHERE pubkey=$1`)
-	write(market("third", "open", fee), true)
+	exec(`UPDATE public.subscriber_entitlements SET open_market_cap=3, merchants_per_market_cap=250 WHERE pubkey=$1`)
+	for i := 101; i <= 250; i++ {
+		roster = append(roster, nostr.Tag{"merchant", fmt.Sprintf("%064x", i)})
+	}
+	write(market("third", "open", append(roster, fee)...), true)
+	write(market("third", "open", append(roster, nostr.Tag{"merchant", fmt.Sprintf("%064x", 251)})...), false)
+	write(market("fourth", "open"), false)
 	write(market("third", "closed", fee), true)
-	exec(`UPDATE public.subscriber_entitlements SET tier='artisan' WHERE pubkey=$1`)
-	write(market(winner, "closed", fee), true)
+	exec(`UPDATE public.subscriber_entitlements SET commercial_hosting_allowed=false WHERE pubkey=$1`)
+	write(market(winner, "closed", fee), false)
+	write(market(winner, "closed"), true)
 	write(market(loser, "open"), true)
 	exec(`UPDATE public.subscriber_entitlements SET status='revoked' WHERE pubkey=$1`)
 	write(market(loser, "open"), false)

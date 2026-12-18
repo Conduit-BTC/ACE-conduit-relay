@@ -45,7 +45,11 @@ func TestListingQuotaPostgres(t *testing.T) {
 			defer pool.Exec(ctx, "DELETE FROM public.profiles WHERE pubkey=$1", pk)
 			defer pool.Exec(ctx, "DELETE FROM public.nostr_events WHERE pubkey=$1", pk)
 			defer pool.Exec(ctx, "DELETE FROM public.event_deletions WHERE pubkey=$1", pk)
-			_, err := pool.Exec(ctx, "INSERT INTO public.profiles(pubkey,subscription_tier,active_listing_cap) VALUES ($1,$2,$3)", pk, mapGrantTier(tier), limit)
+			_, err := pool.Exec(ctx, "INSERT INTO public.profiles(pubkey) VALUES ($1)", pk)
+			if err == nil && tier != "journeyman" {
+				_, err = pool.Exec(ctx, `INSERT INTO public.subscriber_entitlements(pubkey,tier,active_listing_cap,expires_at)
+                    VALUES ($1,$2,$3,now()+interval '1 day')`, pk, tier, limit)
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -100,18 +104,16 @@ func TestListingQuotaPostgres(t *testing.T) {
 			if err != nil || active != limit || raw != 1 {
 				t.Fatalf("active=%d want %d, competing raw events=%d want 1: %v", active, limit, raw, err)
 			}
+			if tier != "journeyman" {
+				if _, err := pool.Exec(ctx, `UPDATE public.subscriber_entitlements SET expires_at=now() WHERE pubkey=$1`, pk); err != nil {
+					t.Fatal(err)
+				}
+				save(listing("extra", "active", 7), remote, ErrListingCap)
+				save(listing("shirt", "active", 8), "conduit", nil)
+				if err := pool.QueryRow(ctx, `SELECT count(*) FROM public.marketplace_listings WHERE pubkey=$1 AND status='active'`, pk).Scan(&active); err != nil || active != limit {
+					t.Fatalf("expiry retained %d of %d listings: %v", active, limit, err)
+				}
+			}
 		})
-	}
-}
-
-// Managed grants retain an explicit cap on the corresponding ACE tier.
-func mapGrantTier(id string) string {
-	switch id {
-	case "explorer_store":
-		return "craftsman"
-	case "pioneer_top_up":
-		return "artisan"
-	default:
-		return id
 	}
 }
