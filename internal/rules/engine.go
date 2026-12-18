@@ -268,10 +268,20 @@ func (e *Engine) LoadFromFile(path string) error {
 }
 
 func (e *Engine) LoadFromJSON(raw []byte, source string) error {
-	var parsed MonetizationRuleset
-	if err := json.Unmarshal(raw, &parsed); err != nil {
+	// An account catalog is a provisioning input. Loading it as a ruleset
+	// would silently clear ACE's tiers and capability policies.
+	var input struct {
+		MonetizationRuleset
+		Offers         json.RawMessage `json:"offers"`
+		AccountCatalog json.RawMessage `json:"account_catalog"`
+	}
+	if err := json.Unmarshal(raw, &input); err != nil {
 		return fmt.Errorf("parse monetization rules json: %w", err)
 	}
+	if input.Offers != nil || input.AccountCatalog != nil {
+		return fmt.Errorf("managed account catalog cannot be used as an ACE ruleset")
+	}
+	parsed := input.MonetizationRuleset
 	if parsed.RulesetID == "" {
 		parsed.RulesetID = "custom-ruleset"
 	}
@@ -433,8 +443,8 @@ func (e *Engine) tierOrCapsGrant(tier string, rowCaps []string, capabilityKey st
 	return false
 }
 
-// GrantSubscriptionEntitlement records a newly purchased or granted subscription in `public.subscriber_entitlements`
-// (which triggers `private.sync_profile_from_entitlement()` and updates `public.profiles`).
+// GrantSubscriptionEntitlement records direct relay purchases only.
+// Account Management writes explicit grants to the ledger independently.
 func (e *Engine) GrantSubscriptionEntitlement(
 	ctx context.Context,
 	db *pgxpool.Pool,
@@ -443,6 +453,9 @@ func (e *Engine) GrantSubscriptionEntitlement(
 	source string,
 	paymentHash string,
 ) (TierSpec, error) {
+	if source != "l402" && source != "contextvm_cep8" {
+		return TierSpec{}, fmt.Errorf("direct relay purchase requires L402 or ContextVM settlement")
+	}
 	tierSpec, ok := e.Tier(tierName)
 	if !ok || tierSpec.PriceSats <= 0 {
 		return TierSpec{}, fmt.Errorf("unknown or non-purchasable tier %q", tierName)
@@ -499,8 +512,8 @@ func (e *Engine) GrantSubscriptionEntitlement(
 		caps = []string{}
 	}
 
-	// Stack renewal duration onto any active unexpired entitlement for the same (pubkey, tier)
-	// so early renewals never lose remaining paid days when `trg_sync_profile_entitlement` fires.
+	// Preserve early renewals across both relay payment rails. An external
+	// grant has its own term and must never extend a direct purchase.
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO public.subscriber_entitlements (
 			pubkey, tier, status, active_listing_cap, entitled_capabilities,
@@ -514,6 +527,7 @@ func (e *Engine) GrantSubscriptionEntitlement(
 					FROM public.subscriber_entitlements se
 					WHERE se.pubkey = $1
 					  AND se.tier = $2
+					  AND se.source IN ('l402', 'contextvm_cep8')
 					  AND se.status = 'active'
 					  AND se.expires_at > NOW()
 				), NOW()),

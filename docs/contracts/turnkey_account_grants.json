@@ -1,0 +1,75 @@
+{
+  "source": "turnkey_account",
+  "offers": {
+    "explorer": {
+      "grants": [
+        {
+          "role": "owner",
+          "count": 1,
+          "tier": "journeyman",
+          "active_listing_cap": 21,
+          "entitled_capabilities": ["wot:personal"]
+        },
+        {
+          "role": "store",
+          "count": 1,
+          "tier": "craftsman",
+          "active_listing_cap": 42,
+          "entitled_capabilities": ["wot:personal"]
+        }
+      ]
+    },
+    "pioneer": {
+      "grants": [
+        {
+          "role": "owner",
+          "count": 1,
+          "tier": "journeyman",
+          "active_listing_cap": 21,
+          "entitled_capabilities": ["wot:personal"]
+        },
+        {
+          "role": "store",
+          "count": 1,
+          "tier": "artisan",
+          "active_listing_cap": 210,
+          "entitled_capabilities": ["wot:personal"]
+        }
+      ],
+      "add_ons": [
+        {
+          "id": "pioneer_store_capacity",
+          "role": "store",
+          "max_quantity": 1,
+          "additional_active_listings": 210,
+          "resulting_active_listing_cap": 420
+        }
+      ]
+    },
+    "renaissance": {
+      "grants": [
+        {
+          "role": "owner",
+          "count": 1,
+          "tier": "journeyman",
+          "active_listing_cap": 21,
+          "entitled_capabilities": ["wot:personal"]
+        },
+        {
+          "role": "store",
+          "count": 3,
+          "tier": "guildmaster",
+          "active_listing_cap": 690,
+          "entitled_capabilities": ["wot:personal"]
+        },
+        {
+          "role": "assigned_team_member",
+          "count": 2,
+          "tier": "journeyman",
+          "active_listing_cap": 21,
+          "entitled_capabilities": ["wot:personal"]
+        }
+      ]
+    }
+  }
+}

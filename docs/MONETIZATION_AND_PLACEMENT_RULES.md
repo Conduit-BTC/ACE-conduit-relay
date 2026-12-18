@@ -31,6 +31,17 @@ Check deployment overrides and any active Supabase ruleset before rollout. Apply
 
 ## Managed grants
 
+[turnkey_account_grants.json](contracts/turnkey_account_grants.json) is the
+price-free reference for Conduit Account Management. It describes the relay
+rights included in each offer. ACE does not load it at runtime. USD prices,
+billing, team assignments, wallet setup and NIP-05 provisioning belong to
+the account service. Keep the offers out of the direct purchase ruleset.
+
+Each `count` is the maximum number of distinct keys eligible for that role.
+Only issue a grant after the account service verifies the key and assignment.
+The two assigned Renaissance members come from the six managers. Other
+managers get no grant. A store signs publications made on its behalf.
+
 Conduit Account Management issues one active, dated `turnkey_account` row per
 covered key after the grant-source migration. Always write the exact
 `active_listing_cap` and `wot:personal` capability. ACE uses the stored cap
@@ -50,6 +61,35 @@ limit and need an active paid row to unlock personal discovery. The free
 tier name alone confers no paid benefits. Conduit handles team membership,
 USD billing, service identities and wallets outside the relay. Direct
 purchases never include the managed store top-up.
+
+### Example ledger row for an Explorer store
+
+The trusted backend resolves the offer and writes the grant to
+`public.subscriber_entitlements` using the schema from #6. Example values
+for the reference, key and dates are illustrative. The profile must exist.
+
+```json
+{
+  "source": "turnkey_account",
+  "external_subscription_id": "example_subscription_001",
+  "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+  "tier": "craftsman",
+  "active_listing_cap": 42,
+  "entitled_capabilities": ["wot:personal"],
+  "starts_at": "2027-01-01T00:00:00Z",
+  "expires_at": "2027-02-01T00:00:00Z",
+  "status": "active",
+  "payment_hash": null
+}
+```
+
+Keep writes server-side. A customer request must never supply its own
+grant, price, status or expiry. No new public endpoint or database privilege
+is needed. Several grants share a billing reference, so target changes by
+source, reference, pubkey and the specific grant ID. Preserve unrelated rows.
+The direct checkout helper accepts only L402 and ContextVM sources and
+extends only direct terms. Account grants use the service's paid-through date.
+A managed and direct grant can overlap. Do not add the two listing caps.
 
 ## 1. JSON Ruleset Structure (`config/monetization_rules.json`)
 
