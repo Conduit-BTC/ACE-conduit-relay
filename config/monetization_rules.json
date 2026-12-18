@@ -51,7 +51,6 @@
       "enabled": true,
       "access_mode": "public",
       "price_sats": 0,
-      "allowed_tiers": ["free", "pro", "enterprise"],
       "delivery": {
         "free_max_limit": 48,
         "paid_max_limit": 100,
@@ -64,7 +63,6 @@
       "enabled": true,
       "access_mode": "public",
       "price_sats": 0,
-      "allowed_tiers": ["free", "pro", "enterprise"],
       "delivery": {
         "free_max_limit": 100,
         "paid_max_limit": 250,
@@ -77,7 +75,6 @@
       "enabled": true,
       "access_mode": "subscriber_or_l402",
       "price_sats": 25,
-      "allowed_tiers": ["pro", "enterprise"],
       "delivery": {
         "free_max_limit": 0,
         "paid_max_limit": 250,
@@ -90,7 +87,6 @@
       "enabled": true,
       "access_mode": "subscriber_or_l402",
       "price_sats": 10,
-      "allowed_tiers": ["pro", "enterprise"],
       "delivery": {
         "free_max_limit": 0,
         "paid_max_limit": 500,
@@ -103,7 +99,6 @@
       "enabled": true,
       "access_mode": "subscriber_or_l402",
       "price_sats": 15,
-      "allowed_tiers": ["pro", "enterprise"],
       "query_filter": {
         "query": "",
         "category": "",
@@ -120,14 +115,12 @@
     "subscription:pro": {
       "enabled": true,
       "access_mode": "l402_per_call",
-      "price_sats": 21000,
-      "allowed_tiers": []
+      "price_sats": 21000
     },
     "placement:boost": {
       "enabled": false,
       "access_mode": "l402_per_call",
-      "price_sats": 1000,
-      "allowed_tiers": ["pro", "enterprise"]
+      "price_sats": 1000
     }
   },
   "placement": {

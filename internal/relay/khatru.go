@@ -443,15 +443,15 @@ func enforceConduitWriteRules(
 		ev.Kind == domain.KindEventMarket || ev.Kind == domain.KindMerchantBooth
 
 	var wot float64
-	var policyStatus, role, subTier string
+	var policyStatus, role string
 	var capLimit int
-	var subExp, wotUpdatedAt *time.Time
+	var wotUpdatedAt *time.Time
 
 	readProfile := func() error {
 		return db.QueryRow(ctx, `
-			SELECT wot_score, policy_status, role, subscription_tier, active_listing_cap, subscription_expires_at, wot_updated_at
-			FROM public.profiles WHERE pubkey = $1`, authorHex).
-			Scan(&wot, &policyStatus, &role, &subTier, &capLimit, &subExp, &wotUpdatedAt)
+			SELECT wot_score, policy_status, role, COALESCE((SELECT active_listing_cap FROM private.active_grants WHERE pubkey=$1),$2), wot_updated_at
+			FROM public.profiles WHERE pubkey = $1`, authorHex, cfg.FreeTierListingCap).
+			Scan(&wot, &policyStatus, &role, &capLimit, &wotUpdatedAt)
 	}
 
 	profErr := readProfile()
@@ -480,7 +480,6 @@ func enforceConduitWriteRules(
 			if role != "admin" && wot < cfg.MinPublishWoT {
 				return true, "blocked: insufficient Brainstorm Web of Trust score to publish commerce listings"
 			}
-			capLimit = effectiveListingCap(subTier, capLimit, subExp, cfg.FreeTierListingCap, time.Now())
 		} else {
 			if cfg.MinPublishWoT > 0 {
 				return true, "blocked: pubkey not yet in Conduit Brainstorm Web of Trust"
@@ -506,17 +505,6 @@ func enforceConduitWriteRules(
 	}
 
 	return false, ""
-}
-
-func effectiveListingCap(tier string, storedCap int, subExp *time.Time, freeCap int, now time.Time) int {
-	t := strings.ToLower(strings.TrimSpace(tier))
-	if t == "" || t == "free" || (subExp != nil && now.After(*subExp)) {
-		return freeCap
-	}
-	if storedCap < 0 {
-		return 0
-	}
-	return storedCap
 }
 
 var privateDirectMessageKinds = []nostr.Kind{

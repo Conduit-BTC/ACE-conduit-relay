@@ -49,8 +49,8 @@
     * `market` & `occurrence`: Required when `scope=event_catalog` (searches only Organizer-approved + `terms_hash`-verified booth SKUs)
     * `country`, `region`: Shopper delivery/pickup location context
     * `observer`: Omit for free Conduit ranking. For personalized product and merchant search, sign with NIP-98 and select `me` or a 64-hex key. WebSocket clients use NIP-42 and ContextVM uses the signed caller. Inline `observer:me` and `observer:<hex>` follow the same rules.
-  * **Paid perspectives** — A paid user can use their own perspective. Access to another key requires both keys to have active paid grants and both current kind 3 contact lists on ACE to name the other key. ACE checks before every fresh cache read, live query or fallback. Missing authentication returns HTTP 401, denied access returns 403 and an unavailable permission store returns 503.
-  * **Grant contract** — ACE recognizes active, in-term `pro` and `enterprise` grants or an explicit `wot:personal` capability on a paid grant. Eligible sources are `l402`, `contextvm_cep8`, `turnkey_account` and `self_hosted_account`. The account sources require the grant-source migration in PR #6. Explorer includes basic merchant access and `wot:personal`. A profile label, wildcard alone or one-off data purchase cannot unlock a perspective.
+  * **Paid perspectives** — A paid user can use their own perspective. Access to another key requires both keys to have `wot:personal` and both current kind 3 contact lists on ACE to name the other key. ACE checks before every fresh cache read, live query or fallback. Missing authentication returns HTTP 401, denied access returns 403 and an unavailable permission store returns 503.
+  * **Grant contract** — Each participating key must have `wot:personal` on its current grant. Plan and source labels carry no permission.
     * `limit` (max `100`), `offset`
   * **4-Tier Resilience Pipeline**:
     1. `cache_fresh`: Fresh `public.brainstorm_search_cache` hit (`expires_at > NOW()`).
@@ -106,7 +106,7 @@
   * **Cryptographic Webhook & NWC Verification**: LNBits webhooks (`X-Webhook-Secret` header only) require either `SHA256(preimage) == payment_hash` or live `LookupInvoice` confirmation; NWC `23195` responses verify Schnorr signatures against `WalletPubkey`.
 * **`POST /api/v1/subscriptions/upgrade`** *(L402 Protected)*
   * **Unpaid Request**: Returns `HTTP 402 Payment Required` with `WWW-Authenticate: L402 macaroon="<base64>", invoice="<bolt11>"`.
-  * **Paid Retry**: Send `Authorization: L402 <macaroon>:<hex_preimage>` with JSON body `{"pubkey": "<64-hex>", "tier": "pro"}`. Atomically marks `payment_challenges` `consumed`, inserts an auditable row in `public.subscriber_entitlements`, and updates `public.profiles`.
+  * **Paid Retry**: Send `Authorization: L402 <macaroon>:<hex_preimage>` with JSON body `{"pubkey": "<64-hex>", "tier": "pro"}`. Atomically marks `payment_challenges` `consumed` and replaces the target key’s grant in `public.subscriber_entitlements`.
 * **`POST /api/v1/placements/boost`** *(JSON Ruleset + L402 Protected)*
   * Inert (`403`) while `placement.promoted_slots.enabled = false` in `monetization_rules.json`. When enabled, charges `boost_price_sats` via L402, verifies merchant `wot_score >= min_wot_for_placement`, and records an active promoted slot in `public.paid_placements`.
 * **`GET /api/v1/payments/status/{paymentHash}`**

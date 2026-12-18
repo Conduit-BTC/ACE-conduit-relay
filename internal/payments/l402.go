@@ -226,8 +226,8 @@ func (s *L402Service) MintChallengeWithActor(
 	if s.db != nil {
 		var payerPtr *string
 		if payerPubkey != "" {
-			_, _ = s.db.Exec(ctx, `INSERT INTO public.profiles (pubkey, active_listing_cap) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-				payerPubkey, s.cfg.FreeTierListingCap)
+			_, _ = s.db.Exec(ctx, `INSERT INTO public.profiles (pubkey) VALUES ($1) ON CONFLICT DO NOTHING`,
+				payerPubkey)
 			payerPtr = &payerPubkey
 		}
 		var reqEvPtr, invHashPtr *string
@@ -414,8 +414,8 @@ func (s *L402Service) VerifyAndConsumeL402TokenForActor(
 
 	if s.db != nil {
 		if requiredPubkey != "" {
-			_, _ = s.db.Exec(ctx, `INSERT INTO public.profiles (pubkey, active_listing_cap) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-				requiredPubkey, s.cfg.FreeTierListingCap)
+			_, _ = s.db.Exec(ctx, `INSERT INTO public.profiles (pubkey) VALUES ($1) ON CONFLICT DO NOTHING`,
+				requiredPubkey)
 		}
 		var dbPayer string
 		err = s.db.QueryRow(ctx, `
