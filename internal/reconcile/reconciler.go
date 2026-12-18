@@ -11,18 +11,16 @@ import (
 	"fiatjaf.com/nostr"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
-	"github.com/Conduit-BTC/ACE-conduit-relay/internal/rules"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Reconciler struct {
-	cfg   *config.Config
-	db    *pgxpool.Pool
-	rules *rules.Engine
+	cfg *config.Config
+	db  *pgxpool.Pool
 }
 
-func NewReconciler(cfg *config.Config, db *pgxpool.Pool, engine *rules.Engine) *Reconciler {
-	return &Reconciler{cfg: cfg, db: db, rules: engine}
+func NewReconciler(cfg *config.Config, db *pgxpool.Pool) *Reconciler {
+	return &Reconciler{cfg: cfg, db: db}
 }
 
 // IngestEvent routes any verified Nostr event into normalized domain tables for fast feed queries.

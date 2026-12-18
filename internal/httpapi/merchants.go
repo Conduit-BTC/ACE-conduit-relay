@@ -9,7 +9,6 @@ import (
 	"fiatjaf.com/nostr"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/auth"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
-	"github.com/Conduit-BTC/ACE-conduit-relay/internal/rules"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -283,28 +282,26 @@ func (d *Dependencies) handleMerchantTelemetry(w http.ResponseWriter, r *http.Re
 	var hasProf, hasLud16, hasShip, shopReady bool
 
 	err := d.DB.QueryRow(r.Context(), `
-		SELECT p.subscription_tier, p.subscription_expires_at, p.active_listing_cap,
+		SELECT COALESCE(g.tier,'journeyman'), g.expires_at, COALESCE(g.active_listing_cap,$2),
 		       p.wot_score, p.readiness_score,
 		       p.has_complete_profile, p.has_valid_lud16, p.has_shipping_or_pickup, p.merchant_shopping_ready,
 		       (SELECT COUNT(*) FROM public.marketplace_listings ml WHERE ml.pubkey = p.pubkey AND ml.status = 'active'),
 		       (SELECT COUNT(*) FROM public.marketplace_listings ml WHERE ml.pubkey = p.pubkey AND ml.status = 'active' AND ml.product_shopping_ready = TRUE)
-		FROM public.profiles p
-		WHERE p.pubkey = $1`, pubkey).
+		FROM public.profiles p LEFT JOIN private.active_grants g ON g.pubkey=p.pubkey
+		WHERE p.pubkey = $1`, pubkey, d.Cfg.JourneymanTierListingCap).
 		Scan(&tier, &subExp, &capLimit, &wotScore, &readyScore, &hasProf, &hasLud16, &hasShip, &shopReady, &activeCount, &readyCount)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "profile not yet indexed on relay"})
 		return
 	}
 
-	effectiveTier, effectiveCap := rules.EffectiveMerchantQuota(tier, capLimit, subExp, d.Cfg.JourneymanTierListingCap, time.Now())
-
 	writeJSON(w, http.StatusOK, map[string]any{
 		"pubkey": pubkey,
 		"subscription": map[string]any{
-			"tier":               effectiveTier,
+			"tier":               tier,
 			"expires_at":         subExp,
 			"active_listings":    activeCount,
-			"active_listing_cap": effectiveCap,
+			"active_listing_cap": capLimit,
 		},
 		"shopping_readiness": map[string]any{
 			"merchant_shopping_ready": shopReady,

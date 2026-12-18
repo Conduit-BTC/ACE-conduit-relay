@@ -7,7 +7,6 @@ import (
 	"fiatjaf.com/nostr"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
-	"github.com/Conduit-BTC/ACE-conduit-relay/internal/rules"
 )
 
 func TestMarketAdmissionFailsClosed(t *testing.T) {
@@ -21,14 +20,8 @@ func TestMarketAdmissionFailsClosed(t *testing.T) {
 			t.Fatalf("hosting check applied to %d: %v", kind, err)
 		}
 	}
-	engine := rules.NewEngine(&config.Config{})
-	r := NewReconciler(&config.Config{}, nil, engine)
-	for _, pol := range []string{`{}`, `{"enabled":false,"access_mode":"subscriber_only","allowed_tiers":["artisan"]}`, `{"enabled":true,"access_mode":"public","allowed_tiers":["artisan"]}`, `{"enabled":true,"access_mode":"subscriber_only"}`} {
-		if err := engine.LoadFromJSON([]byte(`{"capabilities":{"event:host":`+pol+`}}`), "test"); err != nil {
-			t.Fatal(err)
-		}
-		if err := SaveRawAndReconcile(ctx, nil, r, market, "wss://other.example"); !IsPermanentRejection(err) {
-			t.Fatalf("policy %s did not reject market: %v", pol, err)
-		}
+	r := NewReconciler(&config.Config{}, nil)
+	if err := SaveRawAndReconcile(ctx, nil, r, market, "wss://other.example"); err == nil {
+		t.Fatal("market accepted without grant storage")
 	}
 }

@@ -88,12 +88,6 @@ VALUES (
         }
       },
       "capabilities": {
-        "event:host": {
-          "enabled": true,
-          "access_mode": "subscriber_only",
-          "price_sats": 0,
-          "allowed_tiers": ["artisan", "guildmaster", "patron"]
-        },
         "feed:favorites": {
           "enabled": true,
           "access_mode": "public",
@@ -129,7 +123,7 @@ VALUES (
         "subscription:artisan": { "enabled": true, "access_mode": "l402_per_call", "price_sats": 11111 },
         "subscription:guildmaster": { "enabled": true, "access_mode": "l402_per_call", "price_sats": 21000 },
         "subscription:patron": { "enabled": true, "access_mode": "l402_per_call", "price_sats": 42000 },
-        "placement:boost": { "enabled": false, "access_mode": "l402_per_call", "price_sats": 1000, "allowed_tiers": ["artisan", "patron"] }
+        "placement:boost": { "enabled": false, "access_mode": "l402_per_call", "price_sats": 1000 }
       },
       "placement": {
         "prioritize_shopping_ready": true,

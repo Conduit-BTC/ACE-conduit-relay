@@ -41,7 +41,7 @@ func main() {
 	defer pool.Close()
 
 	rulesEngine := rules.NewEngine(cfg)
-	reconciler := reconcile.NewReconciler(cfg, pool, rulesEngine)
+	reconciler := reconcile.NewReconciler(cfg, pool)
 	bsService := brainstorm.NewService(cfg, pool, reconciler)
 	store := relay.NewPostgresStore(pool, reconciler)
 	_ = rulesEngine.SyncFromSupabase(ctx, pool)
