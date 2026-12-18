@@ -39,7 +39,7 @@ The diagram below shows how **paid subscribers**, **Lightning payment challenges
 
 ```mermaid
 erDiagram
-    PROFILES ||--o{ SUBSCRIBER_ENTITLEMENTS : "holds subscriptions"
+    PROFILES ||--o| SUBSCRIBER_ENTITLEMENTS : "has current grant"
     PROFILES ||--o{ PAYMENT_CHALLENGES : "pays L402 / CEP-8"
     PROFILES ||--o{ MARKETPLACE_LISTINGS : "publishes (capped by active_listing_cap)"
     PROFILES ||--o{ PAID_PLACEMENTS : "sponsors (requires wot_score >= min_wot)"
@@ -51,23 +51,23 @@ erDiagram
         numeric wot_score "Brainstorm WoT [0..1]"
         boolean merchant_shopping_ready "Generated readiness flag"
         text role "buyer | merchant | organizer | admin"
-        text subscription_tier "Synced from subscriber_entitlements"
-        integer active_listing_cap "Synced quota (e.g. 25 / 250 / 5000)"
-        timestamptz subscription_expires_at "Synced active expiry"
         text policy_status "allowed | flagged | blocked"
     }
 
     SUBSCRIBER_ENTITLEMENTS {
         bigint id PK
         text pubkey FK "References profiles(pubkey)"
-        text tier "pro | enterprise | custom JSON tier"
+        text tier "Administrative plan label"
         text status "active | paused | revoked | expired"
-        integer active_listing_cap "Quota granted by tier"
-        text_array entitled_capabilities "e.g. feed:firehose, wot:export, *"
+        integer active_listing_cap
+        integer open_market_cap
+        integer merchants_per_market_cap
+        boolean commercial_hosting_allowed
+        text_array entitled_capabilities "User permissions only"
         numeric placement_boost "Ranking multiplier (>= 1.00)"
         text payment_hash FK "References payment_challenges"
-        text source "Grant origin"
-        text external_subscription_id "Optional upstream reference"
+        text source "Issuer metadata"
+        text external_subscription_id "Opaque account reference"
         timestamptz starts_at
         timestamptz expires_at
     }
@@ -78,7 +78,7 @@ erDiagram
         text rail "l402 | contextvm_cep8"
         text provider "lnbits | nwc"
         text payer_pubkey FK "Optional bound payer pubkey"
-        text capability "subscription_pro | wot_export | ..."
+        text capability "subscription_artisan | wot_export | ..."
         bigint amount_sats "Invoice amount (> 0)"
         text bolt11_invoice "BOLT11 payment request"
         text preimage "32-byte hex proof on settlement"
@@ -109,49 +109,20 @@ erDiagram
     }
 ```
 
-### Automatic Trigger Synchronization (`private.sync_profile_from_entitlement`)
-Whenever ACE Relay (via L402 / ContextVM) **or** an operator in **Supabase Studio Table Editor** inserts, updates, or deletes a row in `public.subscriber_entitlements`, the PostgreSQL trigger `trg_sync_profile_entitlement` (`private.sync_profile_from_entitlement()`, pinned with `SET search_path = ''`) automatically recalculates the highest active unexpired entitlement for that `pubkey` and updates `profiles.subscription_tier`, `profiles.active_listing_cap`, and `profiles.subscription_expires_at` — or reverts the account cleanly to `'free'` (`cap = 25`) when `status` is changed to `'revoked'` or `'paused'` or the entitlement is deleted.
+### One current grant per public key
 
-### Grant sources and subscription references
+`public.subscriber_entitlements` has a unique `pubkey`. Payment history belongs to `payment_challenges`. A billing reference may be shared across keys. Neither a reference nor the plan label or source confers access. Changing a catalog does not alter grants already issued.
 
-| Source | Origin |
-|---|---|
-| `l402`, `contextvm_cep8` | Direct Lightning purchases |
-| `turnkey_account` | Managed subscription through Conduit |
-| `self_hosted_account` | Self-hosted subscription through Conduit |
-| `admin_grant`, `promo`, `partner`, `internal`, `trial` | Manual, promotional, partner, internal or trial grant |
+ACE snapshots a direct order after settlement. Conduit Account Management supplies its own values for managed keys. Both trusted writers use `private.replace_grant`, a security-invoker function. Send a complete replacement including the term, caps, permissions, boost and applicable reference. Pass SQL NULL for the unused billing fields. Replacing a grant clears the preceding state, including any previous term. A manager role alone causes no grant write.
 
-For account grants, supply the opaque Conduit billing reference in `external_subscription_id`. Leave it null for independent grants. Keep payment details and personal data in the billing system. Source records provenance only. The tier, quota, capabilities, dates and status still control access.
+`private.active_grants` applies profile policy, active status and `starts_at <= now < expires_at` at read time. With no current grant the relay applies its baseline. Expiry has no effect on the key itself and does not delete or invalidate events. Storage retention is separate.
 
-Each store pubkey gets its own grant and quota. A managed subscription can cover several pubkeys with the same reference. To find all grants for a subscription, filter by **both** source and reference. To change a single store, also filter by pubkey and the intended grant ID. A reference can recur in renewal history.
+**Migration review.** Check for duplicate keys before applying the schema. The unique constraint rejects ambiguous input. The migration removes the selection trigger and the three derived profile fields. Review dependent clients before any rollout. Run `supabase/tests/subscription_grants.sql` with `psql -v ON_ERROR_STOP=1` on a disposable, migrated database.
 
 ```sql
-SELECT id, pubkey, tier, status, expires_at
-FROM public.subscriber_entitlements
-WHERE source = 'turnkey_account' AND external_subscription_id = 'sub_123';
+SELECT pubkey, count(*) FROM public.subscriber_entitlements
+GROUP BY pubkey HAVING count(*) > 1;
 ```
-
-### Common Admin SQL Controls in Supabase Studio
-
-* **Comp / Grant a 90-day Pro or Enterprise subscription manually**:
-  ```sql
-  INSERT INTO public.profiles (pubkey) VALUES ('<64_HEX_PUBKEY>') ON CONFLICT DO NOTHING;
-  INSERT INTO public.subscriber_entitlements (
-      pubkey, tier, status, active_listing_cap, entitled_capabilities, source, notes, expires_at
-  ) VALUES (
-      '<64_HEX_PUBKEY>', 'pro', 'active', 250,
-      ARRAY['feed:firehose', 'wot:export', 'feed:custom:verified_ready'],
-      'admin_grant', 'Founding merchant onboarding grant', NOW() + INTERVAL '90 days'
-  );
-  ```
-* **Immediately revoke a subscriber's paid access & reset listing quota**:
-  ```sql
-  UPDATE public.subscriber_entitlements
-  SET status = 'revoked', notes = 'Revoked by admin'
-  WHERE pubkey = '<64_HEX_PUBKEY>' AND status = 'active';
-  ```
-
----
 
 ## 3. Supabase Row-Level Security (RLS) & Role Boundary Diagram
 
@@ -191,7 +162,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | 1 | `public.nostr_events` | Raw signed Nostr event store (replaceable & addressable partial unique indexes) | `SELECT` public kinds only (**blocks `kind: 1059`, `4`, and `13`–`17`**) |
 | 2 | `public.event_deletions` | NIP-09 (`kind: 5`) tombstones preventing pruned items from resurrecting | `SELECT` only |
-| 3 | `public.profiles` | Enriched user/merchant profiles, shopping readiness, WoT score & synced tier cap | `SELECT` where `policy_status = 'allowed'` |
+| 3 | `public.profiles` | Enriched user/merchant profiles, shopping readiness, WoT score and moderation status | `SELECT` where `policy_status = 'allowed'` |
 | 4 | `public.wot_assertions_cache` | Multi-observer NIP-85 (`kind: 30382`) trust assertions cache | `SELECT` only |
 | 5 | `public.shipping_options` | Open Markets `kind: 30406` shipping & pickup policies | `SELECT` only |
 | 6 | `public.marketplace_listings` | Updated NIP-99 `kind: 30402` listings, geo-eligibility, readiness & `search_tsv` | `SELECT` active, non-hidden, `allowed` rows |
@@ -204,7 +175,7 @@ flowchart LR
 | 13 | `public.entity_tags` | NIP-32 (`kind: 1985`) store & product tags relayed to Brainstorm | `SELECT` only |
 | 14 | `public.social_signals` | Aggregated reactions (`7`), comments (`1111`), and zaps (`9735`) | `SELECT` only |
 | 15 | `public.paid_placements` | WoT-guarded promoted product/merchant slots (`promoted` disclosure) | `SELECT` active unexpired rows |
-| 16 | `public.subscriber_entitlements` | Paid subscriber ledger & admin grant/revoke control table | **Denied** (`service_role` / `conduit_relay_service` only) |
+| 16 | `public.subscriber_entitlements` | One current grant per key | **Denied** (`service_role` / `conduit_relay_service` only) |
 | 17 | `public.monetization_rulesets` | Versioned JSON monetization & placement ruleset overrides | **Denied** (`service_role` / `conduit_relay_service` only) |
 | 18 | `public.payment_challenges` | L402 & ContextVM CEP-8 invoices, macaroons, preimages & consumption state | **Denied** (`service_role` / `conduit_relay_service` only) |
 | 19 | `public.contextvm_sessions` | Negotiated CEP-8 client `payment_interaction` modes | **Denied** (`service_role` / `conduit_relay_service` only) |
