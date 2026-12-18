@@ -70,8 +70,8 @@ func TestLoadJSONRulesetAndDeliveryRedaction(t *testing.T) {
 	}
 
 	// 5. Snapshot must return an isolated deep copy
-	snap.Tiers["pro"] = TierSpec{PriceSats: 1}
-	if currentPro, _ := eng.Tier("pro"); currentPro.PriceSats == 1 {
+	snap.Tiers["artisan"] = TierSpec{PriceSats: 1}
+	if currentArtisan, _ := eng.Tier("artisan"); currentArtisan.PriceSats == 1 {
 		t.Fatalf("mutating Snapshot() leaked into Engine internal state")
 	}
 }
@@ -79,7 +79,7 @@ func TestLoadJSONRulesetAndDeliveryRedaction(t *testing.T) {
 func TestApplicationPoliciesAreIndependent(t *testing.T) {
 	e := NewEngine(nil)
 	if err := e.LoadFromJSON([]byte(`{
-  "tiers":{"enterprise":{"entitled_capabilities":["*","feed:firehose","wot:export","wot:personal"]}},
+  "tiers":{"patron":{"entitled_capabilities":["*","feed:firehose","wot:export","wot:personal"]}},
   "capabilities":{
    "feed:firehose":{"enabled":true,"access_mode":"app_or_l402","price_sats":25},
    "feed:custom:private":{"enabled":true,"access_mode":"app_only"},
@@ -95,7 +95,7 @@ func TestApplicationPoliciesAreIndependent(t *testing.T) {
 	if p := e.ApplicationPolicy("feed:custom:private", 0); p.AccessMode != AccessAppOnly {
 		t.Fatal(p)
 	}
-	for _, key := range []string{"feed:custom:broken", "wot:export", "placement:boost", "subscription:pro", "wot:personal"} {
+	for _, key := range []string{"feed:custom:broken", "wot:export", "placement:boost", "subscription:artisan", "wot:personal"} {
 		if e.ApplicationPolicy(key, 0).Enabled {
 			t.Fatal("unexpected access: " + key)
 		}

@@ -13,6 +13,13 @@ import (
 	"github.com/joho/godotenv"
 )
 
+const (
+	DefaultJourneymanListingCap = 21
+	DefaultArtisanListingCap    = 210
+	DefaultPatronListingCap     = 1200
+	DefaultArtisanPriceSats     = 11111
+)
+
 type Config struct {
 	BindAddress                  string
 	Port                         string
@@ -56,9 +63,9 @@ type Config struct {
 	ContextVMRateLimitPerMin     int
 	MaxPendingChallengesPerActor int
 	BlockedKeywords              []string
-	FreeTierListingCap           int
-	ProTierListingCap            int
-	ProTierPriceSats             int64
+	JourneymanTierListingCap     int
+	ArtisanTierListingCap        int
+	ArtisanTierPriceSats         int64
 	FirehoseQueryPriceSats       int64
 	WoTExportPriceSats           int64
 	LightningProvider            string
@@ -173,9 +180,9 @@ func Load() *Config {
 		ContextVMRateLimitPerMin:     getEnvInt("CONTEXTVM_RATE_LIMIT_PER_MIN", 20),
 		MaxPendingChallengesPerActor: getEnvInt("MAX_PENDING_CHALLENGES_PER_ACTOR", 5),
 		BlockedKeywords:              blocked,
-		FreeTierListingCap:           getEnvInt("FREE_TIER_LISTING_CAP", 25),
-		ProTierListingCap:            getEnvInt("PRO_TIER_LISTING_CAP", 250),
-		ProTierPriceSats:             int64(getEnvInt("PRO_TIER_PRICE_SATS", 21000)),
+		JourneymanTierListingCap:     getEnvInt("JOURNEYMAN_TIER_LISTING_CAP", DefaultJourneymanListingCap),
+		ArtisanTierListingCap:        getEnvInt("ARTISAN_TIER_LISTING_CAP", DefaultArtisanListingCap),
+		ArtisanTierPriceSats:         int64(getEnvInt("ARTISAN_TIER_PRICE_SATS", DefaultArtisanPriceSats)),
 		FirehoseQueryPriceSats:       int64(getEnvInt("FIREHOSE_QUERY_PRICE_SATS", 25)),
 		WoTExportPriceSats:           int64(getEnvInt("WOT_EXPORT_PRICE_SATS", 10)),
 		LightningProvider:            strings.ToLower(getEnv("LIGHTNING_PROVIDER", "lnbits")),

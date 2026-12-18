@@ -21,11 +21,11 @@ func (d *Dependencies) handlePaymentDiscovery(w http.ResponseWriter, r *http.Req
 		tools = d.CtxVM.Tools()
 	}
 	ruleset, rulesSource := d.Rules.Snapshot()
-	proPrice := d.Cfg.ProTierPriceSats
-	if t, ok := ruleset.Tiers["pro"]; ok && t.PriceSats > 0 {
-		proPrice = t.PriceSats
-	} else if c, ok := ruleset.Capabilities["subscription:pro"]; ok && c.PriceSats > 0 {
-		proPrice = c.PriceSats
+	artisanPrice := d.Cfg.ArtisanTierPriceSats
+	if t, ok := ruleset.Tiers["artisan"]; ok && t.PriceSats > 0 {
+		artisanPrice = t.PriceSats
+	} else if c, ok := ruleset.Capabilities["subscription:artisan"]; ok && c.PriceSats > 0 {
+		artisanPrice = c.PriceSats
 	}
 	wotPrice := d.Cfg.WoTExportPriceSats
 	if c, ok := ruleset.Capabilities["wot:export"]; ok && c.PriceSats > 0 {
@@ -41,9 +41,9 @@ func (d *Dependencies) handlePaymentDiscovery(w http.ResponseWriter, r *http.Req
 		"ruleset_version":    ruleset.Version,
 		"ruleset_source":     rulesSource,
 		"l402": map[string]any{
-			"subscription_pro_sats": proPrice,
-			"wot_export_sats":       wotPrice,
-			"firehose_query_sats":   firehosePrice,
+			"subscription_artisan_sats": artisanPrice,
+			"wot_export_sats":           wotPrice,
+			"firehose_query_sats":       firehosePrice,
 			"endpoints": map[string]string{
 				"subscription_upgrade": "POST /api/v1/subscriptions/upgrade",
 				"wot_export":           "GET /api/v1/pro/wot/export",
@@ -182,7 +182,7 @@ func (d *Dependencies) handleSubscriptionUpgrade(w http.ResponseWriter, r *http.
 		tierName = strings.ToLower(strings.TrimSpace(r.URL.Query().Get("tier")))
 	}
 	if tierName == "" {
-		tierName = "pro"
+		tierName = "artisan"
 	}
 
 	tierSpec, tierExists := d.Rules.Tier(tierName)

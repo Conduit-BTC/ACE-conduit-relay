@@ -52,7 +52,7 @@ func TestCEP6AnnouncementsAndCEP8ExplicitGating(t *testing.T) {
 		RelayServiceURL:            "wss://relay.conduit.market",
 		RelayPubkey:                serverPK.Hex(),
 		RelayPrivkey:               serverSK.Hex(),
-		ProTierPriceSats:           21000,
+		ArtisanTierPriceSats:       11111,
 		WoTExportPriceSats:         10,
 		L402SecretKey:              "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
 		L402InvoiceTTL:             10 * time.Minute,
@@ -126,7 +126,7 @@ func TestCEP6AnnouncementsAndCEP8ExplicitGating(t *testing.T) {
 	}
 
 	// Paid upgrade_merchant_subscription with mismatched target pubkey MUST fail with -32602 BEFORE burning L402 direct_payment token
-	upBundle, err := l402.MintChallenge(context.Background(), "contextvm_cep8", "tool:upgrade_merchant_subscription", 21000, clientPK.Hex(), "", "")
+	upBundle, err := l402.MintChallenge(context.Background(), "contextvm_cep8", "tool:upgrade_merchant_subscription", 11111, clientPK.Hex(), "", "")
 	if err != nil {
 		t.Fatalf("mint upgrade challenge failed: %v", err)
 	}
@@ -207,7 +207,7 @@ func TestCEP6AnnouncementsAndCEP8ExplicitGating(t *testing.T) {
 
 func TestFeedWaiverIsLimitedToSignedApplicationCalls(t *testing.T) {
 	serverSK, appSK, otherSK := nostr.Generate(), nostr.Generate(), nostr.Generate()
-	cfg := &config.Config{RelayPrivkey: serverSK.Hex(), ContextVMEnabled: true, WoTExportPriceSats: 10, ProTierPriceSats: 21000, FeedAppPubkeys: []string{appSK.Public().Hex()}}
+	cfg := &config.Config{RelayPrivkey: serverSK.Hex(), ContextVMEnabled: true, WoTExportPriceSats: 10, ArtisanTierPriceSats: 11111, FeedAppPubkeys: []string{appSK.Public().Hex()}}
 	// No payment backend. Only a waived call can return the dataset.
 	srv := NewServer(cfg, nil, nil, nil)
 	call := func(sk nostr.SecretKey, tool string, id int) map[string]any {
@@ -243,5 +243,44 @@ func TestFeedWaiverIsLimitedToSignedApplicationCalls(t *testing.T) {
 	}
 	if reply := call(appSK, "export_wot_dataset", 4); reply["error"] == nil {
 		t.Fatal("disabled tool available")
+	}
+}
+
+func TestSubscriptionTierQuotes(t *testing.T) {
+	server, buyer := nostr.Generate(), nostr.Generate()
+	cfg := &config.Config{RelayPrivkey: server.Hex(), ContextVMEnabled: true, ContextVMRateLimitPerMin: 120,
+		L402SecretKey:  "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+		L402InvoiceTTL: time.Minute, MonetizationRulesPath: "../../config/monetization_rules.json"}
+	for tier, sats := range map[string]int{"craftsman": 4200, "artisan": 11111, "guildmaster": 21000, "patron": 42000, "journeyman": 0, "explorer": 0} {
+		t.Run(tier, func(t *testing.T) {
+			srv := NewServer(cfg, nil, nil, payments.NewL402Service(cfg, nil, newStubLN()))
+			var reply struct {
+				Error struct {
+					Code int
+					Data struct {
+						Amount int `json:"amount_sats"`
+					}
+				}
+			}
+			srv.SetBroadcaster(func(ev nostr.Event) {
+				if err := json.Unmarshal([]byte(ev.Content), &reply); err != nil {
+					t.Fatal(err)
+				}
+			})
+			msg, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{
+				"name": "upgrade_merchant_subscription", "arguments": map[string]any{"pubkey": buyer.Public().Hex(), "tier": tier}}})
+			ev := nostr.Event{Kind: domain.KindCtxVMEphemeral, CreatedAt: nostr.Now(), Content: string(msg), Tags: nostr.Tags{{"p", server.Public().Hex()}, {"payment_interaction", "explicit_gating"}}}
+			if err := ev.Sign(buyer); err != nil {
+				t.Fatal(err)
+			}
+			srv.HandleIncomingEvent(t.Context(), ev)
+			want := -32002
+			if sats == 0 {
+				want = -32602
+			}
+			if reply.Error.Code != want || reply.Error.Data.Amount != sats {
+				t.Fatalf("unexpected quote: %+v", reply)
+			}
+		})
 	}
 }

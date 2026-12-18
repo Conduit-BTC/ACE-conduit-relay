@@ -50,7 +50,7 @@ func (s *stubRouterLightning) LookupInvoice(_ context.Context, paymentHash strin
 	if paymentHash != s.lastHash {
 		return nil, payments.ErrUnknownPaymentChallenge
 	}
-	return &payments.InvoiceStatus{Settled: true, Preimage: s.lastPreimage, AmountSats: 21000, PaymentHash: paymentHash}, nil
+	return &payments.InvoiceStatus{Settled: true, Preimage: s.lastPreimage, AmountSats: 11111, PaymentHash: paymentHash}, nil
 }
 
 func (s *stubRouterLightning) Preimage() string {
@@ -99,7 +99,7 @@ func TestUpgradeAndBoostRejectInvalidRequestsBeforeBurningL402Tokens(t *testing.
 		AllowedAppOrigins:      []string{"*"},
 		L402SecretKey:          "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		L402InvoiceTTL:         15 * time.Minute,
-		ProTierPriceSats:       21000,
+		ArtisanTierPriceSats:   11111,
 		WoTExportPriceSats:     10,
 		FirehoseQueryPriceSats: 25,
 		PaymentRateLimitPerMin: 60,
@@ -112,7 +112,7 @@ func TestUpgradeAndBoostRejectInvalidRequestsBeforeBurningL402Tokens(t *testing.
 		"ruleset_id": "custom-price-v2",
 		"version": 2,
 		"tiers": {
-			"pro": {"display_name": "Pro", "price_sats": 33000, "duration_days": 30, "active_listing_cap": 250}
+			"artisan": {"display_name": "Artisan", "price_sats": 33000, "duration_days": 30, "active_listing_cap": 250}
 		},
 		"capabilities": {
 			"wot:export": {"enabled": true, "access_mode": "app_or_l402", "price_sats": 42},
@@ -131,7 +131,7 @@ func TestUpgradeAndBoostRejectInvalidRequestsBeforeBurningL402Tokens(t *testing.
 	var disc map[string]any
 	_ = json.Unmarshal(discRec.Body.Bytes(), &disc)
 	l402Map := disc["l402"].(map[string]any)
-	if int64(l402Map["subscription_pro_sats"].(float64)) != 33000 || int64(l402Map["wot_export_sats"].(float64)) != 42 {
+	if int64(l402Map["subscription_artisan_sats"].(float64)) != 33000 || int64(l402Map["wot_export_sats"].(float64)) != 42 {
 		t.Fatalf("expected discovery to report live ruleset prices 33000/42, got %+v", l402Map)
 	}
 
@@ -145,7 +145,7 @@ func TestUpgradeAndBoostRejectInvalidRequestsBeforeBurningL402Tokens(t *testing.
 	// 3. Valid paid L402 token presented with a mismatched body pubkey MUST fail WITHOUT burning the token
 	merchPK := nostr.GetPublicKey(nostr.Generate()).Hex()
 	otherPK := nostr.GetPublicKey(nostr.Generate()).Hex()
-	bundle, err := l402Svc.MintChallenge(context.Background(), "l402", "subscription_pro", 33000, merchPK, "", "")
+	bundle, err := l402Svc.MintChallenge(context.Background(), "l402", "subscription_artisan", 33000, merchPK, "", "")
 	if err != nil {
 		t.Fatalf("MintChallenge failed: %v", err)
 	}
@@ -207,5 +207,27 @@ func TestUpgradeAndBoostRejectInvalidRequestsBeforeBurningL402Tokens(t *testing.
 	}
 	if got := parseFloatOr("-2", 0.05); got != 0 {
 		t.Fatalf("expected negative WoT to clamp to 0, got %v", got)
+	}
+}
+
+func TestRelayTierQuotes(t *testing.T) {
+	cfg := &config.Config{L402SecretKey: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+		L402InvoiceTTL: time.Minute, PaymentRateLimitPerMin: 120, HTTPRateLimitPerMin: 120,
+		MonetizationRulesPath: "../../config/monetization_rules.json"}
+	router := NewRouter(Dependencies{Cfg: cfg, Rules: rules.NewEngine(cfg), L402: payments.NewL402Service(cfg, nil, &stubRouterLightning{})})
+	for tier, sats := range map[string]int{"craftsman": 4200, "artisan": 11111, "guildmaster": 21000, "patron": 42000, "journeyman": 0, "renaissance": 0} {
+		body, _ := json.Marshal(map[string]string{"tier": tier, "pubkey": nostr.Generate().Public().Hex()})
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/api/v1/subscriptions/upgrade", bytes.NewReader(body)))
+		want := http.StatusPaymentRequired
+		if sats == 0 {
+			want = http.StatusBadRequest
+		}
+		var quote struct {
+			Amount int `json:"amount_sats"`
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &quote); err != nil || res.Code != want || quote.Amount != sats {
+			t.Errorf("%s: HTTP %d, %s", tier, res.Code, res.Body.String())
+		}
 	}
 }

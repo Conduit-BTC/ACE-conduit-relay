@@ -92,11 +92,13 @@ func (s *Server) SetBroadcaster(fn func(ev nostr.Event)) {
 }
 
 func (s *Server) Tools() []ToolSpec {
-	proPrice := s.cfg.ProTierPriceSats
+	artisanPrice := s.cfg.ArtisanTierPriceSats
 	wotPrice := s.cfg.WoTExportPriceSats
 	if s.rules != nil {
-		if c, ok := s.rules.Capability("subscription:pro"); ok && c.PriceSats > 0 {
-			proPrice = c.PriceSats
+		if t, ok := s.rules.Tier("artisan"); ok && t.PriceSats > 0 {
+			artisanPrice = t.PriceSats
+		} else if c, ok := s.rules.Capability("subscription:artisan"); ok && c.PriceSats > 0 {
+			artisanPrice = c.PriceSats
 		}
 	}
 
@@ -131,9 +133,9 @@ func (s *Server) Tools() []ToolSpec {
 		},
 		{
 			Name:          "upgrade_merchant_subscription",
-			Description:   "Upgrade a merchant pubkey to Pro listing quota via CEP-8 / L402 Lightning settlement",
-			PriceSats:     proPrice,
-			CapabilityKey: "subscription:pro",
+			Description:   "Purchase relay access via CEP-8. The tier determines the invoice. Omitting tier selects Artisan.",
+			PriceSats:     artisanPrice,
+			CapabilityKey: "subscription:artisan",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"pubkey"},

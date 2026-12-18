@@ -308,7 +308,7 @@ func TestCategoryKeywordWholeTokenMatching_RejectsSubstringCollisions(t *testing
 	}
 }
 
-func TestMerchantShippingCalculatedVsFreeFlat(t *testing.T) {
+func TestMerchantShippingCalculatedVsFreeFlatAndEffectiveQuota(t *testing.T) {
 	policyConstraints := []byte(`{"pricing_mode":"calculated","conduit_shipping_policy":["2","{\"version\":2,\"currency\":\"SATS\",\"domestic\":{\"rules\":[{\"country\":\"US\",\"bands\":[{\"maxWeightGrams\":5000,\"priceMinor\":5000}]}]}}"]}`)
 	calcItem := buildMerchantShippingOptionItem(
 		"30406:abc:conduit-shipping-policy", "conduit-shipping-policy", "Standard shipping", "standard",
@@ -328,5 +328,4 @@ func TestMerchantShippingCalculatedVsFreeFlat(t *testing.T) {
 	if freeItem["pricing_mode"] != "flat" || freeItem["base_price"] != float64(0) {
 		t.Fatalf("expected explicit free flat shipping to keep base_price=0, got mode=%v base_price=%v", freeItem["pricing_mode"], freeItem["base_price"])
 	}
-
 }

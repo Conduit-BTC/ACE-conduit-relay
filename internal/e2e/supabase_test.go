@@ -62,7 +62,7 @@ func (l *liveTestLightning) LookupInvoice(_ context.Context, paymentHash string)
 	return &payments.InvoiceStatus{
 		Settled:     true,
 		Preimage:    l.Preimage(),
-		AmountSats:  21000,
+		AmountSats:  11111,
 		PaymentHash: paymentHash,
 	}, nil
 }
@@ -94,8 +94,8 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	cfg.RelayPubkey = relayPK.Hex()
 	cfg.ConduitRootObserverPubkey = relayPK.Hex()
 	cfg.BrainstormTrustedSigners = []string{oraclePK.Hex(), oracle2PK.Hex()}
-	cfg.FreeTierListingCap = 2
-	cfg.ProTierListingCap = 250
+	cfg.JourneymanTierListingCap = 2
+	cfg.ArtisanTierListingCap = 210
 	cfg.MinPublishWoT = 0.05
 	cfg.MinDiscoverWoT = 0.02
 	cfg.NIP42AuthEnabled = true
@@ -259,10 +259,10 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 		t.Fatalf("publish 2nd kind:30402 failed: %v", err)
 	}
 
-	// 3rd product MUST hit FREE_TIER_LISTING_CAP = 2!
+	// 3rd product MUST hit JOURNEYMAN_TIER_LISTING_CAP = 2!
 	teapot := buildProductEvent(merchSK, "woodfired-teapot", "Wood-Fired Teapot", "95.00", "30406:"+merchPK.Hex()+":us-ca")
 	if err := wsClient.Publish(ctx, teapot); err == nil {
-		t.Fatalf("expected 3rd product to be blocked by FREE_TIER_LISTING_CAP=2")
+		t.Fatalf("expected 3rd product to be blocked by JOURNEYMAN_TIER_LISTING_CAP=2")
 	}
 
 	// Verify shopper country filtering: US shopper sees the mug; JP shopper does not!
@@ -349,7 +349,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	createdPaymentHashes = append(createdPaymentHashes, pHash)
 	l402Token := macB64 + ":" + lnMock.Preimage()
 
-	// Redeem L402 token -> upgrades to Pro!
+	// Redeem L402 token -> upgrades to Artisan!
 	paidReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/subscriptions/upgrade", bytes.NewReader(upBody))
 	paidReq.Header.Set("Content-Type", "application/json")
 	paidReq.Header.Set("Authorization", "L402 "+l402Token)
@@ -394,10 +394,10 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 		t.Fatalf("publish pickup-only listing failed: %v", err)
 	}
 
-	// Now out-of-order product succeeds under Pro tier (even when referencing a not-yet-published 30406 shipping option)!
+	// Now out-of-order product succeeds under Artisan tier (even when referencing a not-yet-published 30406 shipping option)!
 	teapotOutOrder := buildProductEvent(merchSK, "woodfired-teapot", "Wood-Fired Teapot", "95.00", "30406:"+merchPK.Hex()+":de-express")
 	if err := wsClient.Publish(ctx, teapotOutOrder); err != nil {
-		t.Fatalf("expected product to succeed after Pro upgrade, got %v", err)
+		t.Fatalf("expected product to succeed after Artisan upgrade, got %v", err)
 	}
 	// Before de-express arrives, unresolved shipping_option must NOT make woodfired-teapot appear to JP shoppers!
 	if containsCoord(getJSONMap(t, ts.URL+"/api/v1/feeds/favorites?country=JP&limit=48")["products"], "30402:"+merchPK.Hex()+":woodfired-teapot") {
@@ -718,7 +718,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	}
 	_ = rulesEng.LoadFromFile(cfg.MonetizationRulesPath)
 
-	// (b) Simulate a historical Pro row that explicitly bundled feeds and a wildcard.
+	// (b) Simulate an invalid Artisan row that explicitly bundled feeds and a wildcard.
 	if _, err := pool.Exec(ctx, `UPDATE public.subscriber_entitlements
    SET entitled_capabilities=entitled_capabilities || ARRAY['*','feed:firehose','wot:export','feed:custom:verified_ready']
    WHERE pubkey=$1`, merchPK.Hex()); err != nil {
@@ -788,18 +788,18 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	getFeed(searchURL, signed(appSK, searchURL), signed(merchSK, searchURL), "", 200)
 	getFeed(searchURL, signed(appSK, searchURL), signed(buyerSK, searchURL), "", 403)
 
-	// (c) Attempting to claim 100k-sat 'enterprise' tier using a 21k-sat 'subscription_pro' L402 token MUST be rejected!
-	proChal2, err := l402Svc.MintChallenge(ctx, "l402", "subscription_pro", 21000, merchPK.Hex(), "", "")
+	// (c) Attempting to claim 42,000-sat 'patron' tier using an 11,111-sat 'subscription_artisan' L402 token MUST be rejected!
+	artisanChal2, err := l402Svc.MintChallenge(ctx, "l402", "subscription_artisan", 11111, merchPK.Hex(), "", "")
 	if err != nil {
-		t.Fatalf("mint proChal2 failed: %v", err)
+		t.Fatalf("mint artisanChal2 failed: %v", err)
 	}
-	createdPaymentHashes = append(createdPaymentHashes, proChal2.PaymentHash)
-	downgradeAttempt, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/subscriptions/upgrade", bytes.NewReader([]byte(`{"pubkey":"`+merchPK.Hex()+`","tier":"enterprise"}`)))
+	createdPaymentHashes = append(createdPaymentHashes, artisanChal2.PaymentHash)
+	downgradeAttempt, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/subscriptions/upgrade", bytes.NewReader([]byte(`{"pubkey":"`+merchPK.Hex()+`","tier":"patron"}`)))
 	downgradeAttempt.Header.Set("Content-Type", "application/json")
-	downgradeAttempt.Header.Set("Authorization", "L402 "+proChal2.MacaroonB64+":"+lnMock.Preimage())
+	downgradeAttempt.Header.Set("Authorization", "L402 "+artisanChal2.MacaroonB64+":"+lnMock.Preimage())
 	downgradeResp, err := http.DefaultClient.Do(downgradeAttempt)
 	if err != nil || downgradeResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("SECURITY FAILURE: 21k pro token was accepted for 100k enterprise upgrade (status=%v)", downgradeResp)
+		t.Fatalf("SECURITY FAILURE: 11,111 artisan token was accepted for 42,000 patron upgrade (status=%v)", downgradeResp)
 	}
 	downgradeResp.Body.Close()
 

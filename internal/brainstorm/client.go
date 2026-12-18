@@ -1942,14 +1942,21 @@ func (s *Service) queryBrainstormLive(ctx context.Context, req SearchRequest) ([
 		relay.Close()
 		cancel()
 
+		// Rejected listing imports must not reappear in live search or cached results.
+		accepted := out[:0]
 		for _, ev := range out {
 			if ctx.Err() != nil {
 				break
 			}
 			pCtx, pCancel := context.WithTimeout(ctx, 3*time.Second)
-			_ = s.persistRawAndReconcile(pCtx, ev, rURL)
+			err := s.persistRawAndReconcile(pCtx, ev, rURL)
 			pCancel()
+			if ev.Kind == domain.KindProductListing && err != nil {
+				continue
+			}
+			accepted = append(accepted, ev)
 		}
+		out = accepted
 
 		s.recordSuccess(ctx, rURL, "search")
 		if len(out) > 0 {

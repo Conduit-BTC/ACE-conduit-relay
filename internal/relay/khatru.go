@@ -374,7 +374,6 @@ func enforceConduitWriteRules(
 	}
 
 	// 7. Validate commerce & protocol schemas upfront so invalid drafts or unauthorized deletions fail fast
-	var parsedListing *domain.ParsedProductListing
 	switch ev.Kind {
 	case domain.KindProfile:
 		if _, err := domain.ParseProfile(ev); err != nil {
@@ -410,11 +409,9 @@ func enforceConduitWriteRules(
 			return true, "invalid: kind 5 deletion requires at least one e or a target tag"
 		}
 	case domain.KindProductListing:
-		pl, err := domain.ParseProductListing(ev)
-		if err != nil {
+		if _, err := domain.ParseProductListing(ev); err != nil {
 			return true, "invalid: " + err.Error()
 		}
-		parsedListing = pl
 	case domain.KindShippingOption:
 		if _, err := domain.ParseShippingOption(ev); err != nil {
 			return true, "invalid: " + err.Error()
@@ -438,20 +435,19 @@ func enforceConduitWriteRules(
 	}
 
 	// 8. Enforce Shared Foundation moderation across all author-attributed writes,
-	//    plus Brainstorm WoT threshold and subscription tier listing quota on commerce kinds.
+	//    plus Brainstorm WoT on commerce kinds. Listing quotas run atomically at storage.
 	isCommerceKind := ev.Kind == domain.KindProductListing || ev.Kind == domain.KindShippingOption ||
 		ev.Kind == domain.KindEventMarket || ev.Kind == domain.KindMerchantBooth
 
 	var wot float64
 	var policyStatus, role string
-	var capLimit int
 	var wotUpdatedAt *time.Time
 
 	readProfile := func() error {
 		return db.QueryRow(ctx, `
-			SELECT wot_score, policy_status, role, COALESCE((SELECT active_listing_cap FROM private.active_grants WHERE pubkey=$1),$2), wot_updated_at
-			FROM public.profiles WHERE pubkey = $1`, authorHex, cfg.FreeTierListingCap).
-			Scan(&wot, &policyStatus, &role, &capLimit, &wotUpdatedAt)
+			SELECT wot_score, policy_status, role, wot_updated_at
+			FROM public.profiles WHERE pubkey = $1`, authorHex).
+			Scan(&wot, &policyStatus, &role, &wotUpdatedAt)
 	}
 
 	profErr := readProfile()
@@ -480,30 +476,10 @@ func enforceConduitWriteRules(
 			if role != "admin" && wot < cfg.MinPublishWoT {
 				return true, "blocked: insufficient Brainstorm Web of Trust score to publish commerce listings"
 			}
-		} else {
-			if cfg.MinPublishWoT > 0 {
-				return true, "blocked: pubkey not yet in Conduit Brainstorm Web of Trust"
-			}
-			capLimit = cfg.FreeTierListingCap
-		}
-
-		// Quota check for new kind:30402 listings using the canonical parsed d-tag
-		// (updates to an existing d-tag are always allowed)
-		if ev.Kind == domain.KindProductListing && parsedListing != nil {
-			var existing bool
-			var activeCount int
-			_ = db.QueryRow(ctx, `
-				SELECT
-					EXISTS(SELECT 1 FROM public.marketplace_listings WHERE pubkey = $1 AND d_tag = $2),
-					(SELECT COUNT(*) FROM public.marketplace_listings WHERE pubkey = $1 AND status = 'active')`,
-				authorHex, parsedListing.DTag).Scan(&existing, &activeCount)
-
-			if !existing && activeCount >= capLimit {
-				return true, "blocked: active listing cap reached; upgrade via /api/v1/subscriptions/upgrade or ContextVM"
-			}
+		} else if cfg.MinPublishWoT > 0 {
+			return true, "blocked: pubkey not yet in Conduit Brainstorm Web of Trust"
 		}
 	}
-
 	return false, ""
 }
 
