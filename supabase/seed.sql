@@ -45,7 +45,7 @@ VALUES (
           "duration_days": 30,
           "active_listing_cap": 250,
           "placement_boost_multiplier": 1.15,
-          "entitled_capabilities": ["feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following", "feed:firehose", "wot:export", "feed:custom:verified_ready"]
+          "entitled_capabilities": ["feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following", "wot:personal", "feed:firehose", "wot:export", "feed:custom:verified_ready"]
         },
         "enterprise": {
           "display_name": "Enterprise Indexer & Aggregator",

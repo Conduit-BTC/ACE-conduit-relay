@@ -160,7 +160,7 @@ func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
 				DurationDays:             30,
 				ActiveListingCap:         proCap,
 				PlacementBoostMultiplier: 1.15,
-				EntitledCapabilities:     []string{"feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following", "feed:firehose", "wot:export", "feed:custom:verified_ready"},
+				EntitledCapabilities:     []string{"feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following", "wot:personal", "feed:firehose", "wot:export", "feed:custom:verified_ready"},
 			},
 			"enterprise": {
 				DisplayName:              "Enterprise Subscriber",

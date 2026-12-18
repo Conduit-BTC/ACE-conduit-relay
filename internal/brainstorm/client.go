@@ -37,12 +37,14 @@ type SearchRequest struct {
 }
 
 type SearchResult struct {
-	Source         string        `json:"source"` // "cache_fresh", "brainstorm_live", "cache_stale_fallback", "postgres_local_fallback"
-	ObserverPubkey string        `json:"observer_pubkey"`
-	EventIDs       []string      `json:"event_ids,omitempty"`
-	Coordinates    []string      `json:"coordinates,omitempty"`
-	MatchedPubkeys []string      `json:"matched_pubkeys,omitempty"`
-	RawEvents      []nostr.Event `json:"raw_events,omitempty"`
+	RequestedObserverPubkey string        `json:"requested_observer_pubkey,omitempty"`
+	ObserverFallback        bool          `json:"observer_fallback"`
+	Source                  string        `json:"source"` // "cache_fresh", "brainstorm_live", "brainstorm_empty", "cache_stale_fallback", "postgres_local_fallback"
+	ObserverPubkey          string        `json:"observer_pubkey"`
+	EventIDs                []string      `json:"event_ids,omitempty"`
+	Coordinates             []string      `json:"coordinates,omitempty"`
+	MatchedPubkeys          []string      `json:"matched_pubkeys,omitempty"`
+	RawEvents               []nostr.Event `json:"raw_events,omitempty"`
 }
 
 type relayHealth struct {
@@ -1789,9 +1791,23 @@ func (s *Service) hydrateMissingWoTAuthors(ctx context.Context, candidates []str
 // Search executes the 4-tier resilient search pipeline:
 // 1. Fresh Supabase Brainstorm Cache -> 2. Live Brainstorm NIP-50 Query -> 3. Stale Brainstorm Cache -> 4. Local Postgres FTS + WoT.
 func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult, error) {
-	if req.ObserverPubkey == "" {
-		req.ObserverPubkey = s.cfg.ConduitRootObserverPubkey
+	return s.SearchAs(ctx, "", req)
+}
+
+// SearchAs accepts a verified caller separately from the cacheable request.
+// All access checks happen before fresh cache, live search or fallback.
+func (s *Service) SearchAs(ctx context.Context, caller string, req SearchRequest) (*SearchResult, error) {
+	if err := req.resolveObserver(s.cfg.ConduitRootObserverPubkey, caller); err != nil {
+		return nil, err
 	}
+	if err := s.authorizeObserver(ctx, caller, req.ObserverPubkey); err != nil {
+		return nil, err
+	}
+	return s.searchResolved(ctx, req)
+}
+
+func (s *Service) searchResolved(ctx context.Context, req SearchRequest) (*SearchResult, error) {
+	personal := req.ObserverPubkey != "" && req.ObserverPubkey != s.cfg.ConduitRootObserverPubkey
 	if req.Limit <= 0 || req.Limit > 100 {
 		req.Limit = 30
 	}
@@ -1808,32 +1824,51 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	qHash := HashSearchQuery(req)
 
 	// Tier 1: Fresh Cache
-	if cached, ok := s.loadCache(ctx, qHash, false); ok {
+	if cached, ok := s.loadCache(ctx, qHash, false); ok && cached.ObserverPubkey == req.ObserverPubkey {
 		cached.Source = "cache_fresh"
 		return cached, nil
 	}
 
 	// Tier 2: Live Brainstorm NIP-50 Query (skipped if circuits are open)
-	if liveEvents, relayURL, err := s.queryBrainstormLive(ctx, req); err == nil && len(liveEvents) > 0 {
+	liveEvents, relayURL, liveErr := s.queryBrainstormLive(ctx, req)
+	if liveErr == nil && len(liveEvents) > 0 {
 		res := s.saveCacheAndBuildResult(ctx, qHash, req, liveEvents, relayURL)
 		res.Source = "brainstorm_live"
 		return res, nil
 	}
 
+	// An EOSE without hits cannot tell us whether scores exist. Do not
+	// substitute a different perspective or resurrect stale matches.
+	if personal && errors.Is(liveErr, errEmptySearch) {
+		return &SearchResult{Source: "brainstorm_empty", ObserverPubkey: req.ObserverPubkey}, nil
+	}
+
 	// Tier 3: Stale Brainstorm Cache (if Brainstorm relay is down or disappears)
-	if stale, ok := s.loadCache(ctx, qHash, true); ok {
+	if stale, ok := s.loadCache(ctx, qHash, true); ok && stale.ObserverPubkey == req.ObserverPubkey {
 		stale.Source = "cache_stale_fallback"
 		return stale, nil
 	}
 
 	// Tier 4: Local Supabase PostgreSQL Full-Text Search + Cached WoT Ranking
+	// NIP-50 sends bare events and cannot disclose a change of perspective.
+	if personal && req.Scope == "ws_nip50" {
+		return nil, fmt.Errorf("personal observer unavailable: %w", liveErr)
+	}
+	requested := req.ObserverPubkey
+	req.ObserverPubkey = s.cfg.ConduitRootObserverPubkey
 	localRes, err := s.localPostgresFallback(ctx, req)
 	if err != nil {
 		return nil, err
 	}
 	localRes.Source = "postgres_local_fallback"
+	if personal {
+		localRes.RequestedObserverPubkey = requested
+		localRes.ObserverFallback = true
+	}
 	return localRes, nil
 }
+
+var errEmptySearch = errors.New("upstream completed search without matches")
 
 func (s *Service) queryBrainstormLive(ctx context.Context, req SearchRequest) ([]nostr.Event, string, error) {
 	kinds := []nostr.Kind{domain.KindProductListing, domain.KindProfile}
@@ -1861,6 +1896,7 @@ func (s *Service) queryBrainstormLive(ctx context.Context, req SearchRequest) ([
 		filter.Tags = nostr.TagMap{"t": []string{strings.ToLower(req.Category)}}
 	}
 
+	empty := false
 	for _, rURL := range s.cfg.BrainstormSearchRelays {
 		if s.isCircuitOpen(rURL) {
 			continue
@@ -1889,6 +1925,9 @@ func (s *Service) queryBrainstormLive(ctx context.Context, req SearchRequest) ([
 			case <-qCtx.Done():
 				break CollectLoop
 			case <-sub.EndOfStoredEvents:
+				if len(out) == 0 {
+					empty = true
+				}
 				break CollectLoop
 			case ev, ok := <-sub.Events:
 				if !ok {
@@ -1917,6 +1956,9 @@ func (s *Service) queryBrainstormLive(ctx context.Context, req SearchRequest) ([
 			return out, rURL, nil
 		}
 	}
+	if empty {
+		return nil, "", errEmptySearch
+	}
 	return nil, "", fmt.Errorf("no reachable brainstorm search relay returned hits")
 }
 
@@ -1941,7 +1983,7 @@ func (s *Service) saveCacheAndBuildResult(ctx context.Context, qHash string, req
 		}
 	}
 
-	if s.db != nil && ctx.Err() == nil && wotFiltered && (s.cfg.ConduitRootObserverPubkey == "" || req.ObserverPubkey == s.cfg.ConduitRootObserverPubkey) {
+	if s.db != nil && ctx.Err() == nil && wotFiltered && req.ObserverPubkey == s.cfg.ConduitRootObserverPubkey {
 		s.hydrateMissingWoTBatch(ctx, pubkeys)
 		// When Brainstorm's observer:<ROOT> sort:rank search returns hits, membership in the
 		// result proves the author is inside the observer's Web of Trust even before their

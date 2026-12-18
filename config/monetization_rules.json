@@ -29,6 +29,7 @@
         "feed:categories",
         "feed:events",
         "feed:following",
+        "wot:personal",
         "feed:firehose",
         "wot:export",
         "feed:custom:verified_ready"
