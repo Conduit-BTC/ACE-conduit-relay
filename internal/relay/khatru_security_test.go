@@ -490,15 +490,15 @@ func TestNWCProvider_CreateAndLookupInvoiceAgainstGiftWrapACERelay(t *testing.T)
 	relaySK := nostr.Generate()
 	relayPK := nostr.GetPublicKey(relaySK)
 	cfg := &config.Config{
-		RelayName:              "ACE NWC GiftWrap Test",
-		RelayPrivkey:           nostr.HexEncodeToString(relaySK[:]),
-		RelayPubkey:            relayPK.Hex(),
-		NIP42AuthEnabled:       true,
-		NIP42AuthMode:          "giftwrap",
-		WSConnRateLimitPerMin:  300,
-		WSEventRateLimitPerMin: 600,
-		MaxEventTags:           64,
-		FreeTierListingCap:     25,
+		RelayName:                "ACE NWC GiftWrap Test",
+		RelayPrivkey:             nostr.HexEncodeToString(relaySK[:]),
+		RelayPubkey:              relayPK.Hex(),
+		NIP42AuthEnabled:         true,
+		NIP42AuthMode:            "giftwrap",
+		WSConnRateLimitPerMin:    300,
+		WSEventRateLimitPerMin:   600,
+		MaxEventTags:             64,
+		JourneymanTierListingCap: 25,
 	}
 	memStore := &PostgresStore{}
 	rl := NewKhatruRelay(cfg, nil, memStore, nil, nil)
@@ -612,7 +612,7 @@ func TestNWCProvider_CreateAndLookupInvoiceAgainstGiftWrapACERelay(t *testing.T)
 		t.Fatalf("NewNWCProvider failed: %v", err)
 	}
 
-	inv, err := provider.CreateInvoice(ctx, 250, "Pro upgrade", 600)
+	inv, err := provider.CreateInvoice(ctx, 250, "Artisan upgrade", 600)
 	if err != nil {
 		t.Fatalf("CreateInvoice against giftwrap ACE Relay failed: %v", err)
 	}

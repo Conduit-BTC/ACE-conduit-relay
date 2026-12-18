@@ -9,8 +9,8 @@ import (
 // An issued paid grant can intentionally have a smaller cap than the free tier.
 func EffectiveMerchantQuota(tier string, storedCap int, subExp *time.Time, freeCap int, now time.Time) (string, int) {
 	t := strings.ToLower(strings.TrimSpace(tier))
-	if t == "" || t == "free" || (subExp != nil && !now.Before(*subExp)) {
-		return "free", freeCap
+	if t == "" || t == "journeyman" || (subExp != nil && !now.Before(*subExp)) {
+		return "journeyman", freeCap
 	}
 	if storedCap < 0 {
 		return t, 0

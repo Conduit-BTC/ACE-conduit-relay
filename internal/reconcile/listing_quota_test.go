@@ -17,14 +17,14 @@ func TestListingQuotaPostgres(t *testing.T) {
 	}
 	ctx := t.Context()
 	cfg := config.Load()
-	cfg.FreeTierListingCap = 21
+	cfg.JourneymanTierListingCap = 21
 	pool, err := db.NewPool(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer pool.Close()
 	r := &Reconciler{cfg: cfg, db: pool}
-	for tier, limit := range map[string]int{"free": 21, "pro": 210, "enterprise": 2100} {
+	for tier, limit := range map[string]int{"journeyman": 21, "craftsman": 69, "artisan": 210, "guildmaster": 690, "patron": 1200, "explorer_store": 42, "pioneer_top_up": 420} {
 		t.Run(tier, func(t *testing.T) {
 			sk := nostr.Generate()
 			pk := sk.Public().Hex()
@@ -45,7 +45,7 @@ func TestListingQuotaPostgres(t *testing.T) {
 			defer pool.Exec(ctx, "DELETE FROM public.profiles WHERE pubkey=$1", pk)
 			defer pool.Exec(ctx, "DELETE FROM public.nostr_events WHERE pubkey=$1", pk)
 			defer pool.Exec(ctx, "DELETE FROM public.event_deletions WHERE pubkey=$1", pk)
-			_, err := pool.Exec(ctx, "INSERT INTO public.profiles(pubkey,subscription_tier,active_listing_cap) VALUES ($1,$2,$3)", pk, tier, limit)
+			_, err := pool.Exec(ctx, "INSERT INTO public.profiles(pubkey,subscription_tier,active_listing_cap) VALUES ($1,$2,$3)", pk, mapGrantTier(tier), limit)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -101,5 +101,17 @@ func TestListingQuotaPostgres(t *testing.T) {
 				t.Fatalf("active=%d want %d, competing raw events=%d want 1: %v", active, limit, raw, err)
 			}
 		})
+	}
+}
+
+// Managed grants retain an explicit cap on the corresponding ACE tier.
+func mapGrantTier(id string) string {
+	switch id {
+	case "explorer_store":
+		return "craftsman"
+	case "pioneer_top_up":
+		return "artisan"
+	default:
+		return id
 	}
 }

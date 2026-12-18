@@ -84,7 +84,7 @@ func (r *Reconciler) ReconcileProfile(ctx context.Context, ev nostr.Event, _ str
 		nonNilSlice(p.MerchantCategories), nonNilSlice(p.ServiceAreas), nonNilSlice(p.SupportedFulfillment),
 		p.ReturnPolicy, p.CancellationPolicy, p.FulfillmentTerms, hoursJSON,
 		p.HasCompleteProfile, p.HasValidLUD16, readiness,
-		policyStatus, policyReason, r.cfg.FreeTierListingCap,
+		policyStatus, policyReason, r.cfg.JourneymanTierListingCap,
 		p.CreatedAt, rawJSON,
 	)
 	if err != nil {
@@ -191,7 +191,7 @@ func (r *Reconciler) ReconcileWoTAssertion(ctx context.Context, ev nostr.Event, 
 				wot_updated_at = NOW()`,
 			a.SubjectPubkey, a.ObserverPubkey, winScore, winRank,
 			winFollowers, winMuters, winReports, winZaps,
-			winRelay, r.cfg.FreeTierListingCap,
+			winRelay, r.cfg.JourneymanTierListingCap,
 		); err != nil {
 			return err
 		}

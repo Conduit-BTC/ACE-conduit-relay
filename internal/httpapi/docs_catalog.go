@@ -51,11 +51,11 @@ func docsCatalog(cfg *config.Config) []docsGroup {
 	requireUpgradeNIP98 := cfg != nil && cfg.NIP98AuthEnabled && cfg.NIP98RequireOnUpgrade
 	upgradeAuthDesc := "Unauthenticated or NIP-98 on initial 402 challenge; L402 (plus optional X-Nostr-Auth NIP-98) on redemption"
 	upgradeSecuritySets := [][]string{{}, {"NIP98"}, {"L402"}, {"L402", "NIP98Header"}}
-	upgradeExample := "curl -i -X POST \"$ACE_API/subscriptions/upgrade\" \\\n  -H 'Content-Type: application/json' \\\n  --data '{\"pubkey\":\"<64-hex-pubkey>\",\"tier\":\"pro\"}'\n\n# After paying the BOLT11 invoice, retry with:\n# Authorization: L402 <macaroon>:<hex-preimage>"
+	upgradeExample := "curl -i -X POST \"$ACE_API/subscriptions/upgrade\" \\\n  -H 'Content-Type: application/json' \\\n  --data '{\"pubkey\":\"<64-hex-pubkey>\",\"tier\":\"artisan\"}'\n\n# After paying the BOLT11 invoice, retry with:\n# Authorization: L402 <macaroon>:<hex-preimage>"
 	if requireUpgradeNIP98 {
 		upgradeAuthDesc = "NIP-98 required on initial 402 challenge across all subscription tiers; L402 + fresh X-Nostr-Auth NIP-98 required on redemption (enforced on this deployment)"
 		upgradeSecuritySets = [][]string{{"NIP98"}, {"NIP98Header"}, {"L402", "NIP98Header"}}
-		upgradeExample = "# 1. Request invoice challenge with single-use NIP-98 signature:\ncurl -i -X POST \"$ACE_API/subscriptions/upgrade\" \\\n  -H 'Authorization: Nostr <base64-kind-27235-for-challenge>' \\\n  -H 'Content-Type: application/json' \\\n  --data '{\"pubkey\":\"<64-hex-pubkey>\",\"tier\":\"pro\"}'\n\n# 2. After paying the BOLT11 invoice, sign a fresh single-use kind:27235 event and retry with:\n# Authorization: L402 <macaroon>:<hex-preimage>\n# X-Nostr-Auth: Nostr <fresh-base64-kind-27235-for-redemption>"
+		upgradeExample = "# 1. Request invoice challenge with single-use NIP-98 signature:\ncurl -i -X POST \"$ACE_API/subscriptions/upgrade\" \\\n  -H 'Authorization: Nostr <base64-kind-27235-for-challenge>' \\\n  -H 'Content-Type: application/json' \\\n  --data '{\"pubkey\":\"<64-hex-pubkey>\",\"tier\":\"artisan\"}'\n\n# 2. After paying the BOLT11 invoice, sign a fresh single-use kind:27235 event and retry with:\n# Authorization: L402 <macaroon>:<hex-preimage>\n# X-Nostr-Auth: Nostr <fresh-base64-kind-27235-for-redemption>"
 	}
 
 	return []docsGroup{
@@ -147,7 +147,7 @@ func docsCatalog(cfg *config.Config) []docsGroup {
 						{Name: "occurrence", In: "query", Type: "string", Description: "Occurrence coordinate or d-tag required for event_catalog"},
 						{Name: "country", In: "query", Type: "string", Description: "ISO shopper country override"},
 						{Name: "region", In: "query", Type: "string", Description: "Shopper region or subdivision"},
-						{Name: "observer", In: "query", Type: "string", Description: "Optional 64-hex WoT observer override, or me with NIP-98"},
+						{Name: "observer", In: "query", Type: "string", Description: "Default Conduit ranking is free. Paid NIP-98 users can select me or a paid mutual follow’s 64-hex key."},
 						{Name: "min_wot", In: "query", Type: "number", Description: "Minimum WoT score"},
 						{Name: "include_ended", In: "query", Type: "boolean", Description: "Include ended event markets when scope=events"},
 						{Name: "limit", In: "query", Type: "integer", Description: "Default 24, maximum 100"},
@@ -156,7 +156,9 @@ func docsCatalog(cfg *config.Config) []docsGroup {
 					Responses: []docsResponse{
 						{Status: "200", Description: "Grouped search results with source such as cache_fresh, brainstorm_live, cache_stale_fallback, or postgres_local_fallback"},
 						{Status: "400", Description: "Invalid or incomplete scope-specific parameters"},
-						{Status: "401", Description: "NIP-98 required by the active access mode"},
+						{Status: "401", Description: "Personal search requires NIP-98 authentication"},
+						{Status: "403", Description: "Personal perspective unavailable to this caller"},
+						{Status: "503", Description: "Search or permission checks unavailable"},
 						{Status: "402", Description: "L402 payment required by the active access mode"},
 					},
 					Example:    "curl \"$ACE_API/feeds/search?scope=all&q=coffee\"",
@@ -259,6 +261,7 @@ func docsCatalog(cfg *config.Config) []docsGroup {
 					Access:      "Ruleset capability feed:custom:<feedKey>",
 					Params: []docsParam{
 						{Name: "feedKey", In: "path", Type: "string", Required: true, Description: "Custom feed key"},
+						{Name: "full", In: "query", Type: "boolean", Description: "Set true to request the L402 challenge instead of the free preview"},
 						{Name: "q", In: "query", Type: "string", Description: "Optional query override"},
 						{Name: "category", In: "query", Type: "string", Description: "Optional category override"},
 						{Name: "country", In: "query", Type: "string", Description: "ISO shopper country override"},
@@ -349,8 +352,8 @@ func docsCatalog(cfg *config.Config) []docsGroup {
 		},
 		{
 			ID:          "payments",
-			Title:       "Payments, subscriptions, and pro access",
-			Description: "L402 Lightning payment challenges and subscriber-included professional endpoints. Invoice minting requires a configured Lightning backend credential.",
+			Title:       "Payments, subscriptions, and paid access",
+			Description: "L402 Lightning payment challenges and per-request professional endpoints. Invoice minting requires a configured Lightning backend credential.",
 			Endpoints: []docsEndpoint{
 				{
 					Method:      "POST",
@@ -361,9 +364,9 @@ func docsCatalog(cfg *config.Config) []docsGroup {
 					Access:      "L402 protected",
 					Params: []docsParam{
 						{Name: "pubkey", In: "query", Type: "string", Description: "Optional 64-hex target merchant pubkey alternative to JSON body pubkey"},
-						{Name: "tier", In: "query", Type: "string", Description: "Optional subscription tier alternative to JSON body tier (defaults to pro)"},
+						{Name: "tier", In: "query", Type: "string", Description: "Optional subscription tier alternative to JSON body tier (defaults to artisan)"},
 					},
-					RequestBody: "{\"pubkey\": \"<64-hex merchant pubkey>\", \"tier\": \"pro\"}. Target pubkey must be supplied via JSON body pubkey, ?pubkey= query parameter, NIP-98 signature, or macaroon caveat; tier precedence is JSON body tier -> ?tier= query parameter -> server default pro.",
+					RequestBody: "{\"pubkey\": \"<64-hex merchant pubkey>\", \"tier\": \"artisan\"}. Target pubkey must be supplied via JSON body pubkey, ?pubkey= query parameter, NIP-98 signature, or macaroon caveat; tier precedence is JSON body tier -> ?tier= query parameter -> server default artisan.",
 					RequestBodySchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -374,13 +377,13 @@ func docsCatalog(cfg *config.Config) []docsGroup {
 							},
 							"tier": map[string]any{
 								"type":        "string",
-								"description": "Optional purchasable tier key from the active monetization ruleset (e.g. pro, enterprise). Overrides ?tier= when set; server defaults to pro when neither is provided.",
+								"description": "Optional purchasable tier key from the active monetization ruleset (craftsman, artisan, guildmaster, patron). Overrides ?tier= when set; server defaults to artisan when neither is provided.",
 							},
 						},
 					},
 					RequestBodyExample: map[string]any{
 						"pubkey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-						"tier":   "pro",
+						"tier":   "artisan",
 					},
 					RequestBodyOptional: true,
 					Responses: []docsResponse{
@@ -454,16 +457,16 @@ func docsCatalog(cfg *config.Config) []docsGroup {
 					Method:      "GET",
 					Path:        "/api/v1/pro/wot/export",
 					Summary:     "Export WoT dataset",
-					Description: "Professional Web-of-Trust export. Active pro/enterprise subscribers can use NIP-98 for included access; other callers receive or redeem a per-call L402 challenge.",
-					Auth:        "NIP-98 subscriber or L402",
-					Access:      "subscriber_or_l402 by default",
+					Description: "Professional Web-of-Trust export. An allowlisted application signs the request. Other callers pay per request, regardless of user tier.",
+					Auth:        "X-Conduit-App-Auth or L402",
+					Access:      "app_or_l402 by default",
 					Params: []docsParam{
 						{Name: "limit", In: "query", Type: "integer", Description: "Default 100, maximum 500"},
 						{Name: "min_wot", In: "query", Type: "number", Description: "Minimum WoT score included in the export"},
 					},
 					Responses: []docsResponse{
 						{Status: "200", Description: "WoT export payload"},
-						{Status: "401", Description: "Subscriber NIP-98 authentication invalid"},
+						{Status: "401", Description: "Invalid signature or payment token"},
 						{Status: "402", Description: "L402 payment required"},
 						{Status: "503", Description: "Lightning payment rail unavailable"},
 					},
@@ -474,16 +477,16 @@ func docsCatalog(cfg *config.Config) []docsGroup {
 					Method:      "GET",
 					Path:        "/api/v1/pro/feeds/firehose",
 					Summary:     "Professional feed firehose",
-					Description: "High-volume marketplace feed access. Active pro/enterprise subscribers can use NIP-98 for included access; other callers receive or redeem a per-call L402 challenge.",
-					Auth:        "NIP-98 subscriber or L402",
-					Access:      "subscriber_or_l402 by default",
+					Description: "High-volume marketplace feed access. An allowlisted application signs the request. Other callers pay per request, regardless of user tier.",
+					Auth:        "X-Conduit-App-Auth or L402",
+					Access:      "app_or_l402 by default",
 					Params: []docsParam{
 						{Name: "limit", In: "query", Type: "integer", Description: "Default 100, maximum 250"},
 						{Name: "country", In: "query", Type: "string", Description: "ISO shopper country override"},
 					},
 					Responses: []docsResponse{
 						{Status: "200", Description: "Firehose feed payload"},
-						{Status: "401", Description: "Subscriber NIP-98 authentication invalid"},
+						{Status: "401", Description: "Invalid signature or payment token"},
 						{Status: "402", Description: "L402 payment required"},
 						{Status: "503", Description: "Lightning payment rail unavailable"},
 					},

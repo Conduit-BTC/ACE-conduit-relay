@@ -1,25 +1,13 @@
--- Preserve issued grants and operator-defined rules. Only update the stock
--- template where each cap still matches its previous default.
-ALTER TABLE public.profiles ALTER COLUMN active_listing_cap SET DEFAULT 21;
+-- These defaults apply to new profiles and to the end of a paid grant.
+ALTER TABLE public.profiles
+    ALTER COLUMN subscription_tier SET DEFAULT 'journeyman',
+    ALTER COLUMN active_listing_cap SET DEFAULT 21;
 ALTER TABLE public.subscriber_entitlements ALTER COLUMN active_listing_cap SET DEFAULT 210;
 
-UPDATE public.profiles SET active_listing_cap = DEFAULT
-WHERE subscription_tier = 'free' AND active_listing_cap = 25;
-
-UPDATE public.monetization_rulesets
-SET rules_json = jsonb_set(rules_json, '{tiers,free,active_listing_cap}', '21', false)
-WHERE id = 'ace-default-v1' AND version = 1
-  AND rules_json #> '{tiers,free,active_listing_cap}' = '25'::jsonb;
-
-UPDATE public.monetization_rulesets
-SET rules_json = jsonb_set(rules_json, '{tiers,pro,active_listing_cap}', '210', false)
-WHERE id = 'ace-default-v1' AND version = 1
-  AND rules_json #> '{tiers,pro,active_listing_cap}' = '250'::jsonb;
-
-UPDATE public.monetization_rulesets
-SET rules_json = jsonb_set(rules_json, '{tiers,enterprise,active_listing_cap}', '2100', false)
-WHERE id = 'ace-default-v1' AND version = 1
-  AND rules_json #> '{tiers,enterprise,active_listing_cap}' = '5000'::jsonb;
+-- Normalize the implicit baseline created by earlier schema migrations.
+UPDATE public.profiles
+SET subscription_tier = DEFAULT, active_listing_cap = DEFAULT
+WHERE subscription_tier = 'free';
 
 -- Use the column default for subsequent downgrades.
 CREATE OR REPLACE FUNCTION private.sync_profile_from_entitlement()
@@ -56,7 +44,7 @@ BEGIN
         WHERE pubkey = target_pk;
     ELSE
         UPDATE public.profiles
-        SET subscription_tier = 'free',
+        SET subscription_tier = 'journeyman',
             active_listing_cap = DEFAULT,
             subscription_expires_at = NULL
         WHERE pubkey = target_pk;

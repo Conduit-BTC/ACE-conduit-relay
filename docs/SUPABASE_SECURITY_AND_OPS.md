@@ -52,7 +52,7 @@ erDiagram
         boolean merchant_shopping_ready "Generated readiness flag"
         text role "buyer | merchant | organizer | admin"
         text subscription_tier "Synced from subscriber_entitlements"
-        integer active_listing_cap "Synced quota (e.g. 21 / 210 / 2100)"
+        integer active_listing_cap "Synced quota (e.g. 21 / 69 / 210 / 690 / 1200)"
         timestamptz subscription_expires_at "Synced active expiry"
         text policy_status "allowed | flagged | blocked"
     }
@@ -60,10 +60,10 @@ erDiagram
     SUBSCRIBER_ENTITLEMENTS {
         bigint id PK
         text pubkey FK "References profiles(pubkey)"
-        text tier "pro | enterprise | custom JSON tier"
+        text tier "craftsman | artisan | guildmaster | patron | custom tier"
         text status "active | paused | revoked | expired"
         integer active_listing_cap "Quota granted by tier"
-        text_array entitled_capabilities "e.g. feed:firehose, wot:export, *"
+        text_array entitled_capabilities "User permissions only"
         numeric placement_boost "Ranking multiplier (>= 1.00)"
         text payment_hash FK "References payment_challenges"
         text source "l402 | contextvm_cep8 | admin_grant | promo"
@@ -77,7 +77,7 @@ erDiagram
         text rail "l402 | contextvm_cep8"
         text provider "lnbits | nwc"
         text payer_pubkey FK "Optional bound payer pubkey"
-        text capability "subscription_pro | wot_export | ..."
+        text capability "subscription_artisan | wot_export | ..."
         bigint amount_sats "Invoice amount (> 0)"
         text bolt11_invoice "BOLT11 payment request"
         text preimage "32-byte hex proof on settlement"
@@ -109,18 +109,18 @@ erDiagram
 ```
 
 ### Automatic Trigger Synchronization (`private.sync_profile_from_entitlement`)
-Whenever ACE Relay (via L402 / ContextVM) **or** an operator in **Supabase Studio Table Editor** inserts, updates, or deletes a row in `public.subscriber_entitlements`, the PostgreSQL trigger `trg_sync_profile_entitlement` (`private.sync_profile_from_entitlement()`, pinned with `SET search_path = ''`) automatically recalculates the highest active unexpired entitlement for that `pubkey` and updates `profiles.subscription_tier`, `profiles.active_listing_cap`, and `profiles.subscription_expires_at` — or reverts the account cleanly to `'free'` (`cap = 21`) when `status` is changed to `'revoked'` or `'paused'` or the entitlement is deleted.
+Whenever ACE Relay (via L402 / ContextVM) **or** an operator in **Supabase Studio Table Editor** inserts, updates, or deletes a row in `public.subscriber_entitlements`, the PostgreSQL trigger `trg_sync_profile_entitlement` (`private.sync_profile_from_entitlement()`, pinned with `SET search_path = ''`) automatically recalculates the highest active unexpired entitlement for that `pubkey` and updates `profiles.subscription_tier`, `profiles.active_listing_cap`, and `profiles.subscription_expires_at` — or reverts the account cleanly to `'journeyman'` (`cap = 21`) when `status` is changed to `'revoked'` or `'paused'` or the entitlement is deleted.
 
 ### Common Admin SQL Controls in Supabase Studio
 
-* **Comp / Grant a 90-day Pro or Enterprise subscription manually**:
+* **Comp / Grant a 90-day Artisan or Patron subscription manually**:
   ```sql
   INSERT INTO public.profiles (pubkey) VALUES ('<64_HEX_PUBKEY>') ON CONFLICT DO NOTHING;
   INSERT INTO public.subscriber_entitlements (
       pubkey, tier, status, active_listing_cap, entitled_capabilities, source, notes, expires_at
   ) VALUES (
-      '<64_HEX_PUBKEY>', 'pro', 'active', 250,
-      ARRAY['feed:firehose', 'wot:export', 'feed:custom:verified_ready'],
+      '<64_HEX_PUBKEY>', 'artisan', 'active', 210,
+      ARRAY[]::text[],
       'admin_grant', 'Founding merchant onboarding grant', NOW() + INTERVAL '90 days'
   );
   ```

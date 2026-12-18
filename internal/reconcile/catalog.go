@@ -23,7 +23,7 @@ func (r *Reconciler) ReconcileShippingOption(ctx context.Context, ev nostr.Event
 	}
 
 	_, _ = r.db.Exec(ctx, `INSERT INTO public.profiles (pubkey, active_listing_cap) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-		so.Pubkey, r.cfg.FreeTierListingCap)
+		so.Pubkey, r.cfg.JourneymanTierListingCap)
 
 	rawJSON := marshalJSONStr(ev)
 	constraintsJSON := marshalJSONStr(so.Constraints)
@@ -390,7 +390,7 @@ func (r *Reconciler) checkListingQuota(ctx context.Context, tx pgx.Tx, pl *domai
 	if err != nil {
 		return err
 	}
-	_, limit := rules.EffectiveMerchantQuota(tier, storedCap, expires, r.cfg.FreeTierListingCap, time.Now())
+	_, limit := rules.EffectiveMerchantQuota(tier, storedCap, expires, r.cfg.JourneymanTierListingCap, time.Now())
 	var count int
 	var alreadyActive bool
 	err = tx.QueryRow(ctx, `
@@ -412,7 +412,7 @@ func (r *Reconciler) reconcileListing(ctx context.Context, tx pgx.Tx, ev nostr.E
 		return err
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO public.profiles (pubkey, active_listing_cap) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-		pl.Pubkey, r.cfg.FreeTierListingCap)
+		pl.Pubkey, r.cfg.JourneymanTierListingCap)
 	if err != nil {
 		return err
 	}

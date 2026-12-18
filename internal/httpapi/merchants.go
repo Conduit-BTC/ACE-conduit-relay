@@ -296,7 +296,7 @@ func (d *Dependencies) handleMerchantTelemetry(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	effectiveTier, effectiveCap := rules.EffectiveMerchantQuota(tier, capLimit, subExp, d.Cfg.FreeTierListingCap, time.Now())
+	effectiveTier, effectiveCap := rules.EffectiveMerchantQuota(tier, capLimit, subExp, d.Cfg.JourneymanTierListingCap, time.Now())
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"pubkey": pubkey,
