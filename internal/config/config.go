@@ -3,10 +3,13 @@ package config
 import (
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/nip19"
 	"github.com/joho/godotenv"
 )
 
@@ -20,6 +23,7 @@ type Config struct {
 	RelayPrivkey                 string
 	AllowedAppOrigins            []string
 	ConduitAppAPIKeys            map[string]struct{}
+	FeedAppPubkeys               []string
 	DatabaseURL                  string
 	DBPoolMode                   string
 	DBMaxConns                   int32
@@ -136,6 +140,7 @@ func Load() *Config {
 		RelayPrivkey:                 strings.ToLower(getEnv("RELAY_PRIVKEY", "")),
 		AllowedAppOrigins:            splitCSV(getEnv("ALLOWED_APP_ORIGINS", "*")),
 		ConduitAppAPIKeys:            apiKeySet,
+		FeedAppPubkeys:               feedAppKeys(getEnv("CONDUIT_FEED_APP_PUBKEYS", "")),
 		DatabaseURL:                  getEnv("DATABASE_URL", ""),
 		DBPoolMode:                   strings.ToLower(getEnv("DB_POOL_MODE", "transaction")),
 		DBMaxConns:                   int32(getEnvInt("DB_MAX_CONNS", 25)),
@@ -253,4 +258,26 @@ func splitLowerCSV(s string) []string {
 		raw[i] = strings.ToLower(raw[i])
 	}
 	return raw
+}
+
+// IsFeedApp accepts only a key already authenticated by the transport.
+func (c *Config) IsFeedApp(verifiedKey string) bool {
+	return c != nil && len(verifiedKey) == 64 && slices.Contains(c.FeedAppPubkeys, verifiedKey)
+}
+
+func feedAppKeys(raw string) []string {
+	var keys []string
+	for _, key := range splitCSV(strings.ToLower(raw)) {
+		if nostr.IsValid32ByteHex(key) {
+			keys = append(keys, key)
+			continue
+		}
+		if strings.HasPrefix(key, "npub1") {
+			_, v, err := nip19.Decode(key)
+			if pk, ok := v.(nostr.PubKey); err == nil && ok {
+				keys = append(keys, pk.Hex())
+			}
+		}
+	}
+	return keys
 }

@@ -204,3 +204,44 @@ func TestCEP6AnnouncementsAndCEP8ExplicitGating(t *testing.T) {
 		t.Fatalf("expected unburned L402 token to succeed for rightful clientPK, got %s", goodDec)
 	}
 }
+
+func TestFeedWaiverIsLimitedToSignedApplicationCalls(t *testing.T) {
+	serverSK, appSK, otherSK := nostr.Generate(), nostr.Generate(), nostr.Generate()
+	cfg := &config.Config{RelayPrivkey: serverSK.Hex(), ContextVMEnabled: true, WoTExportPriceSats: 10, ProTierPriceSats: 21000, FeedAppPubkeys: []string{appSK.Public().Hex()}}
+	// No payment backend. Only a waived call can return the dataset.
+	srv := NewServer(cfg, nil, nil, nil)
+	call := func(sk nostr.SecretKey, tool string, id int) map[string]any {
+		t.Helper()
+		var reply map[string]any
+		srv.SetBroadcaster(func(ev nostr.Event) {
+			if err := json.Unmarshal([]byte(ev.Content), &reply); err != nil {
+				t.Fatal(err)
+			}
+		})
+		msg, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "tools/call", "id": id, "params": map[string]any{"name": tool, "arguments": map[string]any{"pubkey": sk.Public().Hex()}}})
+		ev := nostr.Event{Kind: domain.KindCtxVMEphemeral, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"p", serverSK.Public().Hex()}}, Content: string(msg)}
+		if err := ev.Sign(sk); err != nil {
+			t.Fatal(err)
+		}
+		srv.HandleIncomingEvent(t.Context(), ev)
+		if reply == nil {
+			t.Fatal("missing response")
+		}
+		return reply
+	}
+	if reply := call(appSK, "export_wot_dataset", 1); reply["result"] == nil {
+		t.Fatal(reply)
+	}
+	if reply := call(otherSK, "export_wot_dataset", 2); reply["error"] == nil {
+		t.Fatal(reply)
+	}
+	if reply := call(appSK, "upgrade_merchant_subscription", 3); reply["error"] == nil {
+		t.Fatal("app waiver paid for a subscription")
+	}
+	if err := srv.rules.LoadFromJSON([]byte(`{"capabilities":{"wot:export":{"enabled":false,"access_mode":"app_or_l402","price_sats":10}}}`), "test"); err != nil {
+		t.Fatal(err)
+	}
+	if reply := call(appSK, "export_wot_dataset", 4); reply["error"] == nil {
+		t.Fatal("disabled tool available")
+	}
+}

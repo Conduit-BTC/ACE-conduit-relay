@@ -27,6 +27,7 @@ const maxCtxVMContentBytes = 128 * 1024
 const maxTransparentWatchers = 32
 
 type ToolSpec struct {
+	appOnly       bool
 	Name          string         `json:"name"`
 	Description   string         `json:"description"`
 	PriceSats     int64          `json:"-"`
@@ -97,12 +98,9 @@ func (s *Server) Tools() []ToolSpec {
 		if c, ok := s.rules.Capability("subscription:pro"); ok && c.PriceSats > 0 {
 			proPrice = c.PriceSats
 		}
-		if c, ok := s.rules.Capability("wot:export"); ok && c.PriceSats > 0 {
-			wotPrice = c.PriceSats
-		}
 	}
 
-	return []ToolSpec{
+	tools := []ToolSpec{
 		{
 			Name:          "search_marketplace",
 			Description:   "Search WoT-ranked NIP-99 products, merchants, and event markets on ACE Relay",
@@ -119,9 +117,10 @@ func (s *Server) Tools() []ToolSpec {
 			},
 		},
 		{
-			Name:        "get_merchant_profile",
-			Description: "Fetch enriched Conduit merchant profile, shopping readiness, and Brainstorm WoT score",
-			PriceSats:   0,
+			Name:          "get_merchant_profile",
+			CapabilityKey: "merchant:profile",
+			Description:   "Fetch enriched Conduit merchant profile, shopping readiness, and Brainstorm WoT score",
+			PriceSats:     0,
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"pubkey"},
@@ -146,7 +145,7 @@ func (s *Server) Tools() []ToolSpec {
 		},
 		{
 			Name:          "export_wot_dataset",
-			Description:   "Subscriber-included or paid bulk export of reconciled Conduit merchant WoT rankings and readiness scores",
+			Description:   "Per-request bulk export of reconciled Conduit merchant WoT rankings and readiness scores",
 			PriceSats:     wotPrice,
 			CapabilityKey: "wot:export",
 			InputSchema: map[string]any{
@@ -158,6 +157,19 @@ func (s *Server) Tools() []ToolSpec {
 			},
 		},
 	}
+	available := tools[:0]
+	for _, tool := range tools {
+		if rules.IsApplicationCapability(tool.CapabilityKey) {
+			pol := s.rules.ApplicationPolicy(tool.CapabilityKey, tool.PriceSats)
+			if !pol.Enabled {
+				continue
+			}
+			tool.PriceSats = pol.PriceSats
+			tool.appOnly = pol.AccessMode == rules.AccessAppOnly
+		}
+		available = append(available, tool)
+	}
+	return available
 }
 
 // DiscoveryTags returns CEP-6 + CEP-8 public discovery tags.

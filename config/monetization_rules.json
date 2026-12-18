@@ -9,13 +9,7 @@
       "duration_days": 0,
       "active_listing_cap": 25,
       "placement_boost_multiplier": 1.0,
-      "entitled_capabilities": [
-        "feed:favorites",
-        "feed:search",
-        "feed:categories",
-        "feed:events",
-        "feed:following"
-      ]
+      "entitled_capabilities": []
     },
     "pro": {
       "display_name": "Pro Merchant & Agent Subscriber",
@@ -23,17 +17,7 @@
       "duration_days": 30,
       "active_listing_cap": 250,
       "placement_boost_multiplier": 1.15,
-      "entitled_capabilities": [
-        "feed:favorites",
-        "feed:search",
-        "feed:categories",
-        "feed:events",
-        "feed:following",
-        "wot:personal",
-        "feed:firehose",
-        "wot:export",
-        "feed:custom:verified_ready"
-      ]
+      "entitled_capabilities": ["wot:personal"]
     },
     "enterprise": {
       "display_name": "Enterprise Indexer & Aggregator",
@@ -41,9 +25,7 @@
       "duration_days": 30,
       "active_listing_cap": 5000,
       "placement_boost_multiplier": 1.25,
-      "entitled_capabilities": [
-        "*"
-      ]
+      "entitled_capabilities": ["wot:personal"]
     }
   },
   "capabilities": {
@@ -73,7 +55,7 @@
     },
     "feed:firehose": {
       "enabled": true,
-      "access_mode": "subscriber_or_l402",
+      "access_mode": "app_or_l402",
       "price_sats": 25,
       "delivery": {
         "free_max_limit": 0,
@@ -85,7 +67,7 @@
     },
     "wot:export": {
       "enabled": true,
-      "access_mode": "subscriber_or_l402",
+      "access_mode": "app_or_l402",
       "price_sats": 10,
       "delivery": {
         "free_max_limit": 0,
@@ -97,7 +79,7 @@
     },
     "feed:custom:verified_ready": {
       "enabled": true,
-      "access_mode": "subscriber_or_l402",
+      "access_mode": "app_or_l402",
       "price_sats": 15,
       "query_filter": {
         "query": "",
