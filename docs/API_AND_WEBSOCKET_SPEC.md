@@ -7,7 +7,7 @@
 | Surface | Owns (Client-Side) | Consumes on ACE Relay (Server-Side) |
 | :--- | :--- | :--- |
 | **Buyer App (`apps/market`)** | • NIP-07 / NIP-46 / ephemeral guest signing<br>• **Live checkout authority check**: Feed results are marked `non_reservable_display_only: true` — adding to cart / paying fetches live `30402`/`30406`/`30410` + `kind:5` deletion checks directly over WebSocket<br>• NIP-17 / NIP-59 (`kind: 1059`) encrypted `kind: 16` order & `kind: 17` receipt construction (pinning `booth_30410_event_id`)<br>• Shopper country/region selector (`?country=` or `X-Shopper-Country`)<br>• Paying merchant Lightning / Spark / Cashu invoices directly (non-custodial) | • `GET /api/v1/feeds/favorites`<br>• `GET /api/v1/feeds/search`<br>• `GET /api/v1/feeds/categories` & `/{slug}`<br>• `GET /api/v1/feeds/events` & `/{marketRef}/catalog`<br>• `GET /api/v1/merchants/{pubkey}?fields=shipping,payment`<br>• `POST /api/v1/merchants/{pubkey}/tags` (`kind: 1985`)<br>• `wss://relay` (`REQ` with NIP-42 `AUTH` for `kind: 1059` inbox) |
-| **Merchant & Organizer App (`apps/merchant`)** | • Local construction & signing of `kind: 0` (profile + policies + hours), `kind: 30078` (Conduit app settings), `kind: 30402` (static product catalog), `kind: 30406` (flat or `conduit_shipping_policy` weight-table shipping/pickup options), `kind: 30409` (event market roster), `kind: 30410` (per-occurrence booth & SKU stock with `terms_hash`), and `kind: 5` deletions<br>• Post-sale booth stock decrements by re-signing `kind: 30410` only (leaving `kind: 30402` untouched)<br>• NIP-98 (`kind: 27235`) HTTP Auth signing for private telemetry<br>• Paying L402 / ContextVM Lightning challenges via WebLN / NWC (`13194`/`23194`/`23195`) | • `wss://relay` (`EVENT` publish gated by WoT & effective tier cap, default `25` free)<br>• `GET /api/v1/merchant/me/telemetry` (NIP-98)<br>• `POST /api/v1/subscriptions/upgrade` (L402)<br>• `GET /api/v1/payments/status/{paymentHash}` |
+| **Merchant & Organizer App (`apps/merchant`)** | • Local construction & signing of `kind: 0` (profile + policies + hours), `kind: 30078` (Conduit app settings), `kind: 30402` (static product catalog), `kind: 30406` (flat or `conduit_shipping_policy` weight-table shipping/pickup options), `kind: 30409` (event market roster), `kind: 30410` (per-occurrence booth & SKU stock with `terms_hash`), and `kind: 5` deletions<br>• Post-sale booth stock decrements by re-signing `kind: 30410` only (leaving `kind: 30402` untouched)<br>• NIP-98 (`kind: 27235`) HTTP Auth signing for private telemetry<br>• Paying L402 / ContextVM Lightning challenges via WebLN / NWC (`13194`/`23194`/`23195`) | • `wss://relay` (`EVENT` publish gated by WoT & effective tier cap, default `21` free)<br>• `GET /api/v1/merchant/me/telemetry` (NIP-98)<br>• `POST /api/v1/subscriptions/upgrade` (L402)<br>• `GET /api/v1/payments/status/{paymentHash}` |
 | **Autonomous AI Agents & External Consumers** | • Discovering ACE Relay via Nostr `kind: 11316` & `11317` (ContextVM CEP-6) or `GET /api/v1/payments/discovery`<br>• Paying Lightning challenges via L402 HTTP headers or ContextVM CEP-8 (`explicit_gating`, `transparent`, or `direct_payment` over `kind: 25910`) | • `wss://relay` (`kind: 25910` NIP-44 encrypted MCP JSON-RPC)<br>• `GET /api/v1/payments/discovery`<br>• `GET /api/v1/pro/wot/export` (L402)<br>• `GET /api/v1/pro/feeds/firehose` (L402) |
 
 *(Note: Custom Domain & Subdomain Resolution Middleware is intentionally excluded.)*
@@ -16,7 +16,7 @@
 
 ## 2. Shared Foundation Rules Applied Across All Feeds
 
-1. **Conduit ROOT Perspective (`CONDUIT_ROOT_OBSERVER_PUBKEY`)**: All Brainstorm NIP-50 searches default to `observer:<CONDUIT_ROOT_OBSERVER_PUBKEY> sort:rank` (recalculated every ~2 hours upstream), while accepting an explicit `?observer=<64-hex>` parameter (or `observer:me` after NIP-42 AUTH on WebSocket) without requiring a second release.
+1. **Conduit ROOT Perspective (`CONDUIT_ROOT_OBSERVER_PUBKEY`)**: All Brainstorm NIP-50 searches default to `observer:<CONDUIT_ROOT_OBSERVER_PUBKEY> sort:rank` (recalculated every ~2 hours upstream), with free access to the shared perspective.
 2. **Moderation & WoT Floor**: Automatically excludes `policy_status = 'blocked'` records and authors below `MIN_DISCOVER_WOT_SCORE`. When Brainstorm's `observer:` search returns hits before an explicit `kind: 30382` assertion has synced, ACE Relay seeds a conservative rank-ordered WoT floor (`0.10..0.35`) until `30382` arrives.
 3. **Shopping Readiness Prioritization**:
    * **Merchant Ready (`merchant_shopping_ready`)**: Complete `kind: 0` (`name`/`display_name` + `about` + `picture`) AND valid `lud16` AND at least one published `kind: 30406` shipping/pickup policy.
@@ -48,13 +48,17 @@
     * `merchant_pubkey`: Scope search to one merchant's catalog
     * `market` & `occurrence`: Required when `scope=event_catalog` (searches only Organizer-approved + `terms_hash`-verified booth SKUs)
     * `country`, `region`: Shopper delivery/pickup location context
-    * `observer`: Optional 64-hex WoT observer override
+    * `observer`: Omit for free Conduit ranking. For personalized product and merchant search, sign with NIP-98 and select `me` or a 64-hex key. WebSocket clients use NIP-42 and ContextVM uses the signed caller. Inline `observer:me` and `observer:<hex>` follow the same rules.
+  * **Paid perspectives** — A paid user can use their own perspective. Access to another key requires both keys to have active paid grants and both current kind 3 contact lists on ACE to name the other key. ACE checks before every fresh cache read, live query or fallback. Missing authentication returns HTTP 401, denied access returns 403 and an unavailable permission store returns 503.
+  * **Grant contract** — ACE recognizes active, in-term `craftsman`, `artisan`, `guildmaster` and `patron` grants or an explicit `wot:personal` capability on a paid grant. Eligible sources are `l402`, `contextvm_cep8`, `turnkey_account` and `self_hosted_account`. The account sources require the grant-source migration in PR #6. Explorer includes basic merchant access and `wot:personal`. A profile label, wildcard alone or one-off data purchase cannot unlock a perspective.
     * `limit` (max `100`), `offset`
   * **4-Tier Resilience Pipeline**:
     1. `cache_fresh`: Fresh `public.brainstorm_search_cache` hit (`expires_at > NOW()`).
     2. `brainstorm_live`: Live NIP-50 query to `BRAINSTORM_SEARCH_RELAYS`, verifying Schnorr signatures and reconciling `0`, `30402`, `30409` into Supabase.
     3. `cache_stale_fallback`: Long-term cached Brainstorm results (`stale_until > NOW()`, default 30 days) if Brainstorm goes offline or disappears.
     4. `postgres_local_fallback`: Local PostgreSQL `tsvector` (`websearch_to_tsquery`) + cached `wot_score` + `readiness_score` ranking.
+  * **Personal WoT** — ACE queries an existing perspective. Brainstorm handles calculation and refresh separately. On an upstream outage ACE uses the same observer's cache first. If only local ranking is available, REST and ContextVM report `observer_fallback: true`, the original `requested_observer_pubkey`, and the root `observer_pubkey` actually used. Personal WebSocket searches return no substitute events because NIP-50 cannot report that distinction.
+  * A completed personal search with no hits returns `source: "brainstorm_empty"`. It provides no evidence of whether a calculation exists. Personal search cannot be combined with `include:spam`, which waives observer filtering.
 * **`GET /api/v1/feeds/categories`**
   * Lists active predefined Brainstorm category searches (`slug`, `display_name`, `brainstorm_query`, `cached_item_count`, `last_preloaded_at`).
 * **`GET /api/v1/feeds/categories/{slug}`**
@@ -74,7 +78,7 @@
 * **`GET /api/v1/feeds/following?pubkey=<64-hex>`**
   * Returns chronological active listings from merchants followed (`kind: 3`) by `pubkey` (or `pubkey=me` when authenticated via NIP-98).
 * **`GET /api/v1/feeds/custom/{feedKey}`**
-  * Dynamically serves any custom feed (`feed:custom:<feedKey>`) defined in `config/monetization_rules.json` or `public.monetization_rulesets`, enforcing its configured `access_mode` (`public`, `nip98_free`, `subscriber_or_l402`, `l402_per_call`, `subscriber_only`), limits, WoT floor, and unpaid field redactions without code changes.
+  * Dynamically serves any custom feed (`feed:custom:<feedKey>`) defined in `config/monetization_rules.json` or `public.monetization_rulesets`, enforcing its configured `access_mode` (`public`, `nip98_free`, `app_or_l402`, `l402_per_call`, `app_only`), limits, WoT floor, and unpaid field redactions without code changes.
 
 ### 3.3 Enriched Merchant Profiles & Tagging
 * **`GET /api/v1/merchants/{pubkey}`**
@@ -92,7 +96,7 @@
 * **Header Formats**: Accepts `Authorization: Nostr <base64_kind_27235>` **or** `X-Nostr-Auth: Nostr <base64_kind_27235>` (allowing NIP-98 identity proof and `Authorization: L402 <mac>:<preimage>` payment proof on the exact same HTTP request).
 * **Anti-Replay & Body Integrity**: Every signed `kind: 27235` event ID is **strictly single-use** (`ReplayGuard`), validated for exact host + `RequestURI()` + HTTP method + `±NIP98_MAX_SKEW_SEC` timestamp window + constant-time `SHA256(body) == payload_tag`.
 * **`GET /api/v1/merchant/me/telemetry`**
-  * Returns effective subscription tier & expiry, `active_listings / active_listing_cap` (free and expired accounts use the configured `FREE_TIER_LISTING_CAP`, default `25`; active paid entitlements preserve their granted cap), itemized `shopping_readiness` checklist booleans, and `wot_score` visibility eligibility.
+  * Returns effective subscription tier & expiry, `active_listings / active_listing_cap` (free and expired accounts use the configured `JOURNEYMAN_TIER_LISTING_CAP`, default `21`; active paid entitlements preserve their granted cap), itemized `shopping_readiness` checklist booleans, and `wot_score` visibility eligibility.
 
 ### 3.5 Hardened L402 Money Layer & Subscription Endpoints
 * **Money-Layer Hardening**:
@@ -102,15 +106,17 @@
   * **Cryptographic Webhook & NWC Verification**: LNBits webhooks (`X-Webhook-Secret` header only) require either `SHA256(preimage) == payment_hash` or live `LookupInvoice` confirmation; NWC `23195` responses verify Schnorr signatures against `WalletPubkey`.
 * **`POST /api/v1/subscriptions/upgrade`** *(L402 Protected)*
   * **Unpaid Request**: Returns `HTTP 402 Payment Required` with `WWW-Authenticate: L402 macaroon="<base64>", invoice="<bolt11>"`.
-  * **Paid Retry**: Send `Authorization: L402 <macaroon>:<hex_preimage>` with JSON body `{"pubkey": "<64-hex>", "tier": "pro"}`. Atomically marks `payment_challenges` `consumed`, inserts an auditable row in `public.subscriber_entitlements`, and updates `public.profiles`.
+  * **Paid Retry**: Send `Authorization: L402 <macaroon>:<hex_preimage>` with JSON body `{"pubkey": "<64-hex>", "tier": "artisan"}`. Atomically marks `payment_challenges` `consumed`, inserts an auditable row in `public.subscriber_entitlements`, and updates `public.profiles`.
 * **`POST /api/v1/placements/boost`** *(JSON Ruleset + L402 Protected)*
   * Inert (`403`) while `placement.promoted_slots.enabled = false` in `monetization_rules.json`. When enabled, charges `boost_price_sats` via L402, verifies merchant `wot_score >= min_wot_for_placement`, and records an active promoted slot in `public.paid_placements`.
 * **`GET /api/v1/payments/status/{paymentHash}`**
   * Validates 64-hex `paymentHash` against known relay challenges (blocking SSRF/path-traversal and arbitrary wallet probing) and polls Supabase + LNBits/NWC `LookupInvoice`.
 * **`POST /api/v1/webhooks/lnbits`**
   * Verifies `X-Webhook-Secret` header in constant time + cryptographic preimage or upstream `LookupInvoice` before marking `pending` challenges `settled`.
-* **`GET /api/v1/pro/wot/export`** & **`GET /api/v1/pro/feeds/firehose`** *(Subscriber-Included or L402 Protected)*
-  * Configured as `subscriber_or_l402` by default: active `pro`/`enterprise` subscribers authenticating via NIP-98 (`Authorization: Nostr ...`) receive immediate free access (`access_grant: "subscriber_entitlement:pro"`), while unsubscribed callers pay per-request via L402.
+* **`GET /api/v1/pro/wot/export`** & **`GET /api/v1/pro/feeds/firehose`**
+  * The default prices are 10 sats per WoT export and 25 sats per product snapshot. A user subscription grants neither. ContextVM applies the same export rule to the verified event signer.
+  * The shopping-ready custom feed has a five-item redacted preview. Request `GET /api/v1/feeds/custom/verified_ready?full=true` to get the 15-sat L402 challenge. Retry with the payment token.
+  * For first-party access, sign the exact GET request with a configured service key and send `X-Conduit-App-Auth: Nostr <base64 NIP-98 event>`. A separate user signature is required for personalized search. See [application policy and rollout](./MONETIZATION_AND_PLACEMENT_RULES.md#2-application-and-user-access).
 
 ---
 
@@ -126,7 +132,7 @@
 * **Anti-Spam, Protocol & DoS Defenses**:
   * Connection-level IP rate limiting (`WS_CONN_RATE_LIMIT_PER_MIN`), per-IP + per-pubkey event rate limiting (`WS_EVENT_RATE_LIMIT_PER_MIN`), strict marketplace kind allowlist (accepting signed Conduit commerce, NIP-78 `30078` app data, and NIP-47 `13194`/`23194`/`23195` events while rejecting unsolicited `kind: 1` social notes, auth credential kinds `22242`/`24242` on `EVENT`, and spoofed `11316/11317` announcements), `MAX_EVENT_TAGS` & filter array bounds (with expanded Conduit bounds for `30406` `country`/`region` up to 260, `conduit_shipping_policy` up to 64 KB, and `30402` `conduit_shipping_adjustments` up to 16 KB), on-demand NIP-85 (`kind: 30382`) WoT hydration across configured NIP-85 relays, author-only NIP-09 `AllowDeleting`, and optional NIP-13 PoW on `kind: 1059` (`MIN_GIFTWRAP_POW_BITS`).
 * **NIP-50 Search over WebSocket**:
-  * Sending `["REQ", "s1", {"kinds": [30402], "search": "espresso"}]` invokes the 4-tier Brainstorm → Cache → Postgres search pipeline (and never emits `kind: 1059`). Passing `"search": "espresso observer:me"` after NIP-42 `AUTH` searches through the caller's own WoT perspective.
+  * Sending `["REQ", "s1", {"kinds": [30402], "search": "espresso"}]` invokes the 4-tier Brainstorm → Cache → Postgres search pipeline (and never emits `kind: 1059`). Passing `"search": "espresso observer:me"` after NIP-42 `AUTH` searches through a paid caller's own WoT perspective.
 
 ### 4.2 ContextVM Discovery (CEP-6) & Paid MCP over Nostr (CEP-8)
 * **Announcements**: On startup, ACE Relay signs and publishes replaceable **CEP-6** `kind: 11316` (Server Info) and `kind: 11317` (Tools List with `["cap", "tool:<name>", "<sats>", "sats"]`, `["pmi", "bitcoin-lightning-bolt11"]`, `["pmi", "l402"]`, and `["payment_interaction", "explicit_gating"]`).

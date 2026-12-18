@@ -45,15 +45,27 @@ func (s *Server) handleToolCall(
 		return
 	}
 
+	// HandleIncomingEvent has verified this event's signature, recipient and freshness.
+	if rules.IsApplicationCapability(spec.CapabilityKey) {
+		if s.cfg.IsFeedApp(ev.PubKey.Hex()) {
+			spec.PriceSats = 0
+		} else if spec.appOnly {
+			s.sendResponse(ev.PubKey, ev.ID.Hex(), encrypted, extraTags, map[string]any{
+				"jsonrpc": "2.0", "id": rpcReq.ID, "error": map[string]any{"code": -32000, "message": "verified application required"},
+			})
+			return
+		}
+	}
 	// Dynamically enforce tier-specific pricing on `upgrade_merchant_subscription`
 	if toolName == "upgrade_merchant_subscription" && s.rules != nil {
 		reqTier, _ := args["tier"].(string)
 		reqTier = strings.ToLower(strings.TrimSpace(reqTier))
 		if reqTier == "" {
-			reqTier = "pro"
+			reqTier = "artisan"
 		}
 		tSpec, ok := s.rules.Tier(reqTier)
-		if !ok || tSpec.PriceSats <= 0 {
+		policy, configured := s.rules.Capability("subscription:" + reqTier)
+		if !ok || tSpec.PriceSats <= 0 || (configured && !policy.Enabled) {
 			s.sendResponse(ev.PubKey, ev.ID.Hex(), encrypted, extraTags, map[string]any{
 				"jsonrpc": "2.0",
 				"id":      rpcReq.ID,
@@ -79,22 +91,11 @@ func (s *Server) handleToolCall(
 		invHash := hashInvocation(toolName, args)
 
 		paid := false
-		// 0. Check JSON Ruleset subscriber entitlement first (for `subscriber_or_l402` capabilities)
-		if spec.CapabilityKey != "" && s.rules != nil {
-			if pol, ok := s.rules.Capability(spec.CapabilityKey); ok && pol.AccessMode == rules.AccessSubscriberOrL402 {
-				if entitled, _ := s.rules.IsSubscriberEntitled(ctx, s.db, ev.PubKey.Hex(), spec.CapabilityKey); entitled {
-					paid = true
-				}
-			}
-		}
-
-		// 1. Check CEP-8 direct_payment bearer L402 optimization tag: ["direct_payment", "l402", "<mac>:<preimage>"]
-		if !paid {
-			if dp := ev.Tags.Find("direct_payment"); len(dp) >= 3 && strings.EqualFold(dp[1], "l402") && s.l402 != nil {
-				if pHash, _, err := s.l402.VerifyAndConsumeL402TokenForActor(ctx, dp[2], capability, spec.PriceSats, ev.PubKey.Hex()); err == nil {
-					paid = true
-					settledPaymentHash = pHash
-				}
+		// Per-call purchases are independent of the signer's user tier.
+		if dp := ev.Tags.Find("direct_payment"); len(dp) >= 3 && strings.EqualFold(dp[1], "l402") && s.l402 != nil {
+			if pHash, _, err := s.l402.VerifyAndConsumeL402TokenForActor(ctx, dp[2], capability, spec.PriceSats, ev.PubKey.Hex()); err == nil {
+				paid = true
+				settledPaymentHash = pHash
 			}
 		}
 
@@ -263,7 +264,7 @@ func (s *Server) executeTool(ctx context.Context, callerPubkey string, toolName 
 		if s.bs == nil {
 			return map[string]any{"items": []any{}}, nil
 		}
-		return s.bs.Search(ctx, brainstorm.SearchRequest{
+		return s.bs.SearchAs(ctx, callerPubkey, brainstorm.SearchRequest{
 			Scope:   scope,
 			Query:   security.SanitizeSearchQuery(q, 256),
 			Country: country,
@@ -317,7 +318,7 @@ func (s *Server) executeTool(ctx context.Context, callerPubkey string, toolName 
 			return v
 		}()))
 		if tierName == "" {
-			tierName = "pro"
+			tierName = "artisan"
 		}
 		tierSpec, err := s.rules.GrantSubscriptionEntitlement(ctx, s.db, pk, tierName, "contextvm_cep8", paymentHash)
 		if err != nil {

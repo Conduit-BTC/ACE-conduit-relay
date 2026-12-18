@@ -18,7 +18,7 @@ func (r *Reconciler) ReconcileCalendarOccurrence(ctx context.Context, ev nostr.E
 	}
 
 	_, _ = r.db.Exec(ctx, `INSERT INTO public.profiles (pubkey, active_listing_cap) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-		occ.OrganizerPubkey, r.cfg.FreeTierListingCap)
+		occ.OrganizerPubkey, r.cfg.JourneymanTierListingCap)
 
 	rawJSON := marshalJSONStr(ev)
 	_, err = r.db.Exec(ctx, `
@@ -67,7 +67,7 @@ func (r *Reconciler) ReconcileEventMarket(ctx context.Context, ev nostr.Event) e
 	}
 
 	_, _ = r.db.Exec(ctx, `INSERT INTO public.profiles (pubkey, active_listing_cap) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-		em.OrganizerPubkey, r.cfg.FreeTierListingCap)
+		em.OrganizerPubkey, r.cfg.JourneymanTierListingCap)
 
 	admitted := em.AdmittedMerchants
 	if admitted == nil {
@@ -124,7 +124,7 @@ func (r *Reconciler) ReconcileMerchantBooth(ctx context.Context, ev nostr.Event)
 	}
 
 	_, _ = r.db.Exec(ctx, `INSERT INTO public.profiles (pubkey, active_listing_cap) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-		mb.MerchantPubkey, r.cfg.FreeTierListingCap)
+		mb.MerchantPubkey, r.cfg.JourneymanTierListingCap)
 
 	termsValid := r.verifyBoothTermsAgainstDB(ctx, mb.MarketCoordinate, mb.OccurrenceCoordinate, mb.TermsHash)
 	rawJSON := marshalJSONStr(ev)

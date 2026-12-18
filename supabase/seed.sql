@@ -31,70 +31,105 @@ VALUES (
       "ruleset_id": "ace-default-v1",
       "version": 1,
       "tiers": {
-        "free": {
-          "display_name": "Free Merchant / Buyer",
+        "journeyman": {
+          "display_name": "Journeyman",
           "price_sats": 0,
           "duration_days": 0,
-          "active_listing_cap": 25,
+          "active_listing_cap": 21,
+          "open_market_cap": 0,
+          "merchants_per_market_cap": 0,
+          "commercial_hosting_allowed": false,
           "placement_boost_multiplier": 1.0,
-          "entitled_capabilities": ["feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following"]
+          "entitled_capabilities": []
         },
-        "pro": {
-          "display_name": "Pro Merchant & Agent Subscriber",
+        "craftsman": {
+          "display_name": "Craftsman",
+          "price_sats": 4200,
+          "duration_days": 30,
+          "active_listing_cap": 69,
+          "open_market_cap": 0,
+          "merchants_per_market_cap": 0,
+          "commercial_hosting_allowed": false,
+          "placement_boost_multiplier": 1.0,
+          "entitled_capabilities": ["wot:personal"]
+        },
+        "artisan": {
+          "display_name": "Artisan",
+          "price_sats": 11111,
+          "duration_days": 30,
+          "active_listing_cap": 210,
+          "open_market_cap": 1,
+          "merchants_per_market_cap": 25,
+          "commercial_hosting_allowed": false,
+          "placement_boost_multiplier": 1.15,
+          "entitled_capabilities": ["wot:personal"]
+        },
+        "guildmaster": {
+          "display_name": "Guildmaster",
           "price_sats": 21000,
           "duration_days": 30,
-          "active_listing_cap": 250,
-          "placement_boost_multiplier": 1.15,
-          "entitled_capabilities": ["feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following", "feed:firehose", "wot:export", "feed:custom:verified_ready"]
+          "active_listing_cap": 690,
+          "open_market_cap": 2,
+          "merchants_per_market_cap": 100,
+          "commercial_hosting_allowed": true,
+          "placement_boost_multiplier": 1.0,
+          "entitled_capabilities": ["wot:personal"]
         },
-        "enterprise": {
-          "display_name": "Enterprise Indexer & Aggregator",
-          "price_sats": 100000,
+        "patron": {
+          "display_name": "Patron",
+          "price_sats": 42000,
           "duration_days": 30,
-          "active_listing_cap": 5000,
+          "active_listing_cap": 1200,
+          "open_market_cap": 3,
+          "merchants_per_market_cap": 250,
+          "commercial_hosting_allowed": true,
           "placement_boost_multiplier": 1.25,
-          "entitled_capabilities": ["*"]
+          "entitled_capabilities": ["wot:personal"]
         }
       },
       "capabilities": {
+        "event:host": {
+          "enabled": true,
+          "access_mode": "subscriber_only",
+          "price_sats": 0,
+          "allowed_tiers": ["artisan", "guildmaster", "patron"]
+        },
         "feed:favorites": {
           "enabled": true,
           "access_mode": "public",
           "price_sats": 0,
-          "allowed_tiers": ["free", "pro", "enterprise"],
           "delivery": { "free_max_limit": 48, "paid_max_limit": 100, "min_wot_score": 0.02, "require_shopping_ready": false, "redact_fields_when_unpaid": [] }
         },
         "feed:search": {
           "enabled": true,
           "access_mode": "public",
           "price_sats": 0,
-          "allowed_tiers": ["free", "pro", "enterprise"],
           "delivery": { "free_max_limit": 100, "paid_max_limit": 250, "min_wot_score": 0.02, "require_shopping_ready": false, "redact_fields_when_unpaid": [] }
         },
         "feed:firehose": {
           "enabled": true,
-          "access_mode": "subscriber_or_l402",
+          "access_mode": "app_or_l402",
           "price_sats": 25,
-          "allowed_tiers": ["pro", "enterprise"],
           "delivery": { "free_max_limit": 0, "paid_max_limit": 250, "min_wot_score": 0.02, "require_shopping_ready": false, "redact_fields_when_unpaid": [] }
         },
         "wot:export": {
           "enabled": true,
-          "access_mode": "subscriber_or_l402",
+          "access_mode": "app_or_l402",
           "price_sats": 10,
-          "allowed_tiers": ["pro", "enterprise"],
           "delivery": { "free_max_limit": 0, "paid_max_limit": 500, "min_wot_score": 0.02, "require_shopping_ready": false, "redact_fields_when_unpaid": [] }
         },
         "feed:custom:verified_ready": {
           "enabled": true,
-          "access_mode": "subscriber_or_l402",
+          "access_mode": "app_or_l402",
           "price_sats": 15,
-          "allowed_tiers": ["pro", "enterprise"],
           "query_filter": { "query": "", "category": "", "product_format": "" },
           "delivery": { "free_max_limit": 5, "paid_max_limit": 100, "min_wot_score": 0.15, "require_shopping_ready": true, "redact_fields_when_unpaid": ["merchant_wot_score", "brainstorm_tags"] }
         },
-        "subscription:pro": { "enabled": true, "access_mode": "l402_per_call", "price_sats": 21000, "allowed_tiers": [] },
-        "placement:boost": { "enabled": false, "access_mode": "l402_per_call", "price_sats": 1000, "allowed_tiers": ["pro", "enterprise"] }
+        "subscription:craftsman": { "enabled": true, "access_mode": "l402_per_call", "price_sats": 4200 },
+        "subscription:artisan": { "enabled": true, "access_mode": "l402_per_call", "price_sats": 11111 },
+        "subscription:guildmaster": { "enabled": true, "access_mode": "l402_per_call", "price_sats": 21000 },
+        "subscription:patron": { "enabled": true, "access_mode": "l402_per_call", "price_sats": 42000 },
+        "placement:boost": { "enabled": false, "access_mode": "l402_per_call", "price_sats": 1000, "allowed_tiers": ["artisan", "patron"] }
       },
       "placement": {
         "prioritize_shopping_ready": true,

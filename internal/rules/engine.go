@@ -19,7 +19,7 @@ import (
 // AccessMode governs how a feed, API endpoint, or ContextVM tool is gated:
 //   - "public":             accessible without payment or subscription
 //   - "nip98_free":         free, requires authenticated NIP-98 / Nostr pubkey
-//   - "subscriber_or_l402": free for active entitled subscribers; per-call L402 / CEP-8 invoice otherwise
+//   - "subscriber_or_l402": user purchases only. Legacy feed rules load as app_or_l402
 //   - "l402_per_call":      always requires per-call L402 / CEP-8 Lightning settlement
 //   - "subscriber_only":    restricted strictly to active entitled subscribers
 type AccessMode string
@@ -33,6 +33,9 @@ const (
 )
 
 type TierSpec struct {
+	OpenMarketCap            int      `json:"open_market_cap"`
+	MerchantsPerMarketCap    int      `json:"merchants_per_market_cap"`
+	CommercialHostingAllowed bool     `json:"commercial_hosting_allowed"`
 	DisplayName              string   `json:"display_name"`
 	PriceSats                int64    `json:"price_sats"`
 	DurationDays             int      `json:"duration_days"`
@@ -113,22 +116,22 @@ func NewEngine(cfg *config.Config) *Engine {
 }
 
 func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
-	freeCap := 25
-	proCap := 250
-	proPrice := int64(21000)
+	freeCap := config.DefaultJourneymanListingCap
+	artisanCap := config.DefaultArtisanListingCap
+	artisanPrice := int64(config.DefaultArtisanPriceSats)
 	firehosePrice := int64(25)
 	wotPrice := int64(10)
 	minWoT := 0.02
 
 	if cfg != nil {
-		if cfg.FreeTierListingCap > 0 {
-			freeCap = cfg.FreeTierListingCap
+		if cfg.JourneymanTierListingCap > 0 {
+			freeCap = cfg.JourneymanTierListingCap
 		}
-		if cfg.ProTierListingCap > 0 {
-			proCap = cfg.ProTierListingCap
+		if cfg.ArtisanTierListingCap > 0 {
+			artisanCap = cfg.ArtisanTierListingCap
 		}
-		if cfg.ProTierPriceSats > 0 {
-			proPrice = cfg.ProTierPriceSats
+		if cfg.ArtisanTierPriceSats > 0 {
+			artisanPrice = cfg.ArtisanTierPriceSats
 		}
 		if cfg.FirehoseQueryPriceSats > 0 {
 			firehosePrice = cfg.FirehoseQueryPriceSats
@@ -141,79 +144,94 @@ func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
 		}
 	}
 
-	return MonetizationRuleset{
+	rs := MonetizationRuleset{
 		RulesetID:   "ace-default-v1",
 		Version:     1,
 		Description: "Default ACE Relay monetization, subscriber entitlement, and placement ruleset",
 		Tiers: map[string]TierSpec{
-			"free": {
-				DisplayName:              "Free Tier",
+			"journeyman": {
+				DisplayName:              "Journeyman",
 				PriceSats:                0,
 				DurationDays:             0,
 				ActiveListingCap:         freeCap,
 				PlacementBoostMultiplier: 1.0,
-				EntitledCapabilities:     []string{"feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following"},
+				EntitledCapabilities:     []string{},
 			},
-			"pro": {
-				DisplayName:              "Pro Subscriber",
-				PriceSats:                proPrice,
+			"craftsman": {
+				DisplayName:              "Craftsman",
+				PriceSats:                4200,
 				DurationDays:             30,
-				ActiveListingCap:         proCap,
+				ActiveListingCap:         69,
+				PlacementBoostMultiplier: 1.0,
+				EntitledCapabilities:     []string{"wot:personal"},
+			},
+			"artisan": {
+				OpenMarketCap:            1,
+				MerchantsPerMarketCap:    25,
+				DisplayName:              "Artisan",
+				PriceSats:                artisanPrice,
+				DurationDays:             30,
+				ActiveListingCap:         artisanCap,
 				PlacementBoostMultiplier: 1.15,
-				EntitledCapabilities:     []string{"feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following", "feed:firehose", "wot:export", "feed:custom:verified_ready"},
+				EntitledCapabilities:     []string{"wot:personal"},
 			},
-			"enterprise": {
-				DisplayName:              "Enterprise Subscriber",
-				PriceSats:                100000,
+			"guildmaster": {
+				OpenMarketCap:            2,
+				MerchantsPerMarketCap:    100,
+				CommercialHostingAllowed: true,
+				DisplayName:              "Guildmaster",
+				PriceSats:                21000,
 				DurationDays:             30,
-				ActiveListingCap:         5000,
+				ActiveListingCap:         690,
+				PlacementBoostMultiplier: 1.0,
+				EntitledCapabilities:     []string{"wot:personal"},
+			},
+			"patron": {
+				OpenMarketCap:            3,
+				MerchantsPerMarketCap:    250,
+				CommercialHostingAllowed: true,
+				DisplayName:              "Patron",
+				PriceSats:                42000,
+				DurationDays:             30,
+				ActiveListingCap:         config.DefaultPatronListingCap,
 				PlacementBoostMultiplier: 1.25,
-				EntitledCapabilities:     []string{"*"},
+				EntitledCapabilities:     []string{"wot:personal"},
 			},
 		},
 		Capabilities: map[string]CapabilityPolicy{
 			"event:host": {
 				Enabled: true, AccessMode: AccessSubscriberOnly,
-				AllowedTiers: []string{"pro", "enterprise"},
+				AllowedTiers: []string{"artisan", "guildmaster", "patron"},
 			},
 			"feed:favorites": {
-				Enabled:      true,
-				AccessMode:   AccessPublic,
-				PriceSats:    0,
-				AllowedTiers: []string{"free", "pro", "enterprise"},
-				Delivery:     DeliverySpec{FreeMaxLimit: 48, PaidMaxLimit: 100, MinWoTScore: minWoT},
+				Enabled:    true,
+				AccessMode: AccessPublic,
+				PriceSats:  0,
+				Delivery:   DeliverySpec{FreeMaxLimit: 48, PaidMaxLimit: 100, MinWoTScore: minWoT},
 			},
 			"feed:search": {
-				Enabled:      true,
-				AccessMode:   AccessPublic,
-				PriceSats:    0,
-				AllowedTiers: []string{"free", "pro", "enterprise"},
-				Delivery:     DeliverySpec{FreeMaxLimit: 100, PaidMaxLimit: 250, MinWoTScore: minWoT},
+				Enabled:    true,
+				AccessMode: AccessPublic,
+				PriceSats:  0,
+				Delivery:   DeliverySpec{FreeMaxLimit: 100, PaidMaxLimit: 250, MinWoTScore: minWoT},
 			},
 			"feed:firehose": {
-				Enabled:      true,
-				AccessMode:   AccessSubscriberOrL402,
-				PriceSats:    firehosePrice,
-				AllowedTiers: []string{"pro", "enterprise"},
-				Delivery:     DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 250, MinWoTScore: minWoT},
+				Enabled:    true,
+				AccessMode: AccessAppOrL402,
+				PriceSats:  firehosePrice,
+				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 250, MinWoTScore: minWoT},
 			},
 			"wot:export": {
-				Enabled:      true,
-				AccessMode:   AccessSubscriberOrL402,
-				PriceSats:    wotPrice,
-				AllowedTiers: []string{"pro", "enterprise"},
-				Delivery:     DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 500, MinWoTScore: minWoT},
-			},
-			"subscription:pro": {
 				Enabled:    true,
-				AccessMode: AccessL402PerCall,
-				PriceSats:  proPrice,
+				AccessMode: AccessAppOrL402,
+				PriceSats:  wotPrice,
+				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 500, MinWoTScore: minWoT},
 			},
 			"placement:boost": {
 				Enabled:      false,
 				AccessMode:   AccessL402PerCall,
 				PriceSats:    1000,
-				AllowedTiers: []string{"pro", "enterprise"},
+				AllowedTiers: []string{"artisan", "patron"},
 			},
 		},
 		Placement: PlacementPolicy{
@@ -231,6 +249,14 @@ func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
 			},
 		},
 	}
+	for id, tier := range rs.Tiers {
+		if tier.PriceSats > 0 {
+			rs.Capabilities["subscription:"+id] = CapabilityPolicy{
+				Enabled: true, AccessMode: AccessL402PerCall, PriceSats: tier.PriceSats,
+			}
+		}
+	}
+	return rs
 }
 
 func (e *Engine) LoadFromFile(path string) error {
@@ -255,6 +281,7 @@ func (e *Engine) LoadFromJSON(raw []byte, source string) error {
 	if parsed.Capabilities == nil {
 		parsed.Capabilities = map[string]CapabilityPolicy{}
 	}
+	separateApplicationAccess(&parsed)
 	if parsed.Placement.PromotedSlots.DisclosureLabel == "" {
 		parsed.Placement.PromotedSlots.DisclosureLabel = "promoted"
 	}
@@ -338,6 +365,9 @@ func (e *Engine) Placement() PlacementPolicy {
 // IsSubscriberEntitled checks whether `pubkey` holds an active unexpired subscription in
 // `public.subscriber_entitlements` (or `public.profiles`) granting access to `capabilityKey`.
 func (e *Engine) IsSubscriberEntitled(ctx context.Context, db *pgxpool.Pool, pubkey string, capabilityKey string) (bool, string) {
+	if IsApplicationCapability(capabilityKey) {
+		return false, ""
+	}
 	pubkey = strings.ToLower(strings.TrimSpace(pubkey))
 	if db == nil || !nostr.IsValid32ByteHex(pubkey) {
 		return false, ""
@@ -375,7 +405,7 @@ func (e *Engine) IsSubscriberEntitled(ctx context.Context, db *pgxpool.Pool, pub
 		SELECT subscription_tier, subscription_expires_at
 		FROM public.profiles
 		WHERE pubkey = $1 AND policy_status = 'allowed'`, pubkey).Scan(&profTier, &profExp); err == nil {
-		if profTier != "" && profTier != "free" && (profExp == nil || time.Now().Before(*profExp)) {
+		if profTier != "" && profTier != "journeyman" && (profExp == nil || time.Now().Before(*profExp)) {
 			if e.tierOrCapsGrant(profTier, nil, capabilityKey, capPol, hasCap) {
 				return true, profTier
 			}
@@ -386,6 +416,9 @@ func (e *Engine) IsSubscriberEntitled(ctx context.Context, db *pgxpool.Pool, pub
 }
 
 func (e *Engine) tierOrCapsGrant(tier string, rowCaps []string, capabilityKey string, capPol CapabilityPolicy, hasCap bool) bool {
+	if IsApplicationCapability(capabilityKey) {
+		return false
+	}
 	if slices.Contains(rowCaps, "*") || slices.Contains(rowCaps, capabilityKey) {
 		return true
 	}
@@ -411,14 +444,8 @@ func (e *Engine) GrantSubscriptionEntitlement(
 	paymentHash string,
 ) (TierSpec, error) {
 	tierSpec, ok := e.Tier(tierName)
-	if !ok {
-		tierSpec = TierSpec{
-			DisplayName:              tierName,
-			DurationDays:             30,
-			ActiveListingCap:         250,
-			PlacementBoostMultiplier: 1.0,
-			EntitledCapabilities:     []string{"feed:firehose", "wot:export"},
-		}
+	if !ok || tierSpec.PriceSats <= 0 {
+		return TierSpec{}, fmt.Errorf("unknown or non-purchasable tier %q", tierName)
 	}
 	if tierSpec.DurationDays <= 0 {
 		tierSpec.DurationDays = 30
@@ -437,9 +464,9 @@ func (e *Engine) GrantSubscriptionEntitlement(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	freeCap := 25
-	if e.cfg != nil && e.cfg.FreeTierListingCap > 0 {
-		freeCap = e.cfg.FreeTierListingCap
+	freeCap := config.DefaultJourneymanListingCap
+	if e.cfg != nil && e.cfg.JourneymanTierListingCap > 0 {
+		freeCap = e.cfg.JourneymanTierListingCap
 	}
 
 	// Ensure profile row exists and promote buyer -> merchant (preserving admin).

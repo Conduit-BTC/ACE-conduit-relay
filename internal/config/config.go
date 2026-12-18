@@ -3,11 +3,21 @@ package config
 import (
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/nip19"
 	"github.com/joho/godotenv"
+)
+
+const (
+	DefaultJourneymanListingCap = 21
+	DefaultArtisanListingCap    = 210
+	DefaultPatronListingCap     = 1200
+	DefaultArtisanPriceSats     = 11111
 )
 
 type Config struct {
@@ -20,6 +30,7 @@ type Config struct {
 	RelayPrivkey                 string
 	AllowedAppOrigins            []string
 	ConduitAppAPIKeys            map[string]struct{}
+	FeedAppPubkeys               []string
 	DatabaseURL                  string
 	DBPoolMode                   string
 	DBMaxConns                   int32
@@ -52,9 +63,9 @@ type Config struct {
 	ContextVMRateLimitPerMin     int
 	MaxPendingChallengesPerActor int
 	BlockedKeywords              []string
-	FreeTierListingCap           int
-	ProTierListingCap            int
-	ProTierPriceSats             int64
+	JourneymanTierListingCap     int
+	ArtisanTierListingCap        int
+	ArtisanTierPriceSats         int64
 	FirehoseQueryPriceSats       int64
 	WoTExportPriceSats           int64
 	LightningProvider            string
@@ -136,6 +147,7 @@ func Load() *Config {
 		RelayPrivkey:                 strings.ToLower(getEnv("RELAY_PRIVKEY", "")),
 		AllowedAppOrigins:            splitCSV(getEnv("ALLOWED_APP_ORIGINS", "*")),
 		ConduitAppAPIKeys:            apiKeySet,
+		FeedAppPubkeys:               feedAppKeys(getEnv("CONDUIT_FEED_APP_PUBKEYS", "")),
 		DatabaseURL:                  getEnv("DATABASE_URL", ""),
 		DBPoolMode:                   strings.ToLower(getEnv("DB_POOL_MODE", "transaction")),
 		DBMaxConns:                   int32(getEnvInt("DB_MAX_CONNS", 25)),
@@ -168,9 +180,9 @@ func Load() *Config {
 		ContextVMRateLimitPerMin:     getEnvInt("CONTEXTVM_RATE_LIMIT_PER_MIN", 20),
 		MaxPendingChallengesPerActor: getEnvInt("MAX_PENDING_CHALLENGES_PER_ACTOR", 5),
 		BlockedKeywords:              blocked,
-		FreeTierListingCap:           getEnvInt("FREE_TIER_LISTING_CAP", 25),
-		ProTierListingCap:            getEnvInt("PRO_TIER_LISTING_CAP", 250),
-		ProTierPriceSats:             int64(getEnvInt("PRO_TIER_PRICE_SATS", 21000)),
+		JourneymanTierListingCap:     getEnvInt("JOURNEYMAN_TIER_LISTING_CAP", DefaultJourneymanListingCap),
+		ArtisanTierListingCap:        getEnvInt("ARTISAN_TIER_LISTING_CAP", DefaultArtisanListingCap),
+		ArtisanTierPriceSats:         int64(getEnvInt("ARTISAN_TIER_PRICE_SATS", DefaultArtisanPriceSats)),
 		FirehoseQueryPriceSats:       int64(getEnvInt("FIREHOSE_QUERY_PRICE_SATS", 25)),
 		WoTExportPriceSats:           int64(getEnvInt("WOT_EXPORT_PRICE_SATS", 10)),
 		LightningProvider:            strings.ToLower(getEnv("LIGHTNING_PROVIDER", "lnbits")),
@@ -253,4 +265,26 @@ func splitLowerCSV(s string) []string {
 		raw[i] = strings.ToLower(raw[i])
 	}
 	return raw
+}
+
+// IsFeedApp accepts only a key already authenticated by the transport.
+func (c *Config) IsFeedApp(verifiedKey string) bool {
+	return c != nil && len(verifiedKey) == 64 && slices.Contains(c.FeedAppPubkeys, verifiedKey)
+}
+
+func feedAppKeys(raw string) []string {
+	var keys []string
+	for _, key := range splitCSV(strings.ToLower(raw)) {
+		if nostr.IsValid32ByteHex(key) {
+			keys = append(keys, key)
+			continue
+		}
+		if strings.HasPrefix(key, "npub1") {
+			_, v, err := nip19.Decode(key)
+			if pk, ok := v.(nostr.PubKey); err == nil && ok {
+				keys = append(keys, pk.Hex())
+			}
+		}
+	}
+	return keys
 }

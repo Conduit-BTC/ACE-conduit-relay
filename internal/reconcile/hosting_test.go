@@ -23,7 +23,7 @@ func TestMarketAdmissionFailsClosed(t *testing.T) {
 	}
 	engine := rules.NewEngine(&config.Config{})
 	r := NewReconciler(&config.Config{}, nil, engine)
-	for _, pol := range []string{`{}`, `{"enabled":false,"access_mode":"subscriber_only","allowed_tiers":["pro"]}`, `{"enabled":true,"access_mode":"public","allowed_tiers":["pro"]}`, `{"enabled":true,"access_mode":"subscriber_only"}`} {
+	for _, pol := range []string{`{}`, `{"enabled":false,"access_mode":"subscriber_only","allowed_tiers":["artisan"]}`, `{"enabled":true,"access_mode":"public","allowed_tiers":["artisan"]}`, `{"enabled":true,"access_mode":"subscriber_only"}`} {
 		if err := engine.LoadFromJSON([]byte(`{"capabilities":{"event:host":`+pol+`}}`), "test"); err != nil {
 			t.Fatal(err)
 		}
