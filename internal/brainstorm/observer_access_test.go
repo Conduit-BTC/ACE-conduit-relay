@@ -73,13 +73,11 @@ func TestPersonalSearchPostgres(t *testing.T) {
 	}
 	deny := func() { t.Helper(); search(friend, "", ErrObserverDenied) }
 	search("me", "", ErrObserverDenied)
-	exec(`INSERT INTO public.subscriber_entitlements(pubkey,tier,source,expires_at)
-    VALUES ($1,'artisan','l402',now()+interval '1 day')`, me)
+	exec(`INSERT INTO public.subscriber_entitlements(pubkey,tier,source,active_listing_cap,expires_at)
+    VALUES ($1,'patron','l402',1200,now()+interval '1 day')`, me)
+	search("me", "", ErrObserverDenied)
+	exec("UPDATE public.subscriber_entitlements SET tier='unrecognized', entitled_capabilities=ARRAY['wot:personal'] WHERE pubkey=$1", me)
 	search("me", "cache_fresh", nil)
-	for _, tier := range []string{"craftsman", "guildmaster", "patron"} {
-		exec("UPDATE public.subscriber_entitlements SET tier=$2 WHERE pubkey=$1", me, tier)
-		search("me", "cache_fresh", nil)
-	}
 	deny()
 	follow := func(sk nostr.SecretKey, peer string, ts nostr.Timestamp) {
 		t.Helper()
@@ -100,7 +98,7 @@ func TestPersonalSearchPostgres(t *testing.T) {
 	// Model a bundled Explorer grant with basic merchant limits, independently
 	// of how the managed account service provisions that row.
 	exec(`INSERT INTO public.subscriber_entitlements(pubkey,tier,source,expires_at,active_listing_cap,entitled_capabilities)
-    VALUES ($1,'journeyman','contextvm_cep8',now()+interval '1 day',21,ARRAY['wot:personal'])`, friend)
+    VALUES ($1,'explorer','turnkey_account',now()+interval '1 day',21,ARRAY['wot:personal'])`, friend)
 	search(friend, "cache_fresh", nil)
 	follow(a, "", 2)
 	deny()
@@ -113,7 +111,7 @@ func TestPersonalSearchPostgres(t *testing.T) {
 	exec("UPDATE public.subscriber_entitlements SET expires_at=now() WHERE pubkey=$1", friend)
 	deny()
 	exec("UPDATE public.subscriber_entitlements SET expires_at=now()+interval '1 day',source='promo' WHERE pubkey=$1", friend)
-	deny()
+	search(friend, "cache_stale_fallback", nil)
 	exec("UPDATE public.subscriber_entitlements SET source='l402' WHERE pubkey=$1", friend)
 	search(friend, "cache_stale_fallback", nil)
 	exec("UPDATE public.subscriber_entitlements SET status='revoked' WHERE pubkey=$1", me)

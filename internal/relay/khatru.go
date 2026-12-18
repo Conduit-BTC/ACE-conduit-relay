@@ -112,7 +112,7 @@ func NewKhatruRelay(
 			}
 			if ev.Kind == domain.KindEventMarket {
 				if store == nil || store.reconciler.CheckMarketHost(ctx, ev) != nil {
-					return true, "blocked: check event:host grant, open markets, merchant count and fees"
+					return true, "blocked: check hosting permission, open markets, merchant count and fees"
 				}
 			}
 			return false, ""

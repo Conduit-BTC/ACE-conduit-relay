@@ -41,7 +41,7 @@ func (r *Reconciler) ReconcileProfile(ctx context.Context, ev nostr.Event, _ str
 			merchant_categories, service_areas, declared_service_areas, supported_fulfillment,
 			return_policy, cancellation_policy, fulfillment_terms, opening_hours,
 			has_complete_profile, has_valid_lud16, readiness_score,
-			policy_status, policy_reason, active_listing_cap,
+			policy_status, policy_reason,
 			kind0_created_at, raw_kind0_event
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7, $8,
@@ -49,8 +49,8 @@ func (r *Reconciler) ReconcileProfile(ctx context.Context, ev nostr.Event, _ str
 			$13, $14, $14, $15,
 			$16, $17, $18, $19,
 			$20, $21, $22,
-			$23, $24, $25,
-			$26, $27
+			$23, $24,
+			$25, $26
 		)
 		ON CONFLICT (pubkey) DO UPDATE SET
 			npub = EXCLUDED.npub,
@@ -84,7 +84,7 @@ func (r *Reconciler) ReconcileProfile(ctx context.Context, ev nostr.Event, _ str
 		nonNilSlice(p.MerchantCategories), nonNilSlice(p.ServiceAreas), nonNilSlice(p.SupportedFulfillment),
 		p.ReturnPolicy, p.CancellationPolicy, p.FulfillmentTerms, hoursJSON,
 		p.HasCompleteProfile, p.HasValidLUD16, readiness,
-		policyStatus, policyReason, r.cfg.JourneymanTierListingCap,
+		policyStatus, policyReason,
 		p.CreatedAt, rawJSON,
 	)
 	if err != nil {
@@ -177,8 +177,8 @@ func (r *Reconciler) ReconcileWoTAssertion(ctx context.Context, ev nostr.Event, 
 			INSERT INTO public.profiles (
 				pubkey, wot_observer_pubkey, wot_score, wot_rank,
 				wot_followers_count, wot_muter_count, wot_reports_count,
-				wot_zap_sats_recd, wot_source_relay, wot_updated_at, active_listing_cap
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), $10)
+				wot_zap_sats_recd, wot_source_relay, wot_updated_at
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
 			ON CONFLICT (pubkey) DO UPDATE SET
 				wot_observer_pubkey = EXCLUDED.wot_observer_pubkey,
 				wot_score = EXCLUDED.wot_score,
@@ -191,7 +191,7 @@ func (r *Reconciler) ReconcileWoTAssertion(ctx context.Context, ev nostr.Event, 
 				wot_updated_at = NOW()`,
 			a.SubjectPubkey, a.ObserverPubkey, winScore, winRank,
 			winFollowers, winMuters, winReports, winZaps,
-			winRelay, r.cfg.JourneymanTierListingCap,
+			winRelay,
 		); err != nil {
 			return err
 		}
