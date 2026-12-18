@@ -249,7 +249,7 @@ func TestRelayTierQuotes(t *testing.T) {
 		L402InvoiceTTL: time.Minute, PaymentRateLimitPerMin: 120, HTTPRateLimitPerMin: 120,
 		MonetizationRulesPath: "../../config/monetization_rules.json"}
 	router := NewRouter(Dependencies{Cfg: cfg, Rules: rules.NewEngine(cfg), L402: payments.NewL402Service(cfg, nil, &stubRouterLightning{})})
-	for tier, sats := range map[string]int{"craftsman": 4200, "artisan": 11111, "guildmaster": 21000, "patron": 42000, "journeyman": 0, "explorer": 0, "pioneer": 0, "renaissance": 0} {
+	for tier, sats := range map[string]int{"craftsman": 4200, "artisan": 11111, "guildmaster": 21000, "patron": 42000, "journeyman": 0, "explorer": 0, "pioneer": 0, "pioneer_plus": 0, "renaissance": 0} {
 		body, _ := json.Marshal(map[string]string{"tier": tier, "pubkey": nostr.Generate().Public().Hex()})
 		res := httptest.NewRecorder()
 		router.ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/api/v1/subscriptions/upgrade", bytes.NewReader(body)))

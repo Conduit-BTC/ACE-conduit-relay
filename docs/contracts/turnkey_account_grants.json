@@ -55,14 +55,33 @@
           "commercial_hosting_allowed": false,
           "placement_boost": 1
         }
-      ],
-      "add_ons": [
+      ]
+    },
+    "pioneer_plus": {
+      "grants": [
         {
-          "id": "pioneer_store_capacity",
+          "role": "owner",
+          "count": 1,
+          "active_listing_cap": 21,
+          "entitled_capabilities": [
+            "wot:personal"
+          ],
+          "open_market_cap": 0,
+          "merchants_per_market_cap": 0,
+          "commercial_hosting_allowed": false,
+          "placement_boost": 1
+        },
+        {
           "role": "store",
-          "max_quantity": 1,
-          "additional_active_listings": 210,
-          "resulting_active_listing_cap": 420
+          "count": 1,
+          "active_listing_cap": 420,
+          "entitled_capabilities": [
+            "wot:personal"
+          ],
+          "open_market_cap": 1,
+          "merchants_per_market_cap": 25,
+          "commercial_hosting_allowed": false,
+          "placement_boost": 1
         }
       ]
     },
