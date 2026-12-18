@@ -27,12 +27,17 @@ func TestSearchObserverResponse(t *testing.T) {
 	if res := search("observer=" + personal + "&q=observer:" + root); res.Code != http.StatusBadRequest {
 		t.Fatalf("conflicting observers: %d", res.Code)
 	}
-	res := search("observer=" + personal)
+	for _, query := range []string{"observer=" + personal, "q=tea+observer:" + personal, "q=observer:me"} {
+		if res := search(query); res.Code != http.StatusUnauthorized {
+			t.Fatalf("anonymous %s: %d", query, res.Code)
+		}
+	}
+	res := search("observer=" + root)
 	var result map[string]any
 	if err := json.Unmarshal(res.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
-	if res.Code != http.StatusOK || result["observer_pubkey"] != root || result["requested_observer_pubkey"] != personal || result["observer_fallback"] != true {
-		t.Fatalf("misleading fallback response: %s", res.Body.String())
+	if res.Code != http.StatusOK || result["observer_pubkey"] != root || result["observer_fallback"] == true {
+		t.Fatalf("unexpected default response: %s", res.Body.String())
 	}
 }

@@ -273,6 +273,33 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 		t.Fatalf("expected JP shopper favorites feed to exclude US/CA-only physical stoneware-mug")
 	}
 
+	personalSearch := func(observer string, want int) {
+		t.Helper()
+		url := ts.URL + "/api/v1/feeds/search?scope=merchants&q=tea&observer=" + observer
+		proof := nostr.Event{Kind: domain.KindNIP98HTTPAuth, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"u", url}, {"method", "GET"}}}
+		if err := proof.Sign(merchSK); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(proof)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Nostr "+base64.StdEncoding.EncodeToString(raw))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("personal search: got %d want %d", resp.StatusCode, want)
+		}
+	}
+	personalSearch(merchPK.Hex(), http.StatusForbidden)
+
 	// 5. NIP-98 Merchant Telemetry + L402 Subscription Upgrade + Replay Prevention
 	telemURL := ts.URL + "/api/v1/merchant/me/telemetry"
 	nip98Ev := nostr.Event{
@@ -329,6 +356,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 		t.Fatalf("expected 200 OK on L402 subscription upgrade, got %v %v", paidResp, err)
 	}
 	paidResp.Body.Close()
+	personalSearch("me", http.StatusOK)
 
 	// Replay the exact same L402 token -> MUST fail with 401!
 	replayReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/subscriptions/upgrade", bytes.NewReader(upBody))

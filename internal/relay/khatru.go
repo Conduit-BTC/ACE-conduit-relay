@@ -208,20 +208,13 @@ func NewKhatruRelay(
 		if strings.TrimSpace(filter.Search) != "" && bs != nil {
 			return func(yield func(nostr.Event) bool) {
 				q := security.SanitizeSearchQuery(filter.Search, 256)
-				terms := strings.Fields(q)
-				for i, term := range terms {
-					if strings.EqualFold(term, "observer:me") {
-						authedPK, ok := khatru.GetAuthed(ctx)
-						if !cfg.NIP42AuthEnabled || !ok {
-							return
-						}
-						terms[i] = "observer:" + authedPK.Hex()
-					}
+				var caller string
+				if pk, ok := khatru.GetAuthed(ctx); cfg.NIP42AuthEnabled && ok {
+					caller = pk.Hex()
 				}
-
-				res, err := bs.Search(ctx, brainstorm.SearchRequest{
+				res, err := bs.SearchAs(ctx, caller, brainstorm.SearchRequest{
 					Scope:  "ws_nip50",
-					Query:  strings.Join(terms, " "),
+					Query:  q,
 					MinWoT: cfg.MinDiscoverWoT,
 					Limit:  min(max(filter.Limit, 1), 100),
 				})

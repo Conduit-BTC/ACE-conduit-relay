@@ -1791,9 +1791,22 @@ func (s *Service) hydrateMissingWoTAuthors(ctx context.Context, candidates []str
 // Search executes the 4-tier resilient search pipeline:
 // 1. Fresh Supabase Brainstorm Cache -> 2. Live Brainstorm NIP-50 Query -> 3. Stale Brainstorm Cache -> 4. Local Postgres FTS + WoT.
 func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult, error) {
-	if err := req.resolveObserver(s.cfg.ConduitRootObserverPubkey); err != nil {
+	return s.SearchAs(ctx, "", req)
+}
+
+// SearchAs accepts a verified caller separately from the cacheable request.
+// All access checks happen before fresh cache, live search or fallback.
+func (s *Service) SearchAs(ctx context.Context, caller string, req SearchRequest) (*SearchResult, error) {
+	if err := req.resolveObserver(s.cfg.ConduitRootObserverPubkey, caller); err != nil {
 		return nil, err
 	}
+	if err := s.authorizeObserver(ctx, caller, req.ObserverPubkey); err != nil {
+		return nil, err
+	}
+	return s.searchResolved(ctx, req)
+}
+
+func (s *Service) searchResolved(ctx context.Context, req SearchRequest) (*SearchResult, error) {
 	personal := req.ObserverPubkey != "" && req.ObserverPubkey != s.cfg.ConduitRootObserverPubkey
 	if req.Limit <= 0 || req.Limit > 100 {
 		req.Limit = 30
