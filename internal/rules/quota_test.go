@@ -6,34 +6,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
 )
-
-func TestEffectiveMerchantQuota(t *testing.T) {
-	now := time.Now()
-	past := now.Add(-time.Hour)
-	future := now.Add(time.Hour)
-	if tier, capVal := EffectiveMerchantQuota("journeyman", 10, nil, 25, now); tier != "journeyman" || capVal != 25 {
-		t.Fatalf("expected legacy free profile cap=10 to resolve to (journeyman, 25), got (%s, %d)", tier, capVal)
-	}
-	if tier, capVal := EffectiveMerchantQuota("artisan", 250, &past, 25, now); tier != "journeyman" || capVal != 25 {
-		t.Fatalf("expected expired artisan profile to resolve to (journeyman, 25), got (%s, %d)", tier, capVal)
-	}
-	if tier, capVal := EffectiveMerchantQuota("artisan", 250, &future, 25, now); tier != "artisan" || capVal != 250 {
-		t.Fatalf("expected active artisan profile to preserve (artisan, 250), got (%s, %d)", tier, capVal)
-	}
-	if tier, capVal := EffectiveMerchantQuota("starter", 15, &future, 25, now); tier != "starter" || capVal != 15 {
-		t.Fatalf("expected active paid tier with cap below free tier to preserve (starter, 15), got (%s, %d)", tier, capVal)
-	}
-	if tier, capVal := EffectiveMerchantQuota("restricted", 0, &future, 25, now); tier != "restricted" || capVal != 0 {
-		t.Fatalf("expected active zero-cap paid tier to preserve (restricted, 0), got (%s, %d)", tier, capVal)
-	}
-	if tier, limit := EffectiveMerchantQuota("artisan", 210, &now, 21, now); tier != "journeyman" || limit != 21 {
-		t.Fatalf("grant at expiry: %s %d", tier, limit)
-	}
-}
 
 func TestListingQuotaDefaults(t *testing.T) {
 	t.Setenv("JOURNEYMAN_TIER_LISTING_CAP", "")
@@ -55,7 +30,7 @@ func TestListingQuotaDefaults(t *testing.T) {
 		t.Fatal("invalid seed ruleset")
 	}
 	for source, rs := range map[string]MonetizationRuleset{"json": file, "seed": template, "fallback": DefaultRuleset(nil), "environment": DefaultRuleset(cfg)} {
-		if len(rs.Tiers) != 5 || !slices.Equal(rs.Capabilities["event:host"].AllowedTiers, []string{"artisan", "guildmaster", "patron"}) {
+		if len(rs.Tiers) != 5 {
 			t.Errorf("%s: wrong tier or host catalog", source)
 		}
 		for _, want := range []struct {

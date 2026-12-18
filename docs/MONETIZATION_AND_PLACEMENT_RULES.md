@@ -1,159 +1,30 @@
-# JSON Monetization, Paid Feeds & Product Placement Ruleset Guide
+# ACE relay permissions and pricing
 
-Because exact commercial policies for paid data feeds, subscriber perks, field redactions, and promoted product placement evolve over time, ACE Relay decouples these business rules into a declarative JSON ruleset:
+ACE applies one set of permissions to each signing public key. The relay sells direct service through L402 and ContextVM. Conduit Account Management assigns managed grants. Each issuer provides all values to [the same atomic write](SUPABASE_SECURITY_AND_OPS.md#one-current-grant-per-public-key). A change of issuer replaces the row. Neither plan labels nor sources select privileges.
 
-* **Default File**: `config/monetization_rules.json` (set via `MONETIZATION_RULES_PATH` in `.env`)
-* **Live Supabase Override**: `public.monetization_rulesets` (`is_active = TRUE`, polled automatically every 60 seconds when `MONETIZATION_LOAD_FROM_DB=true`)
-* **Public Inspection Endpoint**: `GET /api/v1/payments/ruleset` (and summarized in `GET /api/v1/payments/discovery`)
+These rules apply to ACE services, storage and publishing. A subscription has no authority over a Nostr key or events elsewhere. On expiry, ACE reverts to baseline permissions. Existing events remain valid and this change performs no deletion. Retention, transfer timing, credits and other subscription lifecycle decisions are separate.
 
-## Active listing quotas
+## Direct checkout
 
-| Self-hosted plan | Tier ID | Sats per 30 days | Active records per pubkey |
-| --- | --- | ---: | ---: |
-| Journeyman | `journeyman` | Free | 21 |
-| Craftsman | `craftsman` | 4,200 | 69 |
-| Artisan | `artisan` | 11,111 | 210 |
-| Guildmaster | `guildmaster` | 21,000 | 690 |
-| Patron | `patron` | 42,000 | 1,200 |
+The [relay ruleset](../config/monetization_rules.json) contains direct prices, delivery rules and placement settings. Set `MONETIZATION_RULES_PATH` for a different file. If `MONETIZATION_LOAD_FROM_DB=true`, ACE checks `public.monetization_rulesets` for an active override every 60 seconds. Inspect `GET /api/v1/payments/ruleset` or `GET /api/v1/payments/discovery`. A ruleset change affects subsequent purchases. Catalog lookups never reconstruct an issued grant.
 
-REST and ContextVM sell one grant per signing key. Both default to Artisan
-when the buyer omits the tier. Send the tier ID explicitly for every purchase.
-All four paid tiers include personal WoT. A user subscription never covers
-a third party's feed invoice. Self-hosted capacity add-ons are deferred.
+| Direct plan | Sats per 30 days | Active listings | Open markets | Merchants per market | Organizer fees | Personal WoT |
+|---|---:|---:|---:|---:|---|---|
+| Journeyman | Free | 21 | 0 | 0 | No | No |
+| Craftsman | 4,200 | 69 | 0 | 0 | No | Yes |
+| Artisan | 11,111 | 210 | 1 | 25 | No | Yes |
+| Guildmaster | 21,000 | 690 | 2 | 100 | Yes | Yes |
+| Patron | 42,000 | 1,200 | 3 | 250 | Yes | Yes |
 
-Each active kind `30402` address counts once across direct publishes and imports from any relay. A parent and four variations use five slots. Editing or replaying the same active address uses no additional slot. Draft, hidden and sold records use none. Deletion frees a slot. Reactivation requires an available slot.
+## Listing admission
 
-Free and expired accounts use `JOURNEYMAN_TIER_LISTING_CAP`. New paid grants take their cap from the selected ruleset. ACE uses the cap on the grant for each store. If a merchant is over the limit, ACE keeps their records and permits updates or removals, but blocks additions until usage drops below the limit.
+The baseline is 21 active kind 30402 records. An active grant supplies `active_listing_cap`, including an explicit zero. Each distinct author and `d` tag counts once regardless of originating relay. Parents and individual variations each use one slot. Replays and edits of active records do not consume more. Hiding or deleting frees a slot. Reactivation needs space. ACE serializes the count and write per key.
 
-Check deployment overrides and any active Supabase ruleset before rollout. Apply the profile migration and load the complete five-tier catalog before enabling purchases. Seeding skips existing rows. Replace any active override with the reviewed tier IDs, subscription prices and hosting policy. Check `ARTISAN_TIER_PRICE_SATS` and verify discovery against both purchase paths.
+## Personal search
 
----
+Shared Conduit discovery is free. Require an authenticated key with `wot:personal` for personal search. For a friend's perspective, both keys need that permission and must currently follow one another via kind 3. Check before using even a cached result.
 
-## Managed grants
-
-Conduit Account Management issues one active, dated `turnkey_account` row per
-covered key after the grant-source migration. Always write the exact
-`active_listing_cap` and `wot:personal` capability. ACE uses the stored cap
-for a paid store even when it differs from the direct purchase default.
-
-| Covered key | ACE tier | Stored cap | Open markets |
-| --- | --- | ---: | ---: |
-| Owner or one of two assigned Renaissance team members | `journeyman` with explicit paid WoT | 21 | 0 |
-| Explorer store | `craftsman` | 42 | 0 |
-| Pioneer store | `artisan` | 210 or 420 with one top-up | 1 |
-| Each of three Renaissance stores | `guildmaster` | 690 | 2 |
-
-Management-only keys get no grant from the account. Only the signing store
-consumes hosting and listing capacity. Update the Pioneer store's cap in
-place. Two 210 grants do not add. Personal keys retain the baseline listing
-limit and need an active paid row to unlock personal discovery. The free
-tier name alone confers no paid benefits. Conduit handles team membership,
-USD billing, service identities and wallets outside the relay. Direct
-purchases never include the managed store top-up.
-
-## 1. JSON Ruleset Structure (`config/monetization_rules.json`)
-
-```json
-{
-  "ruleset_id": "ace-default-v1",
-  "version": 1,
-  "tiers": {
-    "journeyman": {
-      "display_name": "Journeyman",
-      "price_sats": 0,
-      "duration_days": 0,
-      "active_listing_cap": 21,
-      "open_market_cap": 0,
-      "merchants_per_market_cap": 0,
-      "commercial_hosting_allowed": false,
-      "placement_boost_multiplier": 1.0,
-      "entitled_capabilities": []
-    },
-    "craftsman": {
-      "display_name": "Craftsman",
-      "price_sats": 4200,
-      "duration_days": 30,
-      "active_listing_cap": 69,
-      "open_market_cap": 0,
-      "merchants_per_market_cap": 0,
-      "commercial_hosting_allowed": false,
-      "placement_boost_multiplier": 1.0,
-      "entitled_capabilities": ["wot:personal"]
-    },
-    "artisan": {
-      "display_name": "Artisan",
-      "price_sats": 11111,
-      "duration_days": 30,
-      "active_listing_cap": 210,
-      "open_market_cap": 1,
-      "merchants_per_market_cap": 25,
-      "commercial_hosting_allowed": false,
-      "placement_boost_multiplier": 1.15,
-      "entitled_capabilities": ["wot:personal"]
-    },
-    "guildmaster": {
-      "display_name": "Guildmaster",
-      "price_sats": 21000,
-      "duration_days": 30,
-      "active_listing_cap": 690,
-      "open_market_cap": 2,
-      "merchants_per_market_cap": 100,
-      "commercial_hosting_allowed": true,
-      "placement_boost_multiplier": 1.0,
-      "entitled_capabilities": ["wot:personal"]
-    },
-    "patron": {
-      "display_name": "Patron",
-      "price_sats": 42000,
-      "duration_days": 30,
-      "active_listing_cap": 1200,
-      "open_market_cap": 3,
-      "merchants_per_market_cap": 250,
-      "commercial_hosting_allowed": true,
-      "placement_boost_multiplier": 1.25,
-      "entitled_capabilities": ["wot:personal"]
-    }
-  },
-  "capabilities": {
-    "feed:custom:verified_ready": {
-      "enabled": true,
-      "access_mode": "app_or_l402",
-      "price_sats": 15,
-      "query_filter": {
-        "query": "",
-        "category": "",
-        "product_format": ""
-      },
-      "delivery": {
-        "free_max_limit": 5,
-        "paid_max_limit": 100,
-        "min_wot_score": 0.15,
-        "require_shopping_ready": true,
-        "redact_fields_when_unpaid": ["merchant_wot_score", "brainstorm_tags"]
-      }
-    }
-  },
-  "placement": {
-    "prioritize_shopping_ready": true,
-    "wot_weight": 0.60,
-    "readiness_weight": 0.40,
-    "enable_subscriber_placement_boost": false,
-    "min_wot_for_placement": 0.10,
-    "promoted_slots": {
-      "enabled": false,
-      "max_slots": 2,
-      "disclosure_label": "promoted",
-      "boost_price_sats": 1000,
-      "boost_duration_hours": 24,
-      "pinned_coordinates": []
-    }
-  }
-}
-```
-
----
-
-## 2. Application and user access
+## Application and user access
 
 A shopper can use Conduit Market without buying an API license. The application supplies the infrastructure access. Buying a merchant plan does not entitle a marketplace operator to bulk data. A single public key may act in both capacities, with independent checks.
 
@@ -171,12 +42,12 @@ The application policy applies to `feed:*`, `merchant:profile` and `wot:export`.
 
 1. Set `CONDUIT_FEED_APP_PUBKEYS` to the service public keys for Conduit Market (comma-separated npub or hex). Empty grants no waivers. Keep signing keys on the service backend. An origin, shared app key, query argument or unsigned public key cannot waive a charge.
 2. Send a fresh NIP-98 proof in `X-Conduit-App-Auth` for each REST feed GET. For personal search also send the shopper’s own proof in `X-Nostr-Auth`. The app signature never supplies the user identity. ContextVM checks the verified request signer. A paid app request does not grant personal WoT.
-3. Deploy the updated binary to every replica before publishing new access modes in a shared override. Older builds do not recognize them. This build maps legacy feed modes `subscriber_or_l402` and `subscriber_only` to `app_or_l402` and `app_only` when loading rules. User tiers, feed flags on a user grant and wildcards cannot waive data charges.
+3. Use the application modes above. User grant flags, plan names and wildcards cannot waive data charges.
 4. Check `/api/v1/payments/ruleset`. Test a 402 challenge and single-use redemption, then verify that a signed Conduit Market request receives `allowlisted_app`. For the shopping-ready preview use `?full=true` to request an invoice. No recurring API plans are issued.
 
 ---
 
-## 3. Product Placement & Promoted Slots Guardrails
+## Product Placement & Promoted Slots Guardrails
 
 * **Default Posture**: `placement.promoted_slots.enabled` and `placement:boost.enabled` ship set to **`false`** so feeds remain 100% organic until product placement policy is finalized.
 * **Turning Placement On Later**:
@@ -184,32 +55,3 @@ The application policy applies to `feed:*`, `merchant:profile` and `wot:export`.
   2. Merchants can purchase time-bounded boosts via `POST /api/v1/placements/boost` (`L402`), or admins can insert rows into `public.paid_placements`.
   3. **Web of Trust Safety Floor (`min_wot_for_placement`)**: Even when promoted slots are enabled, ACE Relay refuses both purchase and feed rendering for any merchant whose `profiles.wot_score < min_wot_for_placement` or `policy_status != 'allowed'`.
   4. **Transparent Disclosure**: Every returned card includes `"placement": "organic"` or `"placement": "<disclosure_label>"` (`"promoted"`).
-
----
-
-## 4. Hot-Updating Rules in Supabase Without Restarting ACE Relay
-
-Insert or update an active ruleset in Supabase Studio SQL Editor — ACE Relay picks it up automatically within 60 seconds:
-
-```sql
-INSERT INTO public.monetization_rulesets (id, version, name, is_active, rules_json)
-VALUES (
-  'prod-policy-v2',
-  2,
-  'Q4 Paid Agent Feeds Policy',
-  TRUE,
-  '{
-    "ruleset_id": "prod-policy-v2",
-    "version": 2,
-    "tiers": { ... },
-    "capabilities": { ... },
-    "placement": { ... }
-  }'::jsonb
-)
-ON CONFLICT (id) DO UPDATE SET
-  version = EXCLUDED.version,
-  is_active = EXCLUDED.is_active,
-  rules_json = EXCLUDED.rules_json;
-```
-
-The catalog defines the market limits for the hosting checks in #7 and #9. Deploy the complete stack before enabling hosting.
