@@ -1,0 +1,129 @@
+{
+  "source": "turnkey_account",
+  "offers": {
+    "explorer": {
+      "grants": [
+        {
+          "role": "owner",
+          "count": 1,
+          "active_listing_cap": 21,
+          "entitled_capabilities": [
+            "wot:personal"
+          ],
+          "open_market_cap": 0,
+          "merchants_per_market_cap": 0,
+          "commercial_hosting_allowed": false,
+          "placement_boost": 1
+        },
+        {
+          "role": "store",
+          "count": 1,
+          "active_listing_cap": 42,
+          "entitled_capabilities": [
+            "wot:personal"
+          ],
+          "open_market_cap": 0,
+          "merchants_per_market_cap": 0,
+          "commercial_hosting_allowed": false,
+          "placement_boost": 1
+        }
+      ]
+    },
+    "pioneer": {
+      "grants": [
+        {
+          "role": "owner",
+          "count": 1,
+          "active_listing_cap": 21,
+          "entitled_capabilities": [
+            "wot:personal"
+          ],
+          "open_market_cap": 0,
+          "merchants_per_market_cap": 0,
+          "commercial_hosting_allowed": false,
+          "placement_boost": 1
+        },
+        {
+          "role": "store",
+          "count": 1,
+          "active_listing_cap": 210,
+          "entitled_capabilities": [
+            "wot:personal"
+          ],
+          "open_market_cap": 1,
+          "merchants_per_market_cap": 25,
+          "commercial_hosting_allowed": false,
+          "placement_boost": 1
+        }
+      ]
+    },
+    "pioneer_plus": {
+      "grants": [
+        {
+          "role": "owner",
+          "count": 1,
+          "active_listing_cap": 21,
+          "entitled_capabilities": [
+            "wot:personal"
+          ],
+          "open_market_cap": 0,
+          "merchants_per_market_cap": 0,
+          "commercial_hosting_allowed": false,
+          "placement_boost": 1
+        },
+        {
+          "role": "store",
+          "count": 1,
+          "active_listing_cap": 420,
+          "entitled_capabilities": [
+            "wot:personal"
+          ],
+          "open_market_cap": 1,
+          "merchants_per_market_cap": 25,
+          "commercial_hosting_allowed": false,
+          "placement_boost": 1
+        }
+      ]
+    },
+    "renaissance": {
+      "grants": [
+        {
+          "role": "owner",
+          "count": 1,
+          "active_listing_cap": 21,
+          "entitled_capabilities": [
+            "wot:personal"
+          ],
+          "open_market_cap": 0,
+          "merchants_per_market_cap": 0,
+          "commercial_hosting_allowed": false,
+          "placement_boost": 1
+        },
+        {
+          "role": "store",
+          "count": 3,
+          "active_listing_cap": 690,
+          "entitled_capabilities": [
+            "wot:personal"
+          ],
+          "open_market_cap": 2,
+          "merchants_per_market_cap": 100,
+          "commercial_hosting_allowed": true,
+          "placement_boost": 1
+        },
+        {
+          "role": "assigned_team_member",
+          "count": 2,
+          "active_listing_cap": 21,
+          "entitled_capabilities": [
+            "wot:personal"
+          ],
+          "open_market_cap": 0,
+          "merchants_per_market_cap": 0,
+          "commercial_hosting_allowed": false,
+          "placement_boost": 1
+        }
+      ]
+    }
+  }
+}

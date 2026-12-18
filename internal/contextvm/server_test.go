@@ -251,7 +251,7 @@ func TestSubscriptionTierQuotes(t *testing.T) {
 	cfg := &config.Config{RelayPrivkey: server.Hex(), ContextVMEnabled: true, ContextVMRateLimitPerMin: 120,
 		L402SecretKey:  "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
 		L402InvoiceTTL: time.Minute, MonetizationRulesPath: "../../config/monetization_rules.json"}
-	for tier, sats := range map[string]int{"craftsman": 4200, "artisan": 11111, "guildmaster": 21000, "patron": 42000, "journeyman": 0, "explorer": 0} {
+	for tier, sats := range map[string]int{"craftsman": 4200, "artisan": 11111, "guildmaster": 21000, "patron": 42000, "journeyman": 0, "explorer": 0, "pioneer": 0, "pioneer_plus": 0, "renaissance": 0} {
 		t.Run(tier, func(t *testing.T) {
 			srv := NewServer(cfg, nil, nil, payments.NewL402Service(cfg, nil, newStubLN()))
 			var reply struct {

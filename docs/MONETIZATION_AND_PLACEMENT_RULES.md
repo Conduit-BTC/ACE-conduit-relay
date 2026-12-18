@@ -20,6 +20,28 @@ The [relay ruleset](../config/monetization_rules.json) contains direct prices, d
 
 The baseline is 21 active kind 30402 records. An active grant supplies `active_listing_cap`, including an explicit zero. Each distinct author and `d` tag counts once regardless of originating relay. Parents and individual variations each use one slot. Replays and edits of active records do not consume more. Hiding or deleting frees a slot. Reactivation needs space. ACE serializes the count and write per key.
 
+## Managed accounts
+
+[Account Management grant templates](contracts/turnkey_account_grants.json) are a separate provisioning input. The offer ID supplies the administrative `tier` label. Each role supplies its own complete values. Account Management assigns actual pubkeys, terms and an opaque reference. There is no relay invoice for these grants.
+
+| Managed offer | Personal keys at 21 each | Stores | Listings per store | Open markets per store | Merchants per market | Organizer fees |
+|---|---|---:|---:|---:|---:|---|
+| Explorer | Owner | 1 | 42 | 0 | 0 | No |
+| Pioneer | Owner | 1 | 210 | 1 | 25 | No |
+| Pioneer+ | Owner | 1 | 420 | 1 | 25 | No |
+| Renaissance | Owner and up to two assigned members | 3 | 690 | 2 | 100 | Yes |
+
+All granted keys include `wot:personal`. Personal keys have no hosting rights. Management-only roles issue no grant. Pioneer and Pioneer+ each include up to two management keys.
+
+Conduit advertises Explorer, Pioneer and Renaissance. Pioneer customers can upgrade to Pioneer+ (`pioneer_plus`) for $32/month or $320/year. Account Management issues its complete grants through the same replacement operation as every other plan change. Store capacity stays with its signing key.
+
+For example, a trusted account writer can supply a Renaissance store with this parameterized statement. The four bindings are the public key, billing reference, start and end.
+
+```sql
+SELECT private.replace_grant($1, 'renaissance', 'turnkey_account', $2, NULL,
+    $3, $4, 690, 2, 100, true, ARRAY['wot:personal'], 1);
+```
+
 ## Market admission
 
 Creating or replacing a kind 30409 market requires positive `open_market_cap` and `merchants_per_market_cap` on the organizer key. Calendar events, booth participation and author deletions stay independent. Existing market reads do not require a current hosting grant.

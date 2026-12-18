@@ -260,6 +260,10 @@ func (e *Engine) LoadFromJSON(raw []byte, source string) error {
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return fmt.Errorf("parse monetization rules json: %w", err)
 	}
+	// An unrelated document must not silently clear the relay configuration.
+	if parsed.Tiers == nil && parsed.Capabilities == nil && parsed.RulesetID == "" {
+		return fmt.Errorf("missing relay ruleset fields")
+	}
 	if parsed.RulesetID == "" {
 		parsed.RulesetID = "custom-ruleset"
 	}
