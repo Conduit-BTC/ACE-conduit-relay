@@ -458,26 +458,6 @@ func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
 		t.Fatalf("timed out waiting for NWC kind:23195 reply broadcast")
 	}
 
-	// 3f. effectiveListingCap uses configured free cap for legacy free profiles and expired paid profiles
-	now := time.Now()
-	past := now.Add(-time.Hour)
-	future := now.Add(time.Hour)
-	if got := effectiveListingCap("free", 10, nil, 25, now); got != 25 {
-		t.Fatalf("expected free profile with storedCap=10 to get 25, got %d", got)
-	}
-	if got := effectiveListingCap("pro", 250, &past, 25, now); got != 25 {
-		t.Fatalf("expected expired pro profile to fall back to 25, got %d", got)
-	}
-	if got := effectiveListingCap("pro", 250, &future, 25, now); got != 250 {
-		t.Fatalf("expected active pro profile to keep 250, got %d", got)
-	}
-	if got := effectiveListingCap("starter", 15, &future, 25, now); got != 15 {
-		t.Fatalf("expected active paid tier with cap below free tier to keep 15, got %d", got)
-	}
-	if got := effectiveListingCap("restricted", 0, &future, 25, now); got != 0 {
-		t.Fatalf("expected active zero-cap paid tier to remain 0 (not free cap), got %d", got)
-	}
-
 	// 4. RejectConnection must ignore spoofed X-Forwarded-For when TRUSTED_PROXY_CIDRS is empty
 	cfgRate := &config.Config{
 		RelayName:             "ACE Rate Test",
@@ -510,15 +490,15 @@ func TestNWCProvider_CreateAndLookupInvoiceAgainstGiftWrapACERelay(t *testing.T)
 	relaySK := nostr.Generate()
 	relayPK := nostr.GetPublicKey(relaySK)
 	cfg := &config.Config{
-		RelayName:              "ACE NWC GiftWrap Test",
-		RelayPrivkey:           nostr.HexEncodeToString(relaySK[:]),
-		RelayPubkey:            relayPK.Hex(),
-		NIP42AuthEnabled:       true,
-		NIP42AuthMode:          "giftwrap",
-		WSConnRateLimitPerMin:  300,
-		WSEventRateLimitPerMin: 600,
-		MaxEventTags:           64,
-		FreeTierListingCap:     25,
+		RelayName:                "ACE NWC GiftWrap Test",
+		RelayPrivkey:             nostr.HexEncodeToString(relaySK[:]),
+		RelayPubkey:              relayPK.Hex(),
+		NIP42AuthEnabled:         true,
+		NIP42AuthMode:            "giftwrap",
+		WSConnRateLimitPerMin:    300,
+		WSEventRateLimitPerMin:   600,
+		MaxEventTags:             64,
+		JourneymanTierListingCap: 25,
 	}
 	memStore := &PostgresStore{}
 	rl := NewKhatruRelay(cfg, nil, memStore, nil, nil)
@@ -632,7 +612,7 @@ func TestNWCProvider_CreateAndLookupInvoiceAgainstGiftWrapACERelay(t *testing.T)
 		t.Fatalf("NewNWCProvider failed: %v", err)
 	}
 
-	inv, err := provider.CreateInvoice(ctx, 250, "Pro upgrade", 600)
+	inv, err := provider.CreateInvoice(ctx, 250, "Artisan upgrade", 600)
 	if err != nil {
 		t.Fatalf("CreateInvoice against giftwrap ACE Relay failed: %v", err)
 	}

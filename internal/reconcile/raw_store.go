@@ -53,6 +53,21 @@ func saveEvent(ctx context.Context, db reconcileDB, r *Reconciler, ev nostr.Even
 	}
 
 	if db != nil {
+		var writer rawWriter = db
+		var tx pgx.Tx
+		// A quota rejection must roll back the raw winner as well as the projection.
+		if ev.Kind == domain.KindProductListing {
+			if r == nil || r.cfg == nil {
+				return errors.New("missing listing reconciler")
+			}
+			var err error
+			tx, err = db.Begin(ctx)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback(ctx)
+			writer = tx
+		}
 		dTag, tagVals := domain.ExtractIndexedTagValues(ev.Tags)
 		tagsJSON := marshalJSONStr(ev.Tags)
 		sigHex := nostr.HexEncodeToString(ev.Sig[:])
@@ -61,7 +76,7 @@ func saveEvent(ctx context.Context, db reconcileDB, r *Reconciler, ev nostr.Even
 		var dbErr error
 		switch {
 		case ev.Kind >= 30000 && ev.Kind < 40000:
-			cmdTag, dbErr = db.Exec(ctx, `
+			cmdTag, dbErr = writer.Exec(ctx, `
 				INSERT INTO public.nostr_events (id, pubkey, created_at, kind, d_tag, tags, tag_values, content, sig, origin_relay)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 				ON CONFLICT (kind, pubkey, d_tag) WHERE (kind >= 30000 AND kind < 40000)
@@ -73,7 +88,7 @@ func saveEvent(ctx context.Context, db reconcileDB, r *Reconciler, ev nostr.Even
 				ev.ID.Hex(), ev.PubKey.Hex(), int64(ev.CreatedAt), int(ev.Kind), dTag, tagsJSON, nonNilSlice(tagVals), ev.Content, sigHex, originRelay)
 
 		case ev.Kind == 0 || ev.Kind == 3 || (ev.Kind >= 10000 && ev.Kind < 20000):
-			cmdTag, dbErr = db.Exec(ctx, `
+			cmdTag, dbErr = writer.Exec(ctx, `
 				INSERT INTO public.nostr_events (id, pubkey, created_at, kind, d_tag, tags, tag_values, content, sig, origin_relay)
 				VALUES ($1, $2, $3, $4, '', $5, $6, $7, $8, $9)
 				ON CONFLICT (kind, pubkey) WHERE (kind IN (0, 3) OR (kind >= 10000 AND kind < 20000))
@@ -85,7 +100,7 @@ func saveEvent(ctx context.Context, db reconcileDB, r *Reconciler, ev nostr.Even
 				ev.ID.Hex(), ev.PubKey.Hex(), int64(ev.CreatedAt), int(ev.Kind), tagsJSON, nonNilSlice(tagVals), ev.Content, sigHex, originRelay)
 
 		default:
-			cmdTag, dbErr = db.Exec(ctx, `
+			cmdTag, dbErr = writer.Exec(ctx, `
 				INSERT INTO public.nostr_events (id, pubkey, created_at, kind, d_tag, tags, tag_values, content, sig, origin_relay)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 				ON CONFLICT (id) DO NOTHING`,
@@ -98,7 +113,7 @@ func saveEvent(ctx context.Context, db reconcileDB, r *Reconciler, ev nostr.Even
 		// an idempotent replaceable/addressable winner whose previous projection attempt may have failed
 		// (prevents duplicate-replay inflation on reactions/comments/zaps and blocks stale older revisions).
 		if cmdTag.RowsAffected() == 0 && ev.Kind != domain.KindDeletion {
-			winner, winErr := isCurrentStoredWinner(ctx, db, ev, dTag)
+			winner, winErr := isCurrentStoredWinner(ctx, writer, ev, dTag)
 			if winErr != nil {
 				return winErr
 			}
@@ -106,12 +121,23 @@ func saveEvent(ctx context.Context, db reconcileDB, r *Reconciler, ev nostr.Even
 				return nil
 			}
 		}
+		if tx != nil {
+			if err := r.reconcileListing(ctx, tx, ev, originRelay); err != nil {
+				return err
+			}
+			return tx.Commit(ctx)
+		}
 	}
 
 	if r != nil {
 		return r.IngestEvent(ctx, ev, originRelay)
 	}
 	return nil
+}
+
+type rawWriter interface {
+	winnerRowQuerier
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
 }
 
 type winnerRowQuerier interface {

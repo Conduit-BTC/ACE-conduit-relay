@@ -47,7 +47,7 @@ func (d *Dependencies) queryWeightedProducts(ctx context.Context, country string
 		  CASE WHEN $6 THEN (p.merchant_shopping_ready AND ml.product_shopping_ready) ELSE TRUE END DESC,
 		  (-LN(GREATEST(RANDOM(), 0.000001)) / GREATEST((p.wot_score * $4 + ml.readiness_score * $5) *
 		    CASE
-		      WHEN $7 AND p.subscription_tier <> 'free' AND (p.subscription_expires_at IS NULL OR p.subscription_expires_at > NOW()) THEN
+		      WHEN $7 AND p.subscription_tier <> 'journeyman' AND (p.subscription_expires_at IS NULL OR p.subscription_expires_at > NOW()) THEN
 		        GREATEST(
 		          COALESCE(
 		            (SELECT MAX(se.placement_boost)::float8

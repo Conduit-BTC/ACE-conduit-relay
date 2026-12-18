@@ -3,10 +3,14 @@ package reconcile
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
+	"time"
 
 	"fiatjaf.com/nostr"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/rules"
+	"github.com/jackc/pgx/v5"
 )
 
 func (r *Reconciler) ReconcileShippingOption(ctx context.Context, ev nostr.Event, originRelay string) error {
@@ -19,7 +23,7 @@ func (r *Reconciler) ReconcileShippingOption(ctx context.Context, ev nostr.Event
 	}
 
 	_, _ = r.db.Exec(ctx, `INSERT INTO public.profiles (pubkey, active_listing_cap) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-		so.Pubkey, r.cfg.FreeTierListingCap)
+		so.Pubkey, r.cfg.JourneymanTierListingCap)
 
 	rawJSON := marshalJSONStr(ev)
 	constraintsJSON := marshalJSONStr(so.Constraints)
@@ -363,16 +367,61 @@ func hasUsableFulfillmentCoverage(location string, shipCountries []string, suppo
 }
 
 func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, originRelay string) error {
+	if r.IsEventTombstoned(ctx, ev) {
+		return nil
+	}
+	return pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
+		return r.reconcileListing(ctx, tx, ev, originRelay)
+	})
+}
+
+var ErrListingCap = errors.New("blocked: active listing cap reached; upgrade via /api/v1/subscriptions/upgrade or ContextVM")
+
+// Lock the author's profile before counting. Under READ COMMITTED the second
+// statement sees the previous publisher's changes after waiting for the lock.
+func (r *Reconciler) checkListingQuota(ctx context.Context, tx pgx.Tx, pl *domain.ParsedProductListing) error {
+	var tier string
+	var storedCap int
+	var expires *time.Time
+	err := tx.QueryRow(ctx, `
+		SELECT subscription_tier, active_listing_cap, subscription_expires_at
+		FROM public.profiles WHERE pubkey = $1 FOR NO KEY UPDATE`,
+		pl.Pubkey).Scan(&tier, &storedCap, &expires)
+	if err != nil {
+		return err
+	}
+	_, limit := rules.EffectiveMerchantQuota(tier, storedCap, expires, r.cfg.JourneymanTierListingCap, time.Now())
+	var count int
+	var alreadyActive bool
+	err = tx.QueryRow(ctx, `
+		SELECT count(*), COALESCE(bool_or(d_tag = $2), false)
+		FROM public.marketplace_listings WHERE pubkey = $1 AND status = 'active'`,
+		pl.Pubkey, pl.DTag).Scan(&count, &alreadyActive)
+	if err != nil {
+		return err
+	}
+	if !alreadyActive && count >= limit {
+		return ErrListingCap
+	}
+	return nil
+}
+
+func (r *Reconciler) reconcileListing(ctx context.Context, tx pgx.Tx, ev nostr.Event, originRelay string) error {
 	pl, err := domain.ParseProductListing(ev)
 	if err != nil {
 		return err
 	}
-	if r.IsTombstoned(ctx, pl.Pubkey, pl.EventID, pl.Coordinate, pl.CreatedAt) {
-		return nil
+	_, err = tx.Exec(ctx, `INSERT INTO public.profiles (pubkey, active_listing_cap) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+		pl.Pubkey, r.cfg.JourneymanTierListingCap)
+	if err != nil {
+		return err
 	}
 
-	_, _ = r.db.Exec(ctx, `INSERT INTO public.profiles (pubkey, active_listing_cap) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-		pl.Pubkey, r.cfg.FreeTierListingCap)
+	if pl.Status == "active" {
+		if err := r.checkListingQuota(ctx, tx, pl); err != nil {
+			return err
+		}
+	}
 
 	// Resolve shippable countries & pickup support from referenced kind:30406 shipping options
 	var shipCountries, shipRegions []string
@@ -387,18 +436,23 @@ func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, origi
 			coords = append(coords, ref.Coordinate)
 		}
 		var matched []resolvedShippingOptionRow
-		rows, qErr := r.db.Query(ctx, `
+		rows, qErr := tx.Query(ctx, `
 			SELECT service, countries, regions, COALESCE(constraints_json, '{}'::jsonb)
 			FROM public.shipping_options
 			WHERE coordinate = ANY($1)`, coords)
-		if qErr == nil {
-			for rows.Next() {
-				var row resolvedShippingOptionRow
-				if rows.Scan(&row.service, &row.countries, &row.regions, &row.constraints) == nil {
-					matched = append(matched, row)
-				}
+		if qErr != nil {
+			return qErr
+		}
+		for rows.Next() {
+			var row resolvedShippingOptionRow
+			if err := rows.Scan(&row.service, &row.countries, &row.regions, &row.constraints); err != nil {
+				rows.Close()
+				return err
 			}
-			rows.Close()
+			matched = append(matched, row)
+		}
+		if err := rows.Err(); err != nil {
+			return err
 		}
 		shipCountries, shipRegions, supportsPickup = resolveListingShippableDestinations(matched)
 
@@ -434,7 +488,7 @@ func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, origi
 	shipRefsJSON := marshalJSONStr(shipRefs)
 	policyStatus, policyReason := r.evaluatePolicy(pl.Title, pl.Summary, pl.Content)
 
-	_, err = r.db.Exec(ctx, `
+	_, err = tx.Exec(ctx, `
 		INSERT INTO public.marketplace_listings (
 			coordinate, event_id, pubkey, d_tag, title, summary, content,
 			product_type, product_format, parent_coordinate, collection_coordinates,

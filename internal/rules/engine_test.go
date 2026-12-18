@@ -16,7 +16,7 @@ func TestLoadJSONRulesetAndDeliveryRedaction(t *testing.T) {
 	}
 
 	pol, ok := eng.Capability("feed:custom:verified_ready")
-	if !ok || pol.AccessMode != AccessSubscriberOrL402 || pol.PriceSats != 15 {
+	if !ok || pol.AccessMode != AccessAppOrL402 || pol.PriceSats != 15 {
 		t.Fatalf("unexpected custom feed capability policy: %+v", pol)
 	}
 
@@ -70,8 +70,42 @@ func TestLoadJSONRulesetAndDeliveryRedaction(t *testing.T) {
 	}
 
 	// 5. Snapshot must return an isolated deep copy
-	snap.Tiers["pro"] = TierSpec{PriceSats: 1}
-	if currentPro, _ := eng.Tier("pro"); currentPro.PriceSats == 1 {
+	snap.Tiers["artisan"] = TierSpec{PriceSats: 1}
+	if currentArtisan, _ := eng.Tier("artisan"); currentArtisan.PriceSats == 1 {
 		t.Fatalf("mutating Snapshot() leaked into Engine internal state")
+	}
+}
+
+func TestApplicationPoliciesIgnoreLegacySubscriptions(t *testing.T) {
+	e := NewEngine(nil)
+	if err := e.LoadFromJSON([]byte(`{
+  "tiers":{"patron":{"entitled_capabilities":["*","feed:firehose","wot:export","wot:personal"]}},
+  "capabilities":{
+   "feed:firehose":{"enabled":true,"access_mode":"subscriber_or_l402","price_sats":25,"allowed_tiers":["patron"]},
+   "feed:custom:private":{"enabled":true,"access_mode":"subscriber_only"},
+   "feed:custom:broken":{"enabled":true,"access_mode":"app_or_l402"},
+   "wot:export":{"enabled":false,"access_mode":"subscriber_or_l402","price_sats":10}
+  }
+ }`), "supabase_db"); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"feed:firehose", "wot:export", "feed:custom:private", "feed:search", "merchant:profile"} {
+		if e.tierOrCapsGrant("patron", []string{"*", key}, key, CapabilityPolicy{AllowedTiers: []string{"patron"}}, true) {
+			t.Fatal("user grant authorized " + key)
+		}
+	}
+	if p := e.ApplicationPolicy("feed:firehose", 0); p.AccessMode != AccessAppOrL402 || p.PriceSats != 25 || len(p.AllowedTiers) != 0 {
+		t.Fatal(p)
+	}
+	if p := e.ApplicationPolicy("feed:custom:private", 0); p.AccessMode != AccessAppOnly {
+		t.Fatal(p)
+	}
+	for _, key := range []string{"feed:custom:broken", "wot:export", "placement:boost", "subscription:artisan", "wot:personal"} {
+		if e.ApplicationPolicy(key, 0).Enabled {
+			t.Fatal("unexpected access: " + key)
+		}
+	}
+	if !e.tierOrCapsGrant("artisan", []string{"wot:personal"}, "wot:personal", CapabilityPolicy{}, false) {
+		t.Fatal("lost personal search")
 	}
 }

@@ -273,7 +273,7 @@ func AppGateMiddleware(cfg *config.Config) func(http.Handler) http.Handler {
 				}
 			}
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Accept, Authorization, Content-Type, X-Conduit-App-Key, X-Nostr-Auth, X-Shopper-Country, X-Shopper-Region")
+			w.Header().Set("Access-Control-Allow-Headers", "Accept, Authorization, Content-Type, X-Conduit-App-Key, X-Conduit-App-Auth, X-Nostr-Auth, X-Shopper-Country, X-Shopper-Region")
 			w.Header().Set("Access-Control-Expose-Headers", "WWW-Authenticate, Retry-After")
 
 			if r.Method == http.MethodOptions {
@@ -281,7 +281,7 @@ func AppGateMiddleware(cfg *config.Config) func(http.Handler) http.Handler {
 				return
 			}
 
-			if len(keySlices) > 0 && !isL402MonetizedPath(r.URL.Path) && !isNIP98ExemptPath(r.URL.Path) {
+			if len(keySlices) > 0 && !IsFeedApp(r.Context()) && !isL402MonetizedPath(r.URL.Path) && !isNIP98ExemptPath(r.URL.Path) {
 				provided := []byte(strings.TrimSpace(r.Header.Get("X-Conduit-App-Key")))
 				matched := false
 				for _, expected := range keySlices {
