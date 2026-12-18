@@ -24,7 +24,7 @@ func TestListingQuotaPostgres(t *testing.T) {
 	}
 	defer pool.Close()
 	r := &Reconciler{cfg: cfg, db: pool}
-	for tier, limit := range map[string]int{"journeyman": 21, "craftsman": 69, "artisan": 210, "guildmaster": 690, "patron": 1200, "explorer_store": 42, "pioneer_top_up": 420} {
+	for tier, limit := range map[string]int{"journeyman": 21, "craftsman": 69, "artisan": 210, "guildmaster": 690, "patron": 1200, "explorer_store": 42, "pioneer_plus": 420} {
 		t.Run(tier, func(t *testing.T) {
 			sk := nostr.Generate()
 			pk := sk.Public().Hex()
