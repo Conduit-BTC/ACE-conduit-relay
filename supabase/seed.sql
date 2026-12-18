@@ -88,8 +88,8 @@ VALUES (
           "query_filter": { "query": "", "category": "", "product_format": "" },
           "delivery": { "free_max_limit": 5, "paid_max_limit": 100, "min_wot_score": 0.15, "require_shopping_ready": true, "redact_fields_when_unpaid": ["merchant_wot_score", "brainstorm_tags"] }
         },
-        "subscription:pro": { "enabled": true, "access_mode": "l402_per_call", "price_sats": 21000, "allowed_tiers": [] },
-        "placement:boost": { "enabled": false, "access_mode": "l402_per_call", "price_sats": 1000, "allowed_tiers": ["pro", "enterprise"] }
+        "subscription:pro": { "enabled": true, "access_mode": "l402_per_call", "price_sats": 21000 },
+        "placement:boost": { "enabled": false, "access_mode": "l402_per_call", "price_sats": 1000 }
       },
       "placement": {
         "prioritize_shopping_ready": true,

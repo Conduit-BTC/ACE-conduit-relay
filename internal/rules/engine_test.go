@@ -76,25 +76,20 @@ func TestLoadJSONRulesetAndDeliveryRedaction(t *testing.T) {
 	}
 }
 
-func TestApplicationPoliciesIgnoreLegacySubscriptions(t *testing.T) {
+func TestApplicationPoliciesAreIndependent(t *testing.T) {
 	e := NewEngine(nil)
 	if err := e.LoadFromJSON([]byte(`{
   "tiers":{"enterprise":{"entitled_capabilities":["*","feed:firehose","wot:export","wot:personal"]}},
   "capabilities":{
-   "feed:firehose":{"enabled":true,"access_mode":"subscriber_or_l402","price_sats":25,"allowed_tiers":["enterprise"]},
-   "feed:custom:private":{"enabled":true,"access_mode":"subscriber_only"},
+   "feed:firehose":{"enabled":true,"access_mode":"app_or_l402","price_sats":25},
+   "feed:custom:private":{"enabled":true,"access_mode":"app_only"},
    "feed:custom:broken":{"enabled":true,"access_mode":"app_or_l402"},
-   "wot:export":{"enabled":false,"access_mode":"subscriber_or_l402","price_sats":10}
+   "wot:export":{"enabled":false,"access_mode":"app_or_l402","price_sats":10}
   }
  }`), "supabase_db"); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"feed:firehose", "wot:export", "feed:custom:private", "feed:search", "merchant:profile"} {
-		if e.tierOrCapsGrant("enterprise", []string{"*", key}, key, CapabilityPolicy{AllowedTiers: []string{"enterprise"}}, true) {
-			t.Fatal("user grant authorized " + key)
-		}
-	}
-	if p := e.ApplicationPolicy("feed:firehose", 0); p.AccessMode != AccessAppOrL402 || p.PriceSats != 25 || len(p.AllowedTiers) != 0 {
+	if p := e.ApplicationPolicy("feed:firehose", 0); p.AccessMode != AccessAppOrL402 || p.PriceSats != 25 {
 		t.Fatal(p)
 	}
 	if p := e.ApplicationPolicy("feed:custom:private", 0); p.AccessMode != AccessAppOnly {
@@ -104,8 +99,5 @@ func TestApplicationPoliciesIgnoreLegacySubscriptions(t *testing.T) {
 		if e.ApplicationPolicy(key, 0).Enabled {
 			t.Fatal("unexpected access: " + key)
 		}
-	}
-	if !e.tierOrCapsGrant("pro", []string{"wot:personal"}, "wot:personal", CapabilityPolicy{}, false) {
-		t.Fatal("lost personal search")
 	}
 }

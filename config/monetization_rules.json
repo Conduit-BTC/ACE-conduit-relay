@@ -97,14 +97,12 @@
     "subscription:pro": {
       "enabled": true,
       "access_mode": "l402_per_call",
-      "price_sats": 21000,
-      "allowed_tiers": []
+      "price_sats": 21000
     },
     "placement:boost": {
       "enabled": false,
       "access_mode": "l402_per_call",
-      "price_sats": 1000,
-      "allowed_tiers": ["pro", "enterprise"]
+      "price_sats": 1000
     }
   },
   "placement": {

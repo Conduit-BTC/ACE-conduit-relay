@@ -115,7 +115,7 @@ func TestUpgradeAndBoostRejectInvalidRequestsBeforeBurningL402Tokens(t *testing.
 			"pro": {"display_name": "Pro", "price_sats": 33000, "duration_days": 30, "active_listing_cap": 250}
 		},
 		"capabilities": {
-			"wot:export": {"enabled": true, "access_mode": "subscriber_or_l402", "price_sats": 42},
+			"wot:export": {"enabled": true, "access_mode": "app_or_l402", "price_sats": 42},
 			"placement:boost": {"enabled": true, "access_mode": "l402_per_call", "price_sats": 1000}
 		},
 		"placement": {
