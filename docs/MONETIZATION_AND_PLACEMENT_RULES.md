@@ -24,6 +24,8 @@ The baseline is 21 active kind 30402 records. An active grant supplies `active_l
 
 Creating or replacing a kind 30409 market requires positive `open_market_cap` and `merchants_per_market_cap` on the organizer key. Calendar events, booth participation and author deletions stay independent. Existing market reads do not require a current hosting grant.
 
+ACE serializes writes by organizer. Count other open coordinates, including upcoming markets, and distinct admitted merchant keys. Editing a market does not consume another slot. Closing or deleting releases the slot. A positive collection rate requires `commercial_hosting_allowed`. Apply the same checks to local writes and imports.
+
 ## Personal search
 
 Shared Conduit discovery is free. Require an authenticated key with `wot:personal` for personal search. For a friend's perspective, both keys need that permission and must currently follow one another via kind 3. Check before using even a cached result.

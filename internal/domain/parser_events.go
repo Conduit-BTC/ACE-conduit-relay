@@ -92,7 +92,7 @@ func ParseEventMarket(ev nostr.Event) (*ParsedEventMarket, error) {
 	}
 
 	seenMerchants := make(map[string]struct{})
-	var sawD bool
+	var sawD, sawCollection bool
 	for _, tag := range ev.Tags {
 		if len(tag) < 2 {
 			continue
@@ -119,6 +119,10 @@ func ParseEventMarket(ev nostr.Event) (*ParsedEventMarket, error) {
 				out.ScheduleCoordinate = tag[1]
 			}
 		case "collection":
+			if sawCollection {
+				return nil, fmt.Errorf("duplicate market collection terms")
+			}
+			sawCollection = true
 			// PR #15 Redesign: ["collection", "<direct|split|custodial>", "<optional|required>", "<rate_bps>", "<terms>"]
 			// Legacy PR #15:   ["collection", "<optional|required>", "<rate_bps>", "<terms>"]
 			if len(tag) >= 5 && (tag[1] == "direct" || tag[1] == "split" || tag[1] == "custodial") {
@@ -142,6 +146,8 @@ func ParseEventMarket(ev nostr.Event) (*ParsedEventMarket, error) {
 				out.CollectionPolicy = tag[1]
 				out.CollectionRateBPS = bps
 				out.CollectionTerms = tag[3]
+			} else {
+				return nil, fmt.Errorf("invalid market collection terms")
 			}
 		case "merchant":
 			mpk := strings.ToLower(strings.TrimSpace(tag[1]))
