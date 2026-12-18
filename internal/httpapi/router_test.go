@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -94,7 +95,7 @@ func TestWrapRelayMuxPreservesRestrictedOriginOnAPIAndPreflight(t *testing.T) {
 
 func TestUpgradeAndBoostRejectInvalidRequestsBeforeBurningL402Tokens(t *testing.T) {
 	cfg := &config.Config{
-		RelayName:              "ACE Payment Guard Test",
+		RelayName: "ACE Payment Guard Test", NIP98AuthEnabled: true,
 		RelayServiceURL:        "wss://relay.example",
 		AllowedAppOrigins:      []string{"*"},
 		L402SecretKey:          "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -143,8 +144,10 @@ func TestUpgradeAndBoostRejectInvalidRequestsBeforeBurningL402Tokens(t *testing.
 	}
 
 	// 3. Valid paid L402 token presented with a mismatched body pubkey MUST fail WITHOUT burning the token
-	merchPK := nostr.GetPublicKey(nostr.Generate()).Hex()
-	otherPK := nostr.GetPublicKey(nostr.Generate()).Hex()
+	merchSK := nostr.Generate()
+	merchPK := merchSK.Public().Hex()
+	otherSK := nostr.Generate()
+	otherPK := otherSK.Public().Hex()
 	bundle, err := l402Svc.MintChallenge(context.Background(), "l402", "subscription_artisan", 33000, merchPK, "", "")
 	if err != nil {
 		t.Fatalf("MintChallenge failed: %v", err)
@@ -153,6 +156,13 @@ func TestUpgradeAndBoostRejectInvalidRequestsBeforeBurningL402Tokens(t *testing.
 
 	mismatchReq := httptest.NewRequest(http.MethodPost, "/api/v1/subscriptions/upgrade", bytes.NewReader([]byte(`{"pubkey":"`+otherPK+`"}`)))
 	mismatchReq.Header.Set("Authorization", "L402 "+token)
+	sum := sha256.Sum256([]byte(`{"pubkey":"` + otherPK + `"}`))
+	otherProof := nostr.Event{Kind: 27235, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"method", "POST"}, {"u", "http://example.com/api/v1/subscriptions/upgrade"}, {"payload", hex.EncodeToString(sum[:])}}}
+	if err := otherProof.Sign(otherSK); err != nil {
+		t.Fatal(err)
+	}
+	otherRaw, _ := json.Marshal(otherProof)
+	mismatchReq.Header.Set("X-Nostr-Auth", "Nostr "+base64.StdEncoding.EncodeToString(otherRaw))
 	mismatchRec := httptest.NewRecorder()
 	router.ServeHTTP(mismatchRec, mismatchReq)
 	if mismatchRec.Code != http.StatusUnauthorized {
@@ -162,6 +172,30 @@ func TestUpgradeAndBoostRejectInvalidRequestsBeforeBurningL402Tokens(t *testing.
 	// Rightful merchant pubkey (or macaroon-bound empty body) MUST still succeed because the token was not burned!
 	validReq := httptest.NewRequest(http.MethodPost, "/api/v1/subscriptions/upgrade", nil)
 	validReq.Header.Set("Authorization", "L402 "+token)
+	unsigned := httptest.NewRecorder()
+	router.ServeHTTP(unsigned, validReq)
+	if unsigned.Code != http.StatusUnauthorized {
+		t.Fatalf("unsigned replacement: %d", unsigned.Code)
+	}
+	proof := nostr.Event{Kind: 27235, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"method", "POST"}, {"u", "http://example.com/api/v1/subscriptions/upgrade"}}}
+	if err := proof.Sign(merchSK); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(proof)
+	validReq.Header.Set("X-Nostr-Auth", "Nostr "+base64.StdEncoding.EncodeToString(raw))
+	wrongKey := httptest.NewRequest(http.MethodPost, "/api/v1/subscriptions/upgrade?pubkey="+merchPK, nil)
+	wrongKey.Header.Set("Authorization", "L402 "+token)
+	attacker := nostr.Event{Kind: 27235, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"method", "POST"}, {"u", "http://example.com" + wrongKey.RequestURI}}}
+	if err := attacker.Sign(otherSK); err != nil {
+		t.Fatal(err)
+	}
+	badRaw, _ := json.Marshal(attacker)
+	wrongKey.Header.Set("X-Nostr-Auth", "Nostr "+base64.StdEncoding.EncodeToString(badRaw))
+	denied := httptest.NewRecorder()
+	router.ServeHTTP(denied, wrongKey)
+	if denied.Code != http.StatusForbidden {
+		t.Fatalf("wrong signing key: %d %s", denied.Code, denied.Body.String())
+	}
 	validRec := httptest.NewRecorder()
 	router.ServeHTTP(validRec, validReq)
 	if validRec.Code != http.StatusOK {
@@ -211,7 +245,7 @@ func TestUpgradeAndBoostRejectInvalidRequestsBeforeBurningL402Tokens(t *testing.
 }
 
 func TestRelayTierQuotes(t *testing.T) {
-	cfg := &config.Config{L402SecretKey: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+	cfg := &config.Config{NIP98AuthEnabled: true, L402SecretKey: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
 		L402InvoiceTTL: time.Minute, PaymentRateLimitPerMin: 120, HTTPRateLimitPerMin: 120,
 		MonetizationRulesPath: "../../config/monetization_rules.json"}
 	router := NewRouter(Dependencies{Cfg: cfg, Rules: rules.NewEngine(cfg), L402: payments.NewL402Service(cfg, nil, &stubRouterLightning{})})
