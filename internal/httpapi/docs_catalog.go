@@ -49,9 +49,9 @@ type docsGroup struct {
 
 func docsCatalog(cfg *config.Config) []docsGroup {
 	requireUpgradeNIP98 := cfg != nil && cfg.NIP98AuthEnabled && cfg.NIP98RequireOnUpgrade
-	upgradeAuthDesc := "Unauthenticated or NIP-98 on initial 402 challenge; L402 (plus optional X-Nostr-Auth NIP-98) on redemption"
-	upgradeSecuritySets := [][]string{{}, {"NIP98"}, {"L402"}, {"L402", "NIP98Header"}}
-	upgradeExample := "curl -i -X POST \"$ACE_API/subscriptions/upgrade\" \\\n  -H 'Content-Type: application/json' \\\n  --data '{\"pubkey\":\"<64-hex-pubkey>\",\"tier\":\"artisan\"}'\n\n# After paying the BOLT11 invoice, retry with:\n# Authorization: L402 <macaroon>:<hex-preimage>"
+	upgradeAuthDesc := "Unauthenticated or NIP-98 on initial 402 challenge; L402 plus signed X-Nostr-Auth on redemption"
+	upgradeSecuritySets := [][]string{{}, {"NIP98"}, {"NIP98Header"}, {"L402", "NIP98Header"}}
+	upgradeExample := "curl -i -X POST \"$ACE_API/subscriptions/upgrade\" \\\n  -H 'Content-Type: application/json' \\\n  --data '{\"pubkey\":\"<64-hex-pubkey>\",\"tier\":\"artisan\"}'\n\n# After paying the BOLT11 invoice, retry with:\n# Authorization: L402 <macaroon>:<hex-preimage>\n# X-Nostr-Auth: Nostr <signed-request>"
 	if requireUpgradeNIP98 {
 		upgradeAuthDesc = "NIP-98 required on initial 402 challenge across all subscription tiers; L402 + fresh X-Nostr-Auth NIP-98 required on redemption (enforced on this deployment)"
 		upgradeSecuritySets = [][]string{{"NIP98"}, {"NIP98Header"}, {"L402", "NIP98Header"}}
@@ -359,7 +359,7 @@ func docsCatalog(cfg *config.Config) []docsGroup {
 					Method:      "POST",
 					Path:        "/api/v1/subscriptions/upgrade",
 					Summary:     "Upgrade merchant subscription",
-					Description: "Without payment proof, returns HTTP 402 with an L402 macaroon and BOLT11 invoice bound to the target merchant pubkey (supplied in the JSON body, ?pubkey= query parameter, or NIP-98 signature). After paying, retry with Authorization: L402 <macaroon>:<hex-preimage>. When NIP98_REQUIRE_ON_UPGRADE=true, both the initial challenge request and the paid retry require distinct single-use NIP-98 signatures (pass X-Nostr-Auth: Nostr <base64-kind-27235> alongside Authorization: L402 on redemption).",
+					Description: "Without payment proof, returns HTTP 402 with an L402 macaroon and BOLT11 invoice bound to the target merchant pubkey (supplied in the JSON body, ?pubkey= query parameter, or NIP-98 signature). A paid retry replaces the current grant. Send Authorization: L402 <macaroon>:<hex-preimage> and a fresh X-Nostr-Auth proof from the target key. When NIP98_REQUIRE_ON_UPGRADE=true, both the initial challenge request and the paid retry require distinct single-use NIP-98 signatures (pass X-Nostr-Auth: Nostr <base64-kind-27235> alongside Authorization: L402 on redemption).",
 					Auth:        upgradeAuthDesc,
 					Access:      "L402 protected",
 					Params: []docsParam{

@@ -217,6 +217,15 @@ func (d *Dependencies) handleSubscriptionUpgrade(w http.ResponseWriter, r *http.
 		return
 	}
 
+	// Only the target key may replace its grant. Payment alone proves no ownership.
+	if !d.Cfg.NIP98AuthEnabled {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "subscription checkout requires NIP-98 verification"})
+		return
+	}
+	if !hasNIP98 && payments.ExtractL402AuthorizationToken(r) != "" {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "sign the paid retry with X-Nostr-Auth"})
+		return
+	}
 	l402CapName := "subscription_" + tierName
 	d.L402.RequirePaymentForActor(tierSpec.PriceSats, l402CapName, pk)(http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
 		paymentHash, _ := payments.GetSettledPaymentHash(r2.Context())

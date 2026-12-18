@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -350,7 +351,27 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	l402Token := macB64 + ":" + lnMock.Preimage()
 
 	// Redeem L402 token -> upgrades to Artisan!
+	signRetry := func(req *http.Request) {
+		t.Helper()
+		body, err := req.GetBody()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer body.Close()
+		payload, err := io.ReadAll(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(payload)
+		proof := nostr.Event{Kind: domain.KindNIP98HTTPAuth, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"u", req.URL.String()}, {"method", "POST"}, {"payload", hex.EncodeToString(sum[:])}, {"nonce", nostr.Generate().Public().Hex()}}}
+		if err := proof.Sign(merchSK); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(proof)
+		req.Header.Set("X-Nostr-Auth", "Nostr "+base64.StdEncoding.EncodeToString(raw))
+	}
 	paidReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/subscriptions/upgrade", bytes.NewReader(upBody))
+	signRetry(paidReq)
 	paidReq.Header.Set("Content-Type", "application/json")
 	paidReq.Header.Set("Authorization", "L402 "+l402Token)
 	paidResp, err := http.DefaultClient.Do(paidReq)
@@ -362,6 +383,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 
 	// Replay the exact same L402 token -> MUST fail with 401!
 	replayReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/subscriptions/upgrade", bytes.NewReader(upBody))
+	signRetry(replayReq)
 	replayReq.Header.Set("Content-Type", "application/json")
 	replayReq.Header.Set("Authorization", "L402 "+l402Token)
 	replayResp, err := http.DefaultClient.Do(replayReq)
@@ -795,6 +817,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	}
 	createdPaymentHashes = append(createdPaymentHashes, artisanChal2.PaymentHash)
 	downgradeAttempt, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/subscriptions/upgrade", bytes.NewReader([]byte(`{"pubkey":"`+merchPK.Hex()+`","tier":"patron"}`)))
+	signRetry(downgradeAttempt)
 	downgradeAttempt.Header.Set("Content-Type", "application/json")
 	downgradeAttempt.Header.Set("Authorization", "L402 "+artisanChal2.MacaroonB64+":"+lnMock.Preimage())
 	downgradeResp, err := http.DefaultClient.Do(downgradeAttempt)
