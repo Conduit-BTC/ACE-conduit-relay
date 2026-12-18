@@ -18,8 +18,8 @@ func (r *Reconciler) ReconcileShippingOption(ctx context.Context, ev nostr.Event
 		return nil
 	}
 
-	_, _ = r.db.Exec(ctx, `INSERT INTO public.profiles (pubkey, active_listing_cap) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-		so.Pubkey, r.cfg.FreeTierListingCap)
+	_, _ = r.db.Exec(ctx, `INSERT INTO public.profiles (pubkey) VALUES ($1) ON CONFLICT DO NOTHING`,
+		so.Pubkey)
 
 	rawJSON := marshalJSONStr(ev)
 	constraintsJSON := marshalJSONStr(so.Constraints)
@@ -371,8 +371,8 @@ func (r *Reconciler) ReconcileListing(ctx context.Context, ev nostr.Event, origi
 		return nil
 	}
 
-	_, _ = r.db.Exec(ctx, `INSERT INTO public.profiles (pubkey, active_listing_cap) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-		pl.Pubkey, r.cfg.FreeTierListingCap)
+	_, _ = r.db.Exec(ctx, `INSERT INTO public.profiles (pubkey) VALUES ($1) ON CONFLICT DO NOTHING`,
+		pl.Pubkey)
 
 	// Resolve shippable countries & pickup support from referenced kind:30406 shipping options
 	var shipCountries, shipRegions []string

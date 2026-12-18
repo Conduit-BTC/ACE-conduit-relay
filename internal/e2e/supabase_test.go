@@ -726,49 +726,14 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	}
 	downgradeResp.Body.Close()
 
-	// (d) Verify renewal duration stacking: renewing Pro while active MUST extend subscription_expires_at (~60d),
-	//     NOT clobber it back down to 30d when trg_sync_profile_entitlement fires!
-	var expBeforeRenewal time.Time
-	if err := pool.QueryRow(ctx, `SELECT subscription_expires_at FROM public.profiles WHERE pubkey = $1`, merchPK.Hex()).Scan(&expBeforeRenewal); err != nil {
-		t.Fatalf("read initial subscription_expires_at failed: %v", err)
+	// Revocation removes ACE privileges without rewriting the author's events.
+	if _, err := pool.Exec(ctx, `UPDATE public.subscriber_entitlements SET status='revoked' WHERE pubkey=$1`, merchPK.Hex()); err != nil {
+		t.Fatal(err)
 	}
-	renewChal, err := l402Svc.MintChallenge(ctx, "l402", "subscription_pro", 21000, merchPK.Hex(), "", "")
-	if err != nil {
-		t.Fatalf("mint renewChal failed: %v", err)
-	}
-	createdPaymentHashes = append(createdPaymentHashes, renewChal.PaymentHash)
-	renewReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/subscriptions/upgrade", bytes.NewReader(upBody))
-	renewReq.Header.Set("Content-Type", "application/json")
-	renewReq.Header.Set("Authorization", "L402 "+renewChal.MacaroonB64+":"+lnMock.Preimage())
-	renewResp, err := http.DefaultClient.Do(renewReq)
-	if err != nil || renewResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 OK on Pro renewal, got %v %v", renewResp, err)
-	}
-	renewResp.Body.Close()
-
-	var expAfterRenewal time.Time
-	if err := pool.QueryRow(ctx, `SELECT subscription_expires_at FROM public.profiles WHERE pubkey = $1`, merchPK.Hex()).Scan(&expAfterRenewal); err != nil {
-		t.Fatalf("read renewed subscription_expires_at failed: %v", err)
-	}
-	if expAfterRenewal.Sub(expBeforeRenewal) < 29*24*time.Hour {
-		t.Fatalf("expected Pro renewal to stack +30d onto existing expiry (%v), got %v", expBeforeRenewal, expAfterRenewal)
-	}
-
-	// (e) Verify Supabase trigger `trg_sync_profile_entitlement`: revoking in `subscriber_entitlements`
-	// immediately resets `profiles.subscription_tier` to 'free', and re-activating restores 'pro'!
-	_, err = pool.Exec(ctx, `UPDATE public.subscriber_entitlements SET status = 'revoked' WHERE pubkey = $1`, merchPK.Hex())
-	if err != nil {
-		t.Fatalf("revoke subscriber_entitlements failed: %v", err)
-	}
-	var syncedTier string
-	_ = pool.QueryRow(ctx, `SELECT subscription_tier FROM public.profiles WHERE pubkey = $1`, merchPK.Hex()).Scan(&syncedTier)
-	if syncedTier != "free" {
-		t.Fatalf("expected Supabase trigger to reset profiles.subscription_tier to 'free', got %q", syncedTier)
-	}
-	_, _ = pool.Exec(ctx, `UPDATE public.subscriber_entitlements SET status = 'active' WHERE pubkey = $1`, merchPK.Hex())
-	_ = pool.QueryRow(ctx, `SELECT subscription_tier FROM public.profiles WHERE pubkey = $1`, merchPK.Hex()).Scan(&syncedTier)
-	if syncedTier != "pro" {
-		t.Fatalf("expected Supabase trigger to restore profiles.subscription_tier to 'pro', got %q", syncedTier)
+	var retained bool
+	if err := pool.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM private.active_grants WHERE pubkey=$1)
+    AND EXISTS(SELECT FROM public.nostr_events WHERE pubkey=$1 AND kind=30402)`, merchPK.Hex()).Scan(&retained); err != nil || !retained {
+		t.Fatalf("grant revocation or event retention failed: %v", err)
 	}
 
 	// 6. PR #15 Three-Layer Event Markets Redesign + Automatic terms_hash Invalidation

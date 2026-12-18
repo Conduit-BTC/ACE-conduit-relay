@@ -102,7 +102,7 @@
   * **Cryptographic Webhook & NWC Verification**: LNBits webhooks (`X-Webhook-Secret` header only) require either `SHA256(preimage) == payment_hash` or live `LookupInvoice` confirmation; NWC `23195` responses verify Schnorr signatures against `WalletPubkey`.
 * **`POST /api/v1/subscriptions/upgrade`** *(L402 Protected)*
   * **Unpaid Request**: Returns `HTTP 402 Payment Required` with `WWW-Authenticate: L402 macaroon="<base64>", invoice="<bolt11>"`.
-  * **Paid Retry**: Send `Authorization: L402 <macaroon>:<hex_preimage>` with JSON body `{"pubkey": "<64-hex>", "tier": "pro"}`. Atomically marks `payment_challenges` `consumed`, inserts an auditable row in `public.subscriber_entitlements`, and updates `public.profiles`.
+  * **Paid Retry**: Send `Authorization: L402 <macaroon>:<hex_preimage>` with JSON body `{"pubkey": "<64-hex>", "tier": "pro"}`. Atomically marks `payment_challenges` `consumed` and replaces the target key’s grant in `public.subscriber_entitlements`.
 * **`POST /api/v1/placements/boost`** *(JSON Ruleset + L402 Protected)*
   * Inert (`403`) while `placement.promoted_slots.enabled = false` in `monetization_rules.json`. When enabled, charges `boost_price_sats` via L402, verifies merchant `wot_score >= min_wot_for_placement`, and records an active promoted slot in `public.paid_placements`.
 * **`GET /api/v1/payments/status/{paymentHash}`**
