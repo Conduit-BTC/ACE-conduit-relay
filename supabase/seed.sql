@@ -37,7 +37,7 @@ VALUES (
           "duration_days": 0,
           "active_listing_cap": 25,
           "placement_boost_multiplier": 1.0,
-          "entitled_capabilities": ["feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following"]
+          "entitled_capabilities": []
         },
         "pro": {
           "display_name": "Pro Merchant & Agent Subscriber",
@@ -45,7 +45,7 @@ VALUES (
           "duration_days": 30,
           "active_listing_cap": 250,
           "placement_boost_multiplier": 1.15,
-          "entitled_capabilities": ["feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following", "wot:personal", "feed:firehose", "wot:export", "feed:custom:verified_ready"]
+          "entitled_capabilities": ["wot:personal"]
         },
         "enterprise": {
           "display_name": "Enterprise Indexer & Aggregator",
@@ -53,7 +53,7 @@ VALUES (
           "duration_days": 30,
           "active_listing_cap": 5000,
           "placement_boost_multiplier": 1.25,
-          "entitled_capabilities": ["*"]
+          "entitled_capabilities": ["wot:personal"]
         }
       },
       "capabilities": {
@@ -61,35 +61,30 @@ VALUES (
           "enabled": true,
           "access_mode": "public",
           "price_sats": 0,
-          "allowed_tiers": ["free", "pro", "enterprise"],
           "delivery": { "free_max_limit": 48, "paid_max_limit": 100, "min_wot_score": 0.02, "require_shopping_ready": false, "redact_fields_when_unpaid": [] }
         },
         "feed:search": {
           "enabled": true,
           "access_mode": "public",
           "price_sats": 0,
-          "allowed_tiers": ["free", "pro", "enterprise"],
           "delivery": { "free_max_limit": 100, "paid_max_limit": 250, "min_wot_score": 0.02, "require_shopping_ready": false, "redact_fields_when_unpaid": [] }
         },
         "feed:firehose": {
           "enabled": true,
-          "access_mode": "subscriber_or_l402",
+          "access_mode": "app_or_l402",
           "price_sats": 25,
-          "allowed_tiers": ["pro", "enterprise"],
           "delivery": { "free_max_limit": 0, "paid_max_limit": 250, "min_wot_score": 0.02, "require_shopping_ready": false, "redact_fields_when_unpaid": [] }
         },
         "wot:export": {
           "enabled": true,
-          "access_mode": "subscriber_or_l402",
+          "access_mode": "app_or_l402",
           "price_sats": 10,
-          "allowed_tiers": ["pro", "enterprise"],
           "delivery": { "free_max_limit": 0, "paid_max_limit": 500, "min_wot_score": 0.02, "require_shopping_ready": false, "redact_fields_when_unpaid": [] }
         },
         "feed:custom:verified_ready": {
           "enabled": true,
-          "access_mode": "subscriber_or_l402",
+          "access_mode": "app_or_l402",
           "price_sats": 15,
-          "allowed_tiers": ["pro", "enterprise"],
           "query_filter": { "query": "", "category": "", "product_format": "" },
           "delivery": { "free_max_limit": 5, "paid_max_limit": 100, "min_wot_score": 0.15, "require_shopping_ready": true, "redact_fields_when_unpaid": ["merchant_wot_score", "brainstorm_tags"] }
         },

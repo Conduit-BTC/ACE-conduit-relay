@@ -21,7 +21,7 @@ Because exact commercial policies for paid data feeds, subscriber perks, field r
       "duration_days": 0,
       "active_listing_cap": 25,
       "placement_boost_multiplier": 1.0,
-      "entitled_capabilities": ["feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following"]
+      "entitled_capabilities": []
     },
     "pro": {
       "display_name": "Pro Merchant & Agent Subscriber",
@@ -29,7 +29,7 @@ Because exact commercial policies for paid data feeds, subscriber perks, field r
       "duration_days": 30,
       "active_listing_cap": 250,
       "placement_boost_multiplier": 1.15,
-      "entitled_capabilities": ["feed:favorites", "feed:search", "feed:firehose", "wot:export", "feed:custom:verified_ready"]
+      "entitled_capabilities": ["wot:personal"]
     },
     "enterprise": {
       "display_name": "Enterprise Indexer & Aggregator",
@@ -37,15 +37,14 @@ Because exact commercial policies for paid data feeds, subscriber perks, field r
       "duration_days": 30,
       "active_listing_cap": 5000,
       "placement_boost_multiplier": 1.25,
-      "entitled_capabilities": ["*"]
+      "entitled_capabilities": ["wot:personal"]
     }
   },
   "capabilities": {
     "feed:custom:verified_ready": {
       "enabled": true,
-      "access_mode": "subscriber_or_l402",
+      "access_mode": "app_or_l402",
       "price_sats": 15,
-      "allowed_tiers": ["pro", "enterprise"],
       "query_filter": {
         "query": "",
         "category": "",
@@ -80,17 +79,26 @@ Because exact commercial policies for paid data feeds, subscriber perks, field r
 
 ---
 
-## 2. Supported `access_mode` Policies
+## 2. Application and user access
 
-Every built-in capability (`feed:favorites`, `feed:search`, `feed:firehose`, `wot:export`, `subscription:pro`, `placement:boost`) and any custom feed (`feed:custom:<slug>` automatically served at `GET /api/v1/feeds/custom/{slug}`) supports five access modes:
+A shopper can use Conduit Market without buying an API license. The application supplies the infrastructure access. Buying a merchant plan does not entitle a marketplace operator to bulk data. A single public key may act in both capacities, with independent checks.
 
-| `access_mode` | Unpaid / Anonymous Caller | Active Paid Subscriber (NIP-98 or ContextVM Pubkey) | Per-Call L402 / CEP-8 Caller |
-| :--- | :--- | :--- | :--- |
-| `"public"` | Allowed (`free_max_limit`, applies `redact_fields_when_unpaid`) | Allowed (`paid_max_limit`, unredacted) | Allowed (`paid_max_limit`, unredacted) |
-| `"nip98_free"` | `401 Unauthorized` | Allowed (`paid_max_limit`, unredacted) | Requires NIP-98 |
-| `"subscriber_or_l402"` | Freemium preview if `free_max_limit > 0`; else `402 Payment Required` | **Free automatic bypass** (`subscriber_entitlement:<tier>`, unredacted) | `402` → `200 OK` (`l402_paid`, unredacted) |
-| `"l402_per_call"` | `402 Payment Required` | `402 Payment Required` (strict per-call settlement) | `402` → `200 OK` (`l402_paid`) |
-| `"subscriber_only"` | `401` / `403 Forbidden` | Allowed (`paid_max_limit`, unredacted) | `403 Forbidden` (subscription required) |
+| Application mode | Outside caller | Allowlisted app |
+| --- | --- | --- |
+| `public` | Existing app gate and free limits | Full delivery |
+| `nip98_free` | Authenticated caller required | Same authentication requirement |
+| `app_or_l402` | Pay per request, with an optional redacted custom-feed preview | Full delivery without an invoice |
+| `l402_per_call` on a feed | Pay per request without preview | Full delivery without an invoice |
+| `app_only` | Denied | Full delivery |
+
+The application policy applies to `feed:*`, `merchant:profile` and `wot:export`. Search, favorites (including featured), categories, events, event catalogs, following and merchant profiles retain their current prices. The standard routes have no new fees. The existing app-key gate still applies where configured. A disabled capability stays disabled. User subscriptions, personal WoT, event hosting and placement purchases are independent.
+
+**Rollout**
+
+1. Set `CONDUIT_FEED_APP_PUBKEYS` to the service public keys for Conduit Market (comma-separated npub or hex). Empty grants no waivers. Keep signing keys on the service backend. An origin, shared app key, query argument or unsigned public key cannot waive a charge.
+2. Send a fresh NIP-98 proof in `X-Conduit-App-Auth` for each REST feed GET. For personal search also send the shopper’s own proof in `X-Nostr-Auth`. The app signature never supplies the user identity. ContextVM checks the verified request signer. A paid app request does not grant personal WoT.
+3. Deploy the updated binary to every replica before publishing new access modes in a shared override. Older builds do not recognize them. This build maps legacy feed modes `subscriber_or_l402` and `subscriber_only` to `app_or_l402` and `app_only` when loading rules. Existing ledger rows are unchanged. Paid user tiers, stored feed flags and wildcards no longer waive data charges. Review existing customer commitments before rollout.
+4. Check `/api/v1/payments/ruleset`. Test a 402 challenge and single-use redemption, then verify that a signed Conduit Market request receives `allowlisted_app`. For the shopping-ready preview use `?full=true` to request an invoice. No recurring API plans are issued.
 
 ---
 

@@ -100,7 +100,7 @@ docker run --rm -p 3334:3334 --env-file .env ace-relay
 | `GET /api/v1/feeds/events` | App Gate | Event Markets discovery (`active` first, then `upcoming` by `start_ts ASC`, optional `include_ended`) |
 | `GET /api/v1/feeds/events/{marketRef}/catalog` | App Gate | Verified 3-layer event catalog (`30409` + `31922/31923` + `30410` `terms_hash` + `30402`) |
 | `GET /api/v1/feeds/following` | App Gate / NIP-98 | Chronological listings from merchants followed (`kind: 3`) by `?pubkey=` or NIP-98 `me` |
-| `GET /api/v1/feeds/custom/{feedKey}` | **JSON Ruleset** | Dynamically serves any custom paid/subscriber/freemium feed in `monetization_rules.json` |
+| `GET /api/v1/feeds/custom/{feedKey}` | **JSON Ruleset** | Dynamically serves any custom application feed with optional preview in `monetization_rules.json` |
 | `GET /api/v1/merchants/{pubkey}` | App Gate | Enriched merchant profile supporting sparse fieldsets (`?fields=shipping,payment`) |
 | `POST /api/v1/merchants/{pubkey}/tags` | Signed `1985` | Stores user-signed NIP-32 store tag and relays upstream to `BRAINSTORM_TAG_RELAYS` |
 | `GET /api/v1/merchant/me/telemetry` | **NIP-98** (`27235`) | Subscription quota, itemized shopping-readiness checklist, and WoT visibility status |
@@ -110,8 +110,8 @@ docker run --rm -p 3334:3334 --env-file .env ace-relay
 | `POST /api/v1/placements/boost` | **JSON Ruleset / L402** | Purchases WoT-guarded promoted placement slot (inert while `promoted_slots.enabled=false`) |
 | `GET /api/v1/payments/status/{paymentHash}` | App Gate | Polls Supabase + live `LNBits` / `NWC` `LookupInvoice` settlement |
 | `POST /api/v1/webhooks/lnbits` | Webhook Secret | Cryptographically verified LNBits settlement callback (`X-Webhook-Secret`) |
-| `GET /api/v1/pro/wot/export` | **Subscriber or L402** | Free via NIP-98 for active `pro`/`enterprise` subscribers; per-call L402 otherwise |
-| `GET /api/v1/pro/feeds/firehose` | **Subscriber or L402** | Free via NIP-98 for active `pro`/`enterprise` subscribers; per-call L402 otherwise |
+| `GET /api/v1/pro/wot/export` | **Application or L402** | Allowlisted service signature or a per-request payment |
+| `GET /api/v1/pro/feeds/firehose` | **Application or L402** | Allowlisted service signature or a per-request payment |
 
 ---
 

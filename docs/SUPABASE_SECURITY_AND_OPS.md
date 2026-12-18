@@ -63,7 +63,7 @@ erDiagram
         text tier "pro | enterprise | custom JSON tier"
         text status "active | paused | revoked | expired"
         integer active_listing_cap "Quota granted by tier"
-        text_array entitled_capabilities "e.g. feed:firehose, wot:export, *"
+        text_array entitled_capabilities "User permissions only"
         numeric placement_boost "Ranking multiplier (>= 1.00)"
         text payment_hash FK "References payment_challenges"
         text source "l402 | contextvm_cep8 | admin_grant | promo"
@@ -120,7 +120,7 @@ Whenever ACE Relay (via L402 / ContextVM) **or** an operator in **Supabase Studi
       pubkey, tier, status, active_listing_cap, entitled_capabilities, source, notes, expires_at
   ) VALUES (
       '<64_HEX_PUBKEY>', 'pro', 'active', 250,
-      ARRAY['feed:firehose', 'wot:export', 'feed:custom:verified_ready'],
+      ARRAY[]::text[],
       'admin_grant', 'Founding merchant onboarding grant', NOW() + INTERVAL '90 days'
   );
   ```

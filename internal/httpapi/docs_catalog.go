@@ -261,6 +261,7 @@ func docsCatalog(cfg *config.Config) []docsGroup {
 					Access:      "Ruleset capability feed:custom:<feedKey>",
 					Params: []docsParam{
 						{Name: "feedKey", In: "path", Type: "string", Required: true, Description: "Custom feed key"},
+						{Name: "full", In: "query", Type: "boolean", Description: "Set true to request the L402 challenge instead of the free preview"},
 						{Name: "q", In: "query", Type: "string", Description: "Optional query override"},
 						{Name: "category", In: "query", Type: "string", Description: "Optional category override"},
 						{Name: "country", In: "query", Type: "string", Description: "ISO shopper country override"},
@@ -352,7 +353,7 @@ func docsCatalog(cfg *config.Config) []docsGroup {
 		{
 			ID:          "payments",
 			Title:       "Payments, subscriptions, and pro access",
-			Description: "L402 Lightning payment challenges and subscriber-included professional endpoints. Invoice minting requires a configured Lightning backend credential.",
+			Description: "L402 Lightning payment challenges and per-request professional endpoints. Invoice minting requires a configured Lightning backend credential.",
 			Endpoints: []docsEndpoint{
 				{
 					Method:      "POST",
@@ -456,16 +457,16 @@ func docsCatalog(cfg *config.Config) []docsGroup {
 					Method:      "GET",
 					Path:        "/api/v1/pro/wot/export",
 					Summary:     "Export WoT dataset",
-					Description: "Professional Web-of-Trust export. Active pro/enterprise subscribers can use NIP-98 for included access; other callers receive or redeem a per-call L402 challenge.",
-					Auth:        "NIP-98 subscriber or L402",
-					Access:      "subscriber_or_l402 by default",
+					Description: "Professional Web-of-Trust export. An allowlisted application signs the request. Other callers pay per request, regardless of user tier.",
+					Auth:        "X-Conduit-App-Auth or L402",
+					Access:      "app_or_l402 by default",
 					Params: []docsParam{
 						{Name: "limit", In: "query", Type: "integer", Description: "Default 100, maximum 500"},
 						{Name: "min_wot", In: "query", Type: "number", Description: "Minimum WoT score included in the export"},
 					},
 					Responses: []docsResponse{
 						{Status: "200", Description: "WoT export payload"},
-						{Status: "401", Description: "Subscriber NIP-98 authentication invalid"},
+						{Status: "401", Description: "Invalid signature or payment token"},
 						{Status: "402", Description: "L402 payment required"},
 						{Status: "503", Description: "Lightning payment rail unavailable"},
 					},
@@ -476,16 +477,16 @@ func docsCatalog(cfg *config.Config) []docsGroup {
 					Method:      "GET",
 					Path:        "/api/v1/pro/feeds/firehose",
 					Summary:     "Professional feed firehose",
-					Description: "High-volume marketplace feed access. Active pro/enterprise subscribers can use NIP-98 for included access; other callers receive or redeem a per-call L402 challenge.",
-					Auth:        "NIP-98 subscriber or L402",
-					Access:      "subscriber_or_l402 by default",
+					Description: "High-volume marketplace feed access. An allowlisted application signs the request. Other callers pay per request, regardless of user tier.",
+					Auth:        "X-Conduit-App-Auth or L402",
+					Access:      "app_or_l402 by default",
 					Params: []docsParam{
 						{Name: "limit", In: "query", Type: "integer", Description: "Default 100, maximum 250"},
 						{Name: "country", In: "query", Type: "string", Description: "ISO shopper country override"},
 					},
 					Responses: []docsResponse{
 						{Status: "200", Description: "Firehose feed payload"},
-						{Status: "401", Description: "Subscriber NIP-98 authentication invalid"},
+						{Status: "401", Description: "Invalid signature or payment token"},
 						{Status: "402", Description: "L402 payment required"},
 						{Status: "503", Description: "Lightning payment rail unavailable"},
 					},

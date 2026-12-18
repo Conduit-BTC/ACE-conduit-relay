@@ -19,7 +19,7 @@ import (
 // AccessMode governs how a feed, API endpoint, or ContextVM tool is gated:
 //   - "public":             accessible without payment or subscription
 //   - "nip98_free":         free, requires authenticated NIP-98 / Nostr pubkey
-//   - "subscriber_or_l402": free for active entitled subscribers; per-call L402 / CEP-8 invoice otherwise
+//   - "subscriber_or_l402": user purchases only. Legacy feed rules load as app_or_l402
 //   - "l402_per_call":      always requires per-call L402 / CEP-8 Lightning settlement
 //   - "subscriber_only":    restricted strictly to active entitled subscribers
 type AccessMode string
@@ -152,7 +152,7 @@ func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
 				DurationDays:             0,
 				ActiveListingCap:         freeCap,
 				PlacementBoostMultiplier: 1.0,
-				EntitledCapabilities:     []string{"feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following"},
+				EntitledCapabilities:     []string{},
 			},
 			"pro": {
 				DisplayName:              "Pro Subscriber",
@@ -160,7 +160,7 @@ func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
 				DurationDays:             30,
 				ActiveListingCap:         proCap,
 				PlacementBoostMultiplier: 1.15,
-				EntitledCapabilities:     []string{"feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following", "wot:personal", "feed:firehose", "wot:export", "feed:custom:verified_ready"},
+				EntitledCapabilities:     []string{"wot:personal"},
 			},
 			"enterprise": {
 				DisplayName:              "Enterprise Subscriber",
@@ -168,37 +168,33 @@ func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
 				DurationDays:             30,
 				ActiveListingCap:         5000,
 				PlacementBoostMultiplier: 1.25,
-				EntitledCapabilities:     []string{"*"},
+				EntitledCapabilities:     []string{"wot:personal"},
 			},
 		},
 		Capabilities: map[string]CapabilityPolicy{
 			"feed:favorites": {
-				Enabled:      true,
-				AccessMode:   AccessPublic,
-				PriceSats:    0,
-				AllowedTiers: []string{"free", "pro", "enterprise"},
-				Delivery:     DeliverySpec{FreeMaxLimit: 48, PaidMaxLimit: 100, MinWoTScore: minWoT},
+				Enabled:    true,
+				AccessMode: AccessPublic,
+				PriceSats:  0,
+				Delivery:   DeliverySpec{FreeMaxLimit: 48, PaidMaxLimit: 100, MinWoTScore: minWoT},
 			},
 			"feed:search": {
-				Enabled:      true,
-				AccessMode:   AccessPublic,
-				PriceSats:    0,
-				AllowedTiers: []string{"free", "pro", "enterprise"},
-				Delivery:     DeliverySpec{FreeMaxLimit: 100, PaidMaxLimit: 250, MinWoTScore: minWoT},
+				Enabled:    true,
+				AccessMode: AccessPublic,
+				PriceSats:  0,
+				Delivery:   DeliverySpec{FreeMaxLimit: 100, PaidMaxLimit: 250, MinWoTScore: minWoT},
 			},
 			"feed:firehose": {
-				Enabled:      true,
-				AccessMode:   AccessSubscriberOrL402,
-				PriceSats:    firehosePrice,
-				AllowedTiers: []string{"pro", "enterprise"},
-				Delivery:     DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 250, MinWoTScore: minWoT},
+				Enabled:    true,
+				AccessMode: AccessAppOrL402,
+				PriceSats:  firehosePrice,
+				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 250, MinWoTScore: minWoT},
 			},
 			"wot:export": {
-				Enabled:      true,
-				AccessMode:   AccessSubscriberOrL402,
-				PriceSats:    wotPrice,
-				AllowedTiers: []string{"pro", "enterprise"},
-				Delivery:     DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 500, MinWoTScore: minWoT},
+				Enabled:    true,
+				AccessMode: AccessAppOrL402,
+				PriceSats:  wotPrice,
+				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 500, MinWoTScore: minWoT},
 			},
 			"subscription:pro": {
 				Enabled:    true,
@@ -251,6 +247,7 @@ func (e *Engine) LoadFromJSON(raw []byte, source string) error {
 	if parsed.Capabilities == nil {
 		parsed.Capabilities = map[string]CapabilityPolicy{}
 	}
+	separateApplicationAccess(&parsed)
 	if parsed.Placement.PromotedSlots.DisclosureLabel == "" {
 		parsed.Placement.PromotedSlots.DisclosureLabel = "promoted"
 	}
@@ -334,6 +331,9 @@ func (e *Engine) Placement() PlacementPolicy {
 // IsSubscriberEntitled checks whether `pubkey` holds an active unexpired subscription in
 // `public.subscriber_entitlements` (or `public.profiles`) granting access to `capabilityKey`.
 func (e *Engine) IsSubscriberEntitled(ctx context.Context, db *pgxpool.Pool, pubkey string, capabilityKey string) (bool, string) {
+	if IsApplicationCapability(capabilityKey) {
+		return false, ""
+	}
 	pubkey = strings.ToLower(strings.TrimSpace(pubkey))
 	if db == nil || !nostr.IsValid32ByteHex(pubkey) {
 		return false, ""
@@ -382,6 +382,9 @@ func (e *Engine) IsSubscriberEntitled(ctx context.Context, db *pgxpool.Pool, pub
 }
 
 func (e *Engine) tierOrCapsGrant(tier string, rowCaps []string, capabilityKey string, capPol CapabilityPolicy, hasCap bool) bool {
+	if IsApplicationCapability(capabilityKey) {
+		return false
+	}
 	if slices.Contains(rowCaps, "*") || slices.Contains(rowCaps, capabilityKey) {
 		return true
 	}
@@ -413,7 +416,7 @@ func (e *Engine) GrantSubscriptionEntitlement(
 			DurationDays:             30,
 			ActiveListingCap:         250,
 			PlacementBoostMultiplier: 1.0,
-			EntitledCapabilities:     []string{"feed:firehose", "wot:export"},
+			EntitledCapabilities:     []string{},
 		}
 	}
 	if tierSpec.DurationDays <= 0 {
