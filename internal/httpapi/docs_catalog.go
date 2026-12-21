@@ -49,13 +49,13 @@ type docsGroup struct {
 
 func docsCatalog(cfg *config.Config) []docsGroup {
 	requireUpgradeNIP98 := cfg != nil && cfg.NIP98AuthEnabled && cfg.NIP98RequireOnUpgrade
-	upgradeAuthDesc := "Unauthenticated or NIP-98 on initial 402 challenge; L402 (plus optional X-Nostr-Auth NIP-98) on redemption"
-	upgradeSecuritySets := [][]string{{}, {"NIP98"}, {"L402"}, {"L402", "NIP98Header"}}
-	upgradeExample := "curl -i -X POST \"$ACE_API/subscriptions/upgrade\" \\\n  -H 'Content-Type: application/json' \\\n  --data '{\"pubkey\":\"<64-hex-pubkey>\",\"tier\":\"pro\"}'\n\n# After paying the BOLT11 invoice, retry with:\n# Authorization: L402 <macaroon>:<hex-preimage>"
+	upgradeAuthDesc := "Unauthenticated or NIP-98 on initial 402 challenge; L402 plus signed X-Nostr-Auth on redemption"
+	upgradeSecuritySets := [][]string{{}, {"NIP98"}, {"NIP98Header"}, {"L402", "NIP98Header"}}
+	upgradeExample := "curl -i -X POST \"$ACE_API/subscriptions/upgrade\" \\\n  -H 'Content-Type: application/json' \\\n  --data '{\"pubkey\":\"<64-hex-pubkey>\",\"tier\":\"artisan\"}'\n\n# After paying the BOLT11 invoice, retry with:\n# Authorization: L402 <macaroon>:<hex-preimage>\n# X-Nostr-Auth: Nostr <signed-request>"
 	if requireUpgradeNIP98 {
 		upgradeAuthDesc = "NIP-98 required on initial 402 challenge across all subscription tiers; L402 + fresh X-Nostr-Auth NIP-98 required on redemption (enforced on this deployment)"
 		upgradeSecuritySets = [][]string{{"NIP98"}, {"NIP98Header"}, {"L402", "NIP98Header"}}
-		upgradeExample = "# 1. Request invoice challenge with single-use NIP-98 signature:\ncurl -i -X POST \"$ACE_API/subscriptions/upgrade\" \\\n  -H 'Authorization: Nostr <base64-kind-27235-for-challenge>' \\\n  -H 'Content-Type: application/json' \\\n  --data '{\"pubkey\":\"<64-hex-pubkey>\",\"tier\":\"pro\"}'\n\n# 2. After paying the BOLT11 invoice, sign a fresh single-use kind:27235 event and retry with:\n# Authorization: L402 <macaroon>:<hex-preimage>\n# X-Nostr-Auth: Nostr <fresh-base64-kind-27235-for-redemption>"
+		upgradeExample = "# 1. Request invoice challenge with single-use NIP-98 signature:\ncurl -i -X POST \"$ACE_API/subscriptions/upgrade\" \\\n  -H 'Authorization: Nostr <base64-kind-27235-for-challenge>' \\\n  -H 'Content-Type: application/json' \\\n  --data '{\"pubkey\":\"<64-hex-pubkey>\",\"tier\":\"artisan\"}'\n\n# 2. After paying the BOLT11 invoice, sign a fresh single-use kind:27235 event and retry with:\n# Authorization: L402 <macaroon>:<hex-preimage>\n# X-Nostr-Auth: Nostr <fresh-base64-kind-27235-for-redemption>"
 	}
 
 	return []docsGroup{
@@ -333,7 +333,7 @@ func docsCatalog(cfg *config.Config) []docsGroup {
 					Method:      "GET",
 					Path:        "/api/v1/merchant/me/telemetry",
 					Summary:     "Authenticated merchant telemetry",
-					Description: "Returns the authenticated merchant's effective subscription tier and listing capacity usage (free and expired accounts use the configured free-tier cap, default 25; active paid entitlements report their granted cap), shopping-readiness checklist, WoT visibility score, and publication eligibility.",
+					Description: "Returns the authenticated merchant's effective subscription tier and listing capacity usage (free and expired accounts use the configured free-tier cap, default 21; active paid entitlements report their granted cap), shopping-readiness checklist, WoT visibility score, and publication eligibility.",
 					Auth:        "NIP-98 required",
 					Access:      "Merchant-private",
 					Responses: []docsResponse{
@@ -349,21 +349,21 @@ func docsCatalog(cfg *config.Config) []docsGroup {
 		},
 		{
 			ID:          "payments",
-			Title:       "Payments, subscriptions, and pro access",
+			Title:       "Payments, subscriptions, and paid access",
 			Description: "L402 Lightning payment challenges and subscriber-included professional endpoints. Invoice minting requires a configured Lightning backend credential.",
 			Endpoints: []docsEndpoint{
 				{
 					Method:      "POST",
 					Path:        "/api/v1/subscriptions/upgrade",
 					Summary:     "Upgrade merchant subscription",
-					Description: "Without payment proof, returns HTTP 402 with an L402 macaroon and BOLT11 invoice bound to the target merchant pubkey (supplied in the JSON body, ?pubkey= query parameter, or NIP-98 signature). After paying, retry with Authorization: L402 <macaroon>:<hex-preimage>. When NIP98_REQUIRE_ON_UPGRADE=true, both the initial challenge request and the paid retry require distinct single-use NIP-98 signatures (pass X-Nostr-Auth: Nostr <base64-kind-27235> alongside Authorization: L402 on redemption).",
+					Description: "Without payment proof, returns HTTP 402 with an L402 macaroon and BOLT11 invoice bound to the target merchant pubkey (supplied in the JSON body, ?pubkey= query parameter, or NIP-98 signature). A paid retry replaces the current grant. Send Authorization: L402 <macaroon>:<hex-preimage> and a fresh X-Nostr-Auth proof from the target key. When NIP98_REQUIRE_ON_UPGRADE=true, both the initial challenge request and the paid retry require distinct single-use NIP-98 signatures (pass X-Nostr-Auth: Nostr <base64-kind-27235> alongside Authorization: L402 on redemption).",
 					Auth:        upgradeAuthDesc,
 					Access:      "L402 protected",
 					Params: []docsParam{
 						{Name: "pubkey", In: "query", Type: "string", Description: "Optional 64-hex target merchant pubkey alternative to JSON body pubkey"},
-						{Name: "tier", In: "query", Type: "string", Description: "Optional subscription tier alternative to JSON body tier (defaults to pro)"},
+						{Name: "tier", In: "query", Type: "string", Description: "Optional subscription tier alternative to JSON body tier (defaults to artisan)"},
 					},
-					RequestBody: "{\"pubkey\": \"<64-hex merchant pubkey>\", \"tier\": \"pro\"}. Target pubkey must be supplied via JSON body pubkey, ?pubkey= query parameter, NIP-98 signature, or macaroon caveat; tier precedence is JSON body tier -> ?tier= query parameter -> server default pro.",
+					RequestBody: "{\"pubkey\": \"<64-hex merchant pubkey>\", \"tier\": \"artisan\"}. Target pubkey must be supplied via JSON body pubkey, ?pubkey= query parameter, NIP-98 signature, or macaroon caveat; tier precedence is JSON body tier -> ?tier= query parameter -> server default artisan.",
 					RequestBodySchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -374,17 +374,17 @@ func docsCatalog(cfg *config.Config) []docsGroup {
 							},
 							"tier": map[string]any{
 								"type":        "string",
-								"description": "Optional purchasable tier key from the active monetization ruleset (e.g. pro, enterprise). Overrides ?tier= when set; server defaults to pro when neither is provided.",
+								"description": "Optional purchasable tier key from the active monetization ruleset (craftsman, artisan, guildmaster, patron). Overrides ?tier= when set; server defaults to artisan when neither is provided.",
 							},
 						},
 					},
 					RequestBodyExample: map[string]any{
 						"pubkey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-						"tier":   "pro",
+						"tier":   "artisan",
 					},
 					RequestBodyOptional: true,
 					Responses: []docsResponse{
-						{Status: "200", Description: "Subscription entitlement created or extended"},
+						{Status: "200", Description: "Subscription grant replaced for the target key"},
 						{Status: "400", Description: "Missing/invalid 64-hex pubkey, malformed body, or unsupported tier"},
 						{Status: "401", Description: "Invalid L402 token or missing/invalid NIP-98 proof"},
 						{Status: "402", Description: "Initial L402 invoice challenge"},

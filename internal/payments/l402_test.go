@@ -55,7 +55,7 @@ func (m *mockLightning) LookupInvoice(_ context.Context, paymentHash string) (*I
 	return &InvoiceStatus{
 		Settled:     paymentHash == m.lastHash,
 		Preimage:    m.lastPreimage,
-		AmountSats:  21000,
+		AmountSats:  11111,
 		PaymentHash: paymentHash,
 	}, nil
 }
@@ -63,7 +63,7 @@ func (m *mockLightning) LookupInvoice(_ context.Context, paymentHash string) (*I
 func TestL402HardenedSecurityLifecycle(t *testing.T) {
 	// 1. Weak or placeholder L402_SECRET_KEY MUST be rejected
 	weakSvc := NewL402Service(&config.Config{L402SecretKey: placeholderL402Secret}, nil, newMockLightning())
-	if _, err := weakSvc.MintChallenge(context.Background(), "l402", "subscription_pro", 21000, "", "", ""); err == nil {
+	if _, err := weakSvc.MintChallenge(context.Background(), "l402", "subscription_artisan", 11111, "", "", ""); err == nil {
 		t.Fatalf("expected placeholder L402_SECRET_KEY to be rejected")
 	}
 
@@ -76,7 +76,7 @@ func TestL402HardenedSecurityLifecycle(t *testing.T) {
 	svc := NewL402Service(cfg, nil, mockLN)
 
 	merchPK := nostr.GetPublicKey(nostr.Generate()).Hex()
-	protected := svc.RequirePayment(21000, "subscription_pro")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	protected := svc.RequirePayment(11111, "subscription_artisan")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		bound, ok := GetBoundPayerPubkey(r.Context())
 		if !ok || bound != merchPK {
 			t.Fatalf("expected bound payer pubkey %s, got %s", merchPK, bound)
@@ -93,7 +93,7 @@ func TestL402HardenedSecurityLifecycle(t *testing.T) {
 	}
 
 	// 3. Mint challenge & verify valid L402 <macaroon>:<preimage> succeeds ONCE and blocks replay
-	bundle, err := svc.MintChallenge(context.Background(), "l402", "subscription_pro", 21000, merchPK, "", "")
+	bundle, err := svc.MintChallenge(context.Background(), "l402", "subscription_artisan", 11111, merchPK, "", "")
 	if err != nil {
 		t.Fatalf("MintChallenge failed: %v", err)
 	}
@@ -119,8 +119,8 @@ func TestL402HardenedSecurityLifecycle(t *testing.T) {
 	// 4. Cross-capability & insufficient-amount downgrade attacks MUST fail
 	cheapBundle, _ := svc.MintChallenge(context.Background(), "l402", "wot_export", 10, "", "", "")
 	cheapToken := cheapBundle.MacaroonB64 + ":" + mockLN.Preimage()
-	if _, _, err := svc.VerifyAndConsumeL402Token(context.Background(), cheapToken, "subscription_pro", 21000); err == nil {
-		t.Fatalf("expected 10-sat wot_export token to be rejected on 21000-sat subscription_pro")
+	if _, _, err := svc.VerifyAndConsumeL402Token(context.Background(), cheapToken, "subscription_artisan", 11111); err == nil {
+		t.Fatalf("expected 10-sat wot_export token to be rejected on 11111-sat subscription_artisan")
 	}
 
 	// 5. Path traversal / non-hex payment_hash MUST be rejected before outbound LNBits HTTP call
@@ -130,7 +130,7 @@ func TestL402HardenedSecurityLifecycle(t *testing.T) {
 	}
 
 	// 6. VerifyAndConsumeL402TokenForActor MUST NOT burn a valid paid token when requiredPubkey mismatches macaroon pubkey
-	actorBundle, err := svc.MintChallenge(context.Background(), "l402", "subscription_pro", 21000, merchPK, "", "")
+	actorBundle, err := svc.MintChallenge(context.Background(), "l402", "subscription_artisan", 11111, merchPK, "", "")
 	if err != nil {
 		t.Fatalf("MintChallenge failed: %v", err)
 	}
@@ -139,11 +139,11 @@ func TestL402HardenedSecurityLifecycle(t *testing.T) {
 	if gotPeek := PeekMacaroonPubkey(actorToken); gotPeek != merchPK {
 		t.Fatalf("expected PeekMacaroonPubkey=%s, got %s", merchPK, gotPeek)
 	}
-	if _, _, err := svc.VerifyAndConsumeL402TokenForActor(context.Background(), actorToken, "subscription_pro", 21000, otherPK); err == nil {
+	if _, _, err := svc.VerifyAndConsumeL402TokenForActor(context.Background(), actorToken, "subscription_artisan", 11111, otherPK); err == nil {
 		t.Fatalf("expected pubkey mismatch to fail")
 	}
 	// Token must STILL be redeemable by the rightful bound pubkey!
-	if _, _, err := svc.VerifyAndConsumeL402TokenForActor(context.Background(), actorToken, "subscription_pro", 21000, merchPK); err != nil {
+	if _, _, err := svc.VerifyAndConsumeL402TokenForActor(context.Background(), actorToken, "subscription_artisan", 11111, merchPK); err != nil {
 		t.Fatalf("expected unburned token to remain redeemable by rightful pubkey, got %v", err)
 	}
 }

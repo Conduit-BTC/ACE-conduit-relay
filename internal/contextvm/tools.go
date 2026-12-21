@@ -50,10 +50,11 @@ func (s *Server) handleToolCall(
 		reqTier, _ := args["tier"].(string)
 		reqTier = strings.ToLower(strings.TrimSpace(reqTier))
 		if reqTier == "" {
-			reqTier = "pro"
+			reqTier = "artisan"
 		}
 		tSpec, ok := s.rules.Tier(reqTier)
-		if !ok || tSpec.PriceSats <= 0 {
+		policy, configured := s.rules.Capability("subscription:" + reqTier)
+		if !ok || tSpec.PriceSats <= 0 || tSpec.DurationDays <= 0 || (configured && !policy.Enabled) {
 			s.sendResponse(ev.PubKey, ev.ID.Hex(), encrypted, extraTags, map[string]any{
 				"jsonrpc": "2.0",
 				"id":      rpcReq.ID,
@@ -317,7 +318,7 @@ func (s *Server) executeTool(ctx context.Context, callerPubkey string, toolName 
 			return v
 		}()))
 		if tierName == "" {
-			tierName = "pro"
+			tierName = "artisan"
 		}
 		tierSpec, err := s.rules.GrantSubscriptionEntitlement(ctx, s.db, pk, tierName, "contextvm_cep8", paymentHash)
 		if err != nil {
