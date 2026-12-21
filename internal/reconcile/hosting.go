@@ -20,6 +20,13 @@ func (r *Reconciler) saveMarket(ctx context.Context, db *pgxpool.Pool, ev nostr.
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 30409))`, ev.PubKey.Hex()); err != nil {
 			return err
 		}
+		var alreadyStored bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM public.event_markets WHERE event_id=$1)`, ev.ID.Hex()).Scan(&alreadyStored); err != nil {
+			return err
+		}
+		if alreadyStored {
+			return nil
+		}
 		scoped := *r
 		scoped.db = tx
 		if err := scoped.CheckMarketHost(ctx, ev); err != nil {
