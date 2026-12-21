@@ -54,7 +54,7 @@ func (s *Server) handleToolCall(
 		}
 		tSpec, ok := s.rules.Tier(reqTier)
 		policy, configured := s.rules.Capability("subscription:" + reqTier)
-		if !ok || tSpec.PriceSats <= 0 || (configured && !policy.Enabled) {
+		if !ok || tSpec.PriceSats <= 0 || tSpec.DurationDays <= 0 || (configured && !policy.Enabled) {
 			s.sendResponse(ev.PubKey, ev.ID.Hex(), encrypted, extraTags, map[string]any{
 				"jsonrpc": "2.0",
 				"id":      rpcReq.ID,
