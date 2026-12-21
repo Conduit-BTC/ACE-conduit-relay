@@ -8,9 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
-	"fiatjaf.com/nostr"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/db"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -33,6 +31,9 @@ const (
 )
 
 type TierSpec struct {
+	OpenMarketCap            int      `json:"open_market_cap"`
+	MerchantsPerMarketCap    int      `json:"merchants_per_market_cap"`
+	CommercialHostingAllowed bool     `json:"commercial_hosting_allowed"`
 	DisplayName              string   `json:"display_name"`
 	PriceSats                int64    `json:"price_sats"`
 	DurationDays             int      `json:"duration_days"`
@@ -56,12 +57,11 @@ type DeliverySpec struct {
 }
 
 type CapabilityPolicy struct {
-	Enabled      bool             `json:"enabled"`
-	AccessMode   AccessMode       `json:"access_mode"`
-	PriceSats    int64            `json:"price_sats"`
-	AllowedTiers []string         `json:"allowed_tiers,omitempty"`
-	QueryFilter  *QueryFilterSpec `json:"query_filter,omitempty"`
-	Delivery     DeliverySpec     `json:"delivery"`
+	Enabled     bool             `json:"enabled"`
+	AccessMode  AccessMode       `json:"access_mode"`
+	PriceSats   int64            `json:"price_sats"`
+	QueryFilter *QueryFilterSpec `json:"query_filter,omitempty"`
+	Delivery    DeliverySpec     `json:"delivery"`
 }
 
 type PromotedSlotsSpec struct {
@@ -173,32 +173,28 @@ func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
 		},
 		Capabilities: map[string]CapabilityPolicy{
 			"feed:favorites": {
-				Enabled:      true,
-				AccessMode:   AccessPublic,
-				PriceSats:    0,
-				AllowedTiers: []string{"free", "pro", "enterprise"},
-				Delivery:     DeliverySpec{FreeMaxLimit: 48, PaidMaxLimit: 100, MinWoTScore: minWoT},
+				Enabled:    true,
+				AccessMode: AccessPublic,
+				PriceSats:  0,
+				Delivery:   DeliverySpec{FreeMaxLimit: 48, PaidMaxLimit: 100, MinWoTScore: minWoT},
 			},
 			"feed:search": {
-				Enabled:      true,
-				AccessMode:   AccessPublic,
-				PriceSats:    0,
-				AllowedTiers: []string{"free", "pro", "enterprise"},
-				Delivery:     DeliverySpec{FreeMaxLimit: 100, PaidMaxLimit: 250, MinWoTScore: minWoT},
+				Enabled:    true,
+				AccessMode: AccessPublic,
+				PriceSats:  0,
+				Delivery:   DeliverySpec{FreeMaxLimit: 100, PaidMaxLimit: 250, MinWoTScore: minWoT},
 			},
 			"feed:firehose": {
-				Enabled:      true,
-				AccessMode:   AccessSubscriberOrL402,
-				PriceSats:    firehosePrice,
-				AllowedTiers: []string{"pro", "enterprise"},
-				Delivery:     DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 250, MinWoTScore: minWoT},
+				Enabled:    true,
+				AccessMode: AccessSubscriberOrL402,
+				PriceSats:  firehosePrice,
+				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 250, MinWoTScore: minWoT},
 			},
 			"wot:export": {
-				Enabled:      true,
-				AccessMode:   AccessSubscriberOrL402,
-				PriceSats:    wotPrice,
-				AllowedTiers: []string{"pro", "enterprise"},
-				Delivery:     DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 500, MinWoTScore: minWoT},
+				Enabled:    true,
+				AccessMode: AccessSubscriberOrL402,
+				PriceSats:  wotPrice,
+				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 500, MinWoTScore: minWoT},
 			},
 			"subscription:pro": {
 				Enabled:    true,
@@ -206,10 +202,9 @@ func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
 				PriceSats:  proPrice,
 			},
 			"placement:boost": {
-				Enabled:      false,
-				AccessMode:   AccessL402PerCall,
-				PriceSats:    1000,
-				AllowedTiers: []string{"pro", "enterprise"},
+				Enabled:    false,
+				AccessMode: AccessL402PerCall,
+				PriceSats:  1000,
 			},
 		},
 		Placement: PlacementPolicy{
@@ -298,7 +293,6 @@ func cloneRuleset(in MonetizationRuleset) MonetizationRuleset {
 	if in.Capabilities != nil {
 		out.Capabilities = make(map[string]CapabilityPolicy, len(in.Capabilities))
 		for k, v := range in.Capabilities {
-			v.AllowedTiers = slices.Clone(v.AllowedTiers)
 			v.Delivery.RedactFieldsWhenUnpaid = slices.Clone(v.Delivery.RedactFieldsWhenUnpaid)
 			if v.QueryFilter != nil {
 				qf := *v.QueryFilter
@@ -331,170 +325,33 @@ func (e *Engine) Placement() PlacementPolicy {
 	return e.current.Placement
 }
 
-// IsSubscriberEntitled checks whether `pubkey` holds an active unexpired subscription in
-// `public.subscriber_entitlements` (or `public.profiles`) granting access to `capabilityKey`.
-func (e *Engine) IsSubscriberEntitled(ctx context.Context, db *pgxpool.Pool, pubkey string, capabilityKey string) (bool, string) {
-	pubkey = strings.ToLower(strings.TrimSpace(pubkey))
-	if db == nil || !nostr.IsValid32ByteHex(pubkey) {
+func (e *Engine) IsSubscriberEntitled(ctx context.Context, db *pgxpool.Pool, pubkey, key string) (bool, string) {
+	if db == nil {
 		return false, ""
 	}
-	capPol, hasCap := e.Capability(capabilityKey)
-
-	// 1. Check explicit `public.subscriber_entitlements` ledger first (enforcing profile moderation status)
-	rows, err := db.Query(ctx, `
-		SELECT se.tier, se.entitled_capabilities
-		FROM public.subscriber_entitlements se
-		JOIN public.profiles p ON p.pubkey = se.pubkey
-		WHERE se.pubkey = $1
-		  AND p.policy_status = 'allowed'
-		  AND se.status = 'active'
-		  AND se.starts_at <= NOW()
-		  AND se.expires_at > NOW()
-		ORDER BY se.expires_at DESC`, pubkey)
-	if err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var tier string
-			var caps []string
-			if rows.Scan(&tier, &caps) == nil {
-				if e.tierOrCapsGrant(tier, caps, capabilityKey, capPol, hasCap) {
-					return true, tier
-				}
-			}
-		}
-	}
-
-	// 2. Fallback check against `public.profiles` active subscription state
-	var profTier string
-	var profExp *time.Time
-	if err := db.QueryRow(ctx, `
-		SELECT subscription_tier, subscription_expires_at
-		FROM public.profiles
-		WHERE pubkey = $1 AND policy_status = 'allowed'`, pubkey).Scan(&profTier, &profExp); err == nil {
-		if profTier != "" && profTier != "free" && (profExp == nil || time.Now().Before(*profExp)) {
-			if e.tierOrCapsGrant(profTier, nil, capabilityKey, capPol, hasCap) {
-				return true, profTier
-			}
-		}
-	}
-
-	return false, ""
+	var label string
+	err := db.QueryRow(ctx, `SELECT tier FROM private.active_grants WHERE pubkey=$1 AND $2=ANY(entitled_capabilities)`, pubkey, key).Scan(&label)
+	return err == nil, label
 }
 
-func (e *Engine) tierOrCapsGrant(tier string, rowCaps []string, capabilityKey string, capPol CapabilityPolicy, hasCap bool) bool {
-	if slices.Contains(rowCaps, "*") || slices.Contains(rowCaps, capabilityKey) {
-		return true
+// GrantSubscriptionEntitlement snapshots a settled direct purchase. Account
+// Management supplies its own explicit values to the same atomic database write.
+func (e *Engine) GrantSubscriptionEntitlement(ctx context.Context, db *pgxpool.Pool, pubkey, tierName, source, paymentHash string) (TierSpec, error) {
+	if source != "l402" && source != "contextvm_cep8" {
+		return TierSpec{}, fmt.Errorf("direct purchase requires relay settlement")
 	}
-	if hasCap && len(capPol.AllowedTiers) > 0 && slices.Contains(capPol.AllowedTiers, tier) {
-		return true
+	spec, ok := e.Tier(tierName)
+	if !ok || spec.PriceSats <= 0 || spec.DurationDays <= 0 {
+		return TierSpec{}, fmt.Errorf("unknown or non-purchasable tier %q", tierName)
 	}
-	if tierSpec, ok := e.Tier(tier); ok {
-		if slices.Contains(tierSpec.EntitledCapabilities, "*") || slices.Contains(tierSpec.EntitledCapabilities, capabilityKey) {
-			return true
-		}
-	}
-	return false
-}
-
-// GrantSubscriptionEntitlement records a newly purchased or granted subscription in `public.subscriber_entitlements`
-// (which triggers `private.sync_profile_from_entitlement()` and updates `public.profiles`).
-func (e *Engine) GrantSubscriptionEntitlement(
-	ctx context.Context,
-	db *pgxpool.Pool,
-	pubkey string,
-	tierName string,
-	source string,
-	paymentHash string,
-) (TierSpec, error) {
-	tierSpec, ok := e.Tier(tierName)
-	if !ok {
-		tierSpec = TierSpec{
-			DisplayName:              tierName,
-			DurationDays:             30,
-			ActiveListingCap:         250,
-			PlacementBoostMultiplier: 1.0,
-			EntitledCapabilities:     []string{"feed:firehose", "wot:export"},
-		}
-	}
-	if tierSpec.DurationDays <= 0 {
-		tierSpec.DurationDays = 30
-	}
-	if tierSpec.PlacementBoostMultiplier < 1.0 {
-		tierSpec.PlacementBoostMultiplier = 1.0
-	}
-
 	if db == nil {
-		return tierSpec, nil
+		return spec, nil
 	}
-
-	tx, err := db.Begin(ctx)
-	if err != nil {
-		return tierSpec, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	freeCap := 25
-	if e.cfg != nil && e.cfg.FreeTierListingCap > 0 {
-		freeCap = e.cfg.FreeTierListingCap
-	}
-
-	// Ensure profile row exists and promote buyer -> merchant (preserving admin).
-	// `subscription_tier`, `active_listing_cap`, and `subscription_expires_at` are synchronized
-	// authoritatively by `trg_sync_profile_entitlement` upon inserting into `subscriber_entitlements`.
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO public.profiles (pubkey, role, active_listing_cap)
-		VALUES ($1, 'merchant', $2)
-		ON CONFLICT (pubkey) DO UPDATE SET
-			role = CASE WHEN public.profiles.role = 'admin' THEN 'admin' ELSE 'merchant' END`,
-		pubkey, freeCap); err != nil {
-		return tierSpec, err
-	}
-
-	var payHashPtr *string
-	if strings.TrimSpace(paymentHash) != "" {
-		h := strings.ToLower(strings.TrimSpace(paymentHash))
-		payHashPtr = &h
-
-		var alreadyGranted bool
-		if err := tx.QueryRow(ctx, `
-			SELECT EXISTS (
-				SELECT 1 FROM public.subscriber_entitlements WHERE payment_hash = $1
-			)`, h).Scan(&alreadyGranted); err == nil && alreadyGranted {
-			return tierSpec, tx.Commit(ctx)
-		}
-	}
-	caps := tierSpec.EntitledCapabilities
-	if caps == nil {
-		caps = []string{}
-	}
-
-	// Stack renewal duration onto any active unexpired entitlement for the same (pubkey, tier)
-	// so early renewals never lose remaining paid days when `trg_sync_profile_entitlement` fires.
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO public.subscriber_entitlements (
-			pubkey, tier, status, active_listing_cap, entitled_capabilities,
-			placement_boost, payment_hash, source, starts_at, expires_at
-		) VALUES (
-			$1, $2, 'active', $3, $4,
-			$5, $6, $7, NOW(),
-			GREATEST(
-				COALESCE((
-					SELECT MAX(se.expires_at)
-					FROM public.subscriber_entitlements se
-					WHERE se.pubkey = $1
-					  AND se.tier = $2
-					  AND se.status = 'active'
-					  AND se.expires_at > NOW()
-				), NOW()),
-				NOW()
-			) + ($8 || ' days')::interval
-		)`,
-		pubkey, tierName, tierSpec.ActiveListingCap, caps,
-		tierSpec.PlacementBoostMultiplier, payHashPtr, source, fmt.Sprintf("%d", tierSpec.DurationDays)); err != nil {
-		return tierSpec, err
-	}
-
-	return tierSpec, tx.Commit(ctx)
+	_, err := db.Exec(ctx, `SELECT private.replace_grant($1,$2,$3,NULL,NULLIF($4,''),
+    now(), now()+make_interval(days => $5), $6,$7,$8,$9,COALESCE($10::text[],'{}'),$11)`,
+		pubkey, tierName, source, paymentHash, spec.DurationDays, spec.ActiveListingCap, spec.OpenMarketCap,
+		spec.MerchantsPerMarketCap, spec.CommercialHostingAllowed, spec.EntitledCapabilities, max(1, spec.PlacementBoostMultiplier))
+	return spec, err
 }
 
 // ApplyDeliveryRules filters, caps, and optionally redacts fields from feed items based on the active JSON ruleset.

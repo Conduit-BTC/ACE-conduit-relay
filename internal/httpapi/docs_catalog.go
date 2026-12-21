@@ -384,7 +384,7 @@ func docsCatalog(cfg *config.Config) []docsGroup {
 					},
 					RequestBodyOptional: true,
 					Responses: []docsResponse{
-						{Status: "200", Description: "Subscription entitlement created or extended"},
+						{Status: "200", Description: "Subscription grant replaced for the target key"},
 						{Status: "400", Description: "Missing/invalid 64-hex pubkey, malformed body, or unsupported tier"},
 						{Status: "401", Description: "Invalid L402 token or missing/invalid NIP-98 proof"},
 						{Status: "402", Description: "Initial L402 invoice challenge"},
