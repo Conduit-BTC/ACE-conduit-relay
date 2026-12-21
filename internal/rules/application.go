@@ -32,6 +32,14 @@ func (e *Engine) ApplicationPolicy(key string, fallback int64) CapabilityPolicy 
 		}
 	}
 	switch pol.AccessMode {
+	case AccessMode("subscriber_or_l402"):
+		pol.AccessMode = AccessAppOrL402
+		if pol.PriceSats <= 0 {
+			pol.PriceSats = fallback
+		}
+		if pol.PriceSats <= 0 {
+			pol.Enabled = false
+		}
 	case AccessAppOrL402, AccessL402PerCall:
 		if pol.PriceSats <= 0 {
 			pol.PriceSats = fallback
