@@ -152,7 +152,7 @@ func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
 				DurationDays:             0,
 				ActiveListingCap:         freeCap,
 				PlacementBoostMultiplier: 1.0,
-				EntitledCapabilities:     []string{"feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following"},
+				EntitledCapabilities:     []string{},
 			},
 			"craftsman": {
 				DisplayName:              "Craftsman",
@@ -169,8 +169,8 @@ func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
 				PriceSats:                artisanPrice,
 				DurationDays:             30,
 				ActiveListingCap:         artisanCap,
-				PlacementBoostMultiplier: 1.15,
-				EntitledCapabilities:     []string{"feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following", "feed:firehose", "wot:export", "feed:custom:verified_ready"},
+				PlacementBoostMultiplier: 1.0,
+				EntitledCapabilities:     []string{"wot:personal"},
 			},
 			"guildmaster": {
 				OpenMarketCap:            2,
@@ -191,8 +191,8 @@ func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
 				PriceSats:                42000,
 				DurationDays:             30,
 				ActiveListingCap:         config.DefaultPatronListingCap,
-				PlacementBoostMultiplier: 1.25,
-				EntitledCapabilities:     []string{"*"},
+				PlacementBoostMultiplier: 1.0,
+				EntitledCapabilities:     []string{"wot:personal"},
 			},
 		},
 		Capabilities: map[string]CapabilityPolicy{
@@ -375,7 +375,9 @@ func (e *Engine) GrantSubscriptionEntitlement(ctx context.Context, db *pgxpool.P
 		return spec, nil
 	}
 	_, err := db.Exec(ctx, `SELECT private.replace_grant($1,$2,$3,NULL,NULLIF($4,''),
-    now(), now()+make_interval(days => $5), $6,$7,$8,$9,COALESCE($10::text[],'{}'),$11)`,
+    COALESCE((SELECT starts_at FROM private.active_grants WHERE pubkey=$1 AND tier=$2 AND source IN ('l402','contextvm_cep8')), now()),
+    GREATEST(COALESCE((SELECT expires_at FROM private.active_grants WHERE pubkey=$1 AND tier=$2 AND source IN ('l402','contextvm_cep8')), now()), now()) + make_interval(days => $5),
+    $6,$7,$8,$9,COALESCE($10::text[],'{}'),$11)`,
 		pubkey, tierName, source, paymentHash, spec.DurationDays, spec.ActiveListingCap, spec.OpenMarketCap,
 		spec.MerchantsPerMarketCap, spec.CommercialHostingAllowed, spec.EntitledCapabilities, max(1, spec.PlacementBoostMultiplier))
 	return spec, err

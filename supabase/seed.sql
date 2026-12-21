@@ -40,7 +40,7 @@ VALUES (
           "merchants_per_market_cap": 0,
           "commercial_hosting_allowed": false,
           "placement_boost_multiplier": 1.0,
-          "entitled_capabilities": ["feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following"]
+          "entitled_capabilities": []
         },
         "craftsman": {
           "display_name": "Craftsman",
@@ -61,8 +61,8 @@ VALUES (
           "open_market_cap": 1,
           "merchants_per_market_cap": 25,
           "commercial_hosting_allowed": false,
-          "placement_boost_multiplier": 1.15,
-          "entitled_capabilities": ["feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following", "feed:firehose", "wot:export", "feed:custom:verified_ready"]
+          "placement_boost_multiplier": 1.0,
+          "entitled_capabilities": ["wot:personal"]
         },
         "guildmaster": {
           "display_name": "Guildmaster",
@@ -83,8 +83,8 @@ VALUES (
           "open_market_cap": 3,
           "merchants_per_market_cap": 250,
           "commercial_hosting_allowed": true,
-          "placement_boost_multiplier": 1.25,
-          "entitled_capabilities": ["*"]
+          "placement_boost_multiplier": 1.0,
+          "entitled_capabilities": ["wot:personal"]
         }
       },
       "capabilities": {

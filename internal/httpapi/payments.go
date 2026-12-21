@@ -35,6 +35,12 @@ func (d *Dependencies) handlePaymentDiscovery(w http.ResponseWriter, r *http.Req
 	if c, ok := ruleset.Capabilities["feed:firehose"]; ok && c.PriceSats > 0 {
 		firehosePrice = c.PriceSats
 	}
+	subscriptions := make(map[string]int64, len(ruleset.Tiers))
+	for id, t := range ruleset.Tiers {
+		if t.PriceSats > 0 {
+			subscriptions[id] = t.PriceSats
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"lightning_provider": d.Cfg.LightningProvider,
 		"ruleset_id":         ruleset.RulesetID,
@@ -42,6 +48,7 @@ func (d *Dependencies) handlePaymentDiscovery(w http.ResponseWriter, r *http.Req
 		"ruleset_source":     rulesSource,
 		"l402": map[string]any{
 			"subscription_artisan_sats": artisanPrice,
+			"subscriptions_sats":        subscriptions,
 			"wot_export_sats":           wotPrice,
 			"firehose_query_sats":       firehosePrice,
 			"endpoints": map[string]string{
