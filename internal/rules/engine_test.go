@@ -70,8 +70,8 @@ func TestLoadJSONRulesetAndDeliveryRedaction(t *testing.T) {
 	}
 
 	// 5. Snapshot must return an isolated deep copy
-	snap.Tiers["pro"] = TierSpec{PriceSats: 1}
-	if currentPro, _ := eng.Tier("pro"); currentPro.PriceSats == 1 {
+	snap.Tiers["artisan"] = TierSpec{PriceSats: 1}
+	if currentArtisan, _ := eng.Tier("artisan"); currentArtisan.PriceSats == 1 {
 		t.Fatalf("mutating Snapshot() leaked into Engine internal state")
 	}
 }

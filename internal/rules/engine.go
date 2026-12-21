@@ -113,22 +113,22 @@ func NewEngine(cfg *config.Config) *Engine {
 }
 
 func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
-	freeCap := 25
-	proCap := 250
-	proPrice := int64(21000)
+	freeCap := config.DefaultJourneymanListingCap
+	artisanCap := config.DefaultArtisanListingCap
+	artisanPrice := int64(config.DefaultArtisanPriceSats)
 	firehosePrice := int64(25)
 	wotPrice := int64(10)
 	minWoT := 0.02
 
 	if cfg != nil {
-		if cfg.FreeTierListingCap > 0 {
-			freeCap = cfg.FreeTierListingCap
+		if cfg.JourneymanTierListingCap > 0 {
+			freeCap = cfg.JourneymanTierListingCap
 		}
-		if cfg.ProTierListingCap > 0 {
-			proCap = cfg.ProTierListingCap
+		if cfg.ArtisanTierListingCap > 0 {
+			artisanCap = cfg.ArtisanTierListingCap
 		}
-		if cfg.ProTierPriceSats > 0 {
-			proPrice = cfg.ProTierPriceSats
+		if cfg.ArtisanTierPriceSats > 0 {
+			artisanPrice = cfg.ArtisanTierPriceSats
 		}
 		if cfg.FirehoseQueryPriceSats > 0 {
 			firehosePrice = cfg.FirehoseQueryPriceSats
@@ -141,32 +141,56 @@ func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
 		}
 	}
 
-	return MonetizationRuleset{
+	rs := MonetizationRuleset{
 		RulesetID:   "ace-default-v1",
 		Version:     1,
 		Description: "Default ACE Relay monetization, subscriber entitlement, and placement ruleset",
 		Tiers: map[string]TierSpec{
-			"free": {
-				DisplayName:              "Free Tier",
+			"journeyman": {
+				DisplayName:              "Journeyman",
 				PriceSats:                0,
 				DurationDays:             0,
 				ActiveListingCap:         freeCap,
 				PlacementBoostMultiplier: 1.0,
 				EntitledCapabilities:     []string{"feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following"},
 			},
-			"pro": {
-				DisplayName:              "Pro Subscriber",
-				PriceSats:                proPrice,
+			"craftsman": {
+				DisplayName:              "Craftsman",
+				PriceSats:                4200,
 				DurationDays:             30,
-				ActiveListingCap:         proCap,
+				ActiveListingCap:         69,
+				PlacementBoostMultiplier: 1.0,
+				EntitledCapabilities:     []string{"wot:personal"},
+			},
+			"artisan": {
+				OpenMarketCap:            1,
+				MerchantsPerMarketCap:    25,
+				DisplayName:              "Artisan",
+				PriceSats:                artisanPrice,
+				DurationDays:             30,
+				ActiveListingCap:         artisanCap,
 				PlacementBoostMultiplier: 1.15,
 				EntitledCapabilities:     []string{"feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following", "feed:firehose", "wot:export", "feed:custom:verified_ready"},
 			},
-			"enterprise": {
-				DisplayName:              "Enterprise Subscriber",
-				PriceSats:                100000,
+			"guildmaster": {
+				OpenMarketCap:            2,
+				MerchantsPerMarketCap:    100,
+				CommercialHostingAllowed: true,
+				DisplayName:              "Guildmaster",
+				PriceSats:                21000,
 				DurationDays:             30,
-				ActiveListingCap:         5000,
+				ActiveListingCap:         690,
+				PlacementBoostMultiplier: 1.0,
+				EntitledCapabilities:     []string{"wot:personal"},
+			},
+			"patron": {
+				OpenMarketCap:            3,
+				MerchantsPerMarketCap:    250,
+				CommercialHostingAllowed: true,
+				DisplayName:              "Patron",
+				PriceSats:                42000,
+				DurationDays:             30,
+				ActiveListingCap:         config.DefaultPatronListingCap,
 				PlacementBoostMultiplier: 1.25,
 				EntitledCapabilities:     []string{"*"},
 			},
@@ -196,11 +220,6 @@ func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
 				PriceSats:  wotPrice,
 				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 500, MinWoTScore: minWoT},
 			},
-			"subscription:pro": {
-				Enabled:    true,
-				AccessMode: AccessL402PerCall,
-				PriceSats:  proPrice,
-			},
 			"placement:boost": {
 				Enabled:    false,
 				AccessMode: AccessL402PerCall,
@@ -222,6 +241,14 @@ func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
 			},
 		},
 	}
+	for id, tier := range rs.Tiers {
+		if tier.PriceSats > 0 {
+			rs.Capabilities["subscription:"+id] = CapabilityPolicy{
+				Enabled: true, AccessMode: AccessL402PerCall, PriceSats: tier.PriceSats,
+			}
+		}
+	}
+	return rs
 }
 
 func (e *Engine) LoadFromFile(path string) error {

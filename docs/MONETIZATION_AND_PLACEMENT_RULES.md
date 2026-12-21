@@ -8,6 +8,17 @@ These rules apply to ACE services, storage and publishing. A subscription has no
 
 The [relay ruleset](../config/monetization_rules.json) contains direct prices, delivery rules and placement settings. Set `MONETIZATION_RULES_PATH` for a different file. If `MONETIZATION_LOAD_FROM_DB=true`, ACE checks `public.monetization_rulesets` for an active override every 60 seconds. Inspect `GET /api/v1/payments/ruleset` or `GET /api/v1/payments/discovery`. A ruleset change affects subsequent purchases. Catalog lookups never reconstruct an issued grant.
 
+| Direct plan | Sats per 30 days | Active listings | Open markets | Merchants per market | Organizer fees | Personal WoT |
+|---|---:|---:|---:|---:|---|---|
+| Journeyman | Free | 21 | 0 | 0 | No | No |
+| Craftsman | 4,200 | 69 | 0 | 0 | No | Yes |
+| Artisan | 11,111 | 210 | 1 | 25 | No | Yes |
+| Guildmaster | 21,000 | 690 | 2 | 100 | Yes | Yes |
+| Patron | 42,000 | 1,200 | 3 | 250 | Yes | Yes |
+
+## Listing admission
+
+The baseline is 21 active kind 30402 records. An active grant supplies `active_listing_cap`, including an explicit zero. Each distinct author and `d` tag counts once regardless of originating relay. Parents and individual variations each use one slot. Replays and edits of active records do not consume more. Hiding or deleting frees a slot. Reactivation needs space. ACE serializes the count and write per key.
 ## Product Placement & Promoted Slots Guardrails
 
 * **Default Posture**: `placement.promoted_slots.enabled` and `placement:boost.enabled` ship set to **`false`** so feeds remain 100% organic until product placement policy is finalized.

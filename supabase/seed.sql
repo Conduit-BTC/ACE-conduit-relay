@@ -31,27 +31,58 @@ VALUES (
       "ruleset_id": "ace-default-v1",
       "version": 1,
       "tiers": {
-        "free": {
-          "display_name": "Free Merchant / Buyer",
+        "journeyman": {
+          "display_name": "Journeyman",
           "price_sats": 0,
           "duration_days": 0,
-          "active_listing_cap": 25,
+          "active_listing_cap": 21,
+          "open_market_cap": 0,
+          "merchants_per_market_cap": 0,
+          "commercial_hosting_allowed": false,
           "placement_boost_multiplier": 1.0,
           "entitled_capabilities": ["feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following"]
         },
-        "pro": {
-          "display_name": "Pro Merchant & Agent Subscriber",
-          "price_sats": 21000,
+        "craftsman": {
+          "display_name": "Craftsman",
+          "price_sats": 4200,
           "duration_days": 30,
-          "active_listing_cap": 250,
+          "active_listing_cap": 69,
+          "open_market_cap": 0,
+          "merchants_per_market_cap": 0,
+          "commercial_hosting_allowed": false,
+          "placement_boost_multiplier": 1.0,
+          "entitled_capabilities": ["wot:personal"]
+        },
+        "artisan": {
+          "display_name": "Artisan",
+          "price_sats": 11111,
+          "duration_days": 30,
+          "active_listing_cap": 210,
+          "open_market_cap": 1,
+          "merchants_per_market_cap": 25,
+          "commercial_hosting_allowed": false,
           "placement_boost_multiplier": 1.15,
           "entitled_capabilities": ["feed:favorites", "feed:search", "feed:categories", "feed:events", "feed:following", "feed:firehose", "wot:export", "feed:custom:verified_ready"]
         },
-        "enterprise": {
-          "display_name": "Enterprise Indexer & Aggregator",
-          "price_sats": 100000,
+        "guildmaster": {
+          "display_name": "Guildmaster",
+          "price_sats": 21000,
           "duration_days": 30,
-          "active_listing_cap": 5000,
+          "active_listing_cap": 690,
+          "open_market_cap": 2,
+          "merchants_per_market_cap": 100,
+          "commercial_hosting_allowed": true,
+          "placement_boost_multiplier": 1.0,
+          "entitled_capabilities": ["wot:personal"]
+        },
+        "patron": {
+          "display_name": "Patron",
+          "price_sats": 42000,
+          "duration_days": 30,
+          "active_listing_cap": 1200,
+          "open_market_cap": 3,
+          "merchants_per_market_cap": 250,
+          "commercial_hosting_allowed": true,
           "placement_boost_multiplier": 1.25,
           "entitled_capabilities": ["*"]
         }
@@ -88,7 +119,10 @@ VALUES (
           "query_filter": { "query": "", "category": "", "product_format": "" },
           "delivery": { "free_max_limit": 5, "paid_max_limit": 100, "min_wot_score": 0.15, "require_shopping_ready": true, "redact_fields_when_unpaid": ["merchant_wot_score", "brainstorm_tags"] }
         },
-        "subscription:pro": { "enabled": true, "access_mode": "l402_per_call", "price_sats": 21000 },
+        "subscription:craftsman": { "enabled": true, "access_mode": "l402_per_call", "price_sats": 4200 },
+        "subscription:artisan": { "enabled": true, "access_mode": "l402_per_call", "price_sats": 11111 },
+        "subscription:guildmaster": { "enabled": true, "access_mode": "l402_per_call", "price_sats": 21000 },
+        "subscription:patron": { "enabled": true, "access_mode": "l402_per_call", "price_sats": 42000 },
         "placement:boost": { "enabled": false, "access_mode": "l402_per_call", "price_sats": 1000 }
       },
       "placement": {
