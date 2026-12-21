@@ -88,7 +88,7 @@
 * **`.env` Controls**:
   * `NIP98_AUTH_ENABLED=true|false` *(default: `true`)* — Master switch for NIP-98 (`kind: 27235`) verification across REST endpoints.
   * `NIP98_PROTECT_ALL_REST=false|true` *(default: `false`)* — When `true`, requires NIP-98 on **all** feed and merchant REST reads (except `/health`, `/payments/discovery`, `/webhooks/lnbits`, and L402-paid routes).
-  * `NIP98_REQUIRE_ON_UPGRADE=false|true` *(default: `false`)* — When `true`, requires cryptographic NIP-98 pubkey ownership proof on `POST /api/v1/subscriptions/upgrade`.
+  * `NIP98_REQUIRE_ON_UPGRADE=true` also requires a signed invoice request. The paid retry always requires a fresh signature from the target key.
 * **Header Formats**: Accepts `Authorization: Nostr <base64_kind_27235>` **or** `X-Nostr-Auth: Nostr <base64_kind_27235>` (allowing NIP-98 identity proof and `Authorization: L402 <mac>:<preimage>` payment proof on the exact same HTTP request).
 * **Anti-Replay & Body Integrity**: Every signed `kind: 27235` event ID is **strictly single-use** (`ReplayGuard`), validated for exact host + `RequestURI()` + HTTP method + `±NIP98_MAX_SKEW_SEC` timestamp window + constant-time `SHA256(body) == payload_tag`.
 * **`GET /api/v1/merchant/me/telemetry`**
@@ -102,7 +102,7 @@
   * **Cryptographic Webhook & NWC Verification**: LNBits webhooks (`X-Webhook-Secret` header only) require either `SHA256(preimage) == payment_hash` or live `LookupInvoice` confirmation; NWC `23195` responses verify Schnorr signatures against `WalletPubkey`.
 * **`POST /api/v1/subscriptions/upgrade`** *(L402 Protected)*
   * **Unpaid Request**: Returns `HTTP 402 Payment Required` with `WWW-Authenticate: L402 macaroon="<base64>", invoice="<bolt11>"`.
-  * **Paid Retry**: Send `Authorization: L402 <macaroon>:<hex_preimage>` with JSON body `{"pubkey": "<64-hex>", "tier": "artisan"}`. Atomically marks `payment_challenges` `consumed` and replaces the target key’s grant in `public.subscriber_entitlements`.
+  * **Paid Retry**: Sign the POST URL, method and body hash with the target key. Submit a fresh `X-Nostr-Auth: Nostr <base64-kind-27235>` alongside `Authorization: L402 <macaroon>:<hex_preimage>` with JSON body `{"pubkey": "<64-hex>", "tier": "artisan"}`. Atomically marks `payment_challenges` `consumed` and replaces the target key’s grant in `public.subscriber_entitlements`.
 * **`POST /api/v1/placements/boost`** *(JSON Ruleset + L402 Protected)*
   * Inert (`403`) while `placement.promoted_slots.enabled = false` in `monetization_rules.json`. When enabled, charges `boost_price_sats` via L402, verifies merchant `wot_score >= min_wot_for_placement`, and records an active promoted slot in `public.paid_placements`.
 * **`GET /api/v1/payments/status/{paymentHash}`**
