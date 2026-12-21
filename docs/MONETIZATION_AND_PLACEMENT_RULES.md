@@ -24,6 +24,29 @@ The baseline is 21 active kind 30402 records. An active grant supplies `active_l
 
 Shared Conduit discovery is free. Require an authenticated key with `wot:personal` for personal search. For a friend's perspective, both keys need that permission and must currently follow one another via kind 3. Check before using even a cached result.
 
+## Application and user access
+
+A shopper can use Conduit Market without buying an API license. The application supplies the infrastructure access. Buying a merchant plan does not entitle a marketplace operator to bulk data. A single public key may act in both capacities, with independent checks.
+
+| Application mode | Outside caller | Allowlisted app |
+| --- | --- | --- |
+| `public` | Existing app gate and free limits | Full delivery |
+| `nip98_free` | Authenticated caller required | Same authentication requirement |
+| `app_or_l402` | Pay per request, with an optional redacted custom-feed preview | Full delivery without an invoice |
+| `l402_per_call` on a feed | Pay per request without preview | Full delivery without an invoice |
+| `app_only` | Denied | Full delivery |
+
+The application policy applies to `feed:*`, `merchant:profile` and `wot:export`. Search, favorites (including featured), categories, events, event catalogs, following and merchant profiles retain their current prices. The standard routes have no new fees. The existing app-key gate still applies where configured. A disabled capability stays disabled. User subscriptions, personal WoT, event hosting and placement purchases are independent.
+
+**Rollout**
+
+1. Set `CONDUIT_FEED_APP_PUBKEYS` to the service public keys for Conduit Market (comma-separated npub or hex). Empty grants no waivers. Keep signing keys on the service backend. An origin, shared app key, query argument or unsigned public key cannot waive a charge.
+2. Send a fresh NIP-98 proof in `X-Conduit-App-Auth` for each REST feed GET. For personal search also send the shopper’s own proof in `X-Nostr-Auth`. The app signature never supplies the user identity. ContextVM checks the verified request signer. A paid app request does not grant personal WoT.
+3. Use the application modes above. User grant flags, plan names and wildcards cannot waive data charges.
+4. Check `/api/v1/payments/ruleset`. Test a 402 challenge and single-use redemption, then verify that a signed Conduit Market request receives `allowlisted_app`. For the shopping-ready preview use `?full=true` to request an invoice. No recurring API plans are issued.
+
+---
+
 ## Product Placement & Promoted Slots Guardrails
 
 * **Default Posture**: `placement.promoted_slots.enabled` and `placement:boost.enabled` ship set to **`false`** so feeds remain 100% organic until product placement policy is finalized.
