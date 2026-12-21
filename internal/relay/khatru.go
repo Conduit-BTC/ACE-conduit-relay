@@ -107,7 +107,15 @@ func NewKhatruRelay(
 			if !evPKLimiter.Allow("evpk:" + ev.PubKey.Hex()) {
 				return true, "rate-limited: slow down, please"
 			}
-			return enforceConduitWriteRules(ctx, cfg, db, bs, giftWrapLimiter, ipExt, ev)
+			if reject, reason := enforceConduitWriteRules(ctx, cfg, db, bs, giftWrapLimiter, ipExt, ev); reject {
+				return true, reason
+			}
+			if ev.Kind == domain.KindEventMarket {
+				if store == nil || store.reconciler.CheckMarketHost(ctx, ev) != nil {
+					return true, "blocked: check hosting permission, open markets, merchant count and fees"
+				}
+			}
+			return false, ""
 		},
 	)
 
