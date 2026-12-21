@@ -264,7 +264,7 @@ func (s *Server) executeTool(ctx context.Context, callerPubkey string, toolName 
 		if s.bs == nil {
 			return map[string]any{"items": []any{}}, nil
 		}
-		return s.bs.Search(ctx, brainstorm.SearchRequest{
+		return s.bs.SearchAs(ctx, callerPubkey, brainstorm.SearchRequest{
 			Scope:   scope,
 			Query:   security.SanitizeSearchQuery(q, 256),
 			Country: country,

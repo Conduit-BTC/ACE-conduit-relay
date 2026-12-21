@@ -19,6 +19,11 @@ The [relay ruleset](../config/monetization_rules.json) contains direct prices, d
 ## Listing admission
 
 The baseline is 21 active kind 30402 records. An active grant supplies `active_listing_cap`, including an explicit zero. Each distinct author and `d` tag counts once regardless of originating relay. Parents and individual variations each use one slot. Replays and edits of active records do not consume more. Hiding or deleting frees a slot. Reactivation needs space. ACE serializes the count and write per key.
+
+## Personal search
+
+Shared Conduit discovery is free. Require an authenticated key with `wot:personal` for personal search. For a friend's perspective, both keys need that permission and must currently follow one another via kind 3. Check before using even a cached result.
+
 ## Product Placement & Promoted Slots Guardrails
 
 * **Default Posture**: `placement.promoted_slots.enabled` and `placement:boost.enabled` ship set to **`false`** so feeds remain 100% organic until product placement policy is finalized.
