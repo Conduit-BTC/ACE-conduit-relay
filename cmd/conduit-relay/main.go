@@ -40,10 +40,10 @@ func main() {
 	}
 	defer pool.Close()
 
+	rulesEngine := rules.NewEngine(cfg)
 	reconciler := reconcile.NewReconciler(cfg, pool)
 	bsService := brainstorm.NewService(cfg, pool, reconciler)
 	store := relay.NewPostgresStore(pool, reconciler)
-	rulesEngine := rules.NewEngine(cfg)
 	_ = rulesEngine.SyncFromSupabase(ctx, pool)
 
 	var l402Svc *payments.L402Service
