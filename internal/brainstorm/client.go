@@ -1919,15 +1919,14 @@ func (s *Service) queryBrainstormLive(ctx context.Context, req SearchRequest) ([
 		}
 
 		var out []nostr.Event
+		gotEOSE := false
 	CollectLoop:
 		for {
 			select {
 			case <-qCtx.Done():
 				break CollectLoop
 			case <-sub.EndOfStoredEvents:
-				if len(out) == 0 {
-					empty = true
-				}
+				gotEOSE = true
 				break CollectLoop
 			case ev, ok := <-sub.Events:
 				if !ok {
@@ -1961,6 +1960,9 @@ func (s *Service) queryBrainstormLive(ctx context.Context, req SearchRequest) ([
 		s.recordSuccess(ctx, rURL, "search")
 		if len(out) > 0 {
 			return out, rURL, nil
+		}
+		if gotEOSE {
+			empty = true
 		}
 	}
 	if empty {
