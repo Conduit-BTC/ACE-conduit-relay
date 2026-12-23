@@ -25,8 +25,8 @@ func (r *Reconciler) ReconcileCalendarOccurrence(ctx context.Context, ev nostr.E
 		INSERT INTO public.calendar_occurrences (
 			coordinate, event_id, organizer_pubkey, kind, d_tag, title, summary, description,
 			start_ts, end_ts, timezone, location, geohash, status, member_coordinates,
-			event_created_at, raw_event
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+			event_created_at, raw_event, start_date, end_date
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
 		ON CONFLICT (kind, organizer_pubkey, d_tag) DO UPDATE SET
 			event_id = EXCLUDED.event_id,
 			title = EXCLUDED.title,
@@ -34,6 +34,8 @@ func (r *Reconciler) ReconcileCalendarOccurrence(ctx context.Context, ev nostr.E
 			description = EXCLUDED.description,
 			start_ts = EXCLUDED.start_ts,
 			end_ts = EXCLUDED.end_ts,
+			start_date = EXCLUDED.start_date,
+			end_date = EXCLUDED.end_date,
 			timezone = EXCLUDED.timezone,
 			location = EXCLUDED.location,
 			geohash = EXCLUDED.geohash,
@@ -48,6 +50,7 @@ func (r *Reconciler) ReconcileCalendarOccurrence(ctx context.Context, ev nostr.E
 		nullableStr(occ.Summary), occ.Description, occ.StartTS, occ.EndTS,
 		nullableStr(occ.Timezone), occ.Location, nullableStr(occ.Geohash),
 		occ.Status, nonNilSlice(occ.MemberCoordinates), occ.CreatedAt, rawJSON,
+		nullableStr(occ.StartDate), nullableStr(occ.EndDate),
 	)
 	if err != nil {
 		return err
@@ -192,20 +195,28 @@ func (r *Reconciler) ReconcileMerchantBooth(ctx context.Context, ev nostr.Event)
 
 func (r *Reconciler) verifyBoothTermsAgainstDB(ctx context.Context, marketCoord, occCoord, boothHash string) bool {
 	var startTS, endTS int64
-	var location, colMode, colPolicy string
-	var rateBPS int
+	var startDate, endDate, location, colMode, colPolicy string
+	var rateBPS, locationCount int
 	err := r.db.QueryRow(ctx, `
-		SELECT COALESCE(o.start_ts, 0), COALESCE(o.end_ts, 0), o.location,
+		SELECT COALESCE(o.start_ts, 0), COALESCE(o.end_ts, 0),
+		       COALESCE(o.start_date, ''), COALESCE(o.end_date, ''), o.location,
+		       (SELECT COUNT(*) FROM jsonb_array_elements(o.raw_event->'tags') t WHERE t->>0 = 'location'),
 		       m.collection_mode, m.collection_policy, m.collection_rate_bps
 		FROM public.event_markets m
 		JOIN public.calendar_occurrences o ON o.coordinate = $2
 		WHERE m.coordinate = $1`, marketCoord, occCoord).
-		Scan(&startTS, &endTS, &location, &colMode, &colPolicy, &rateBPS)
+		Scan(&startTS, &endTS, &startDate, &endDate, &location, &locationCount, &colMode, &colPolicy, &rateBPS)
 	if err != nil {
 		// Market or occurrence hasn't arrived yet; keep optimistic TRUE until both exist and re-verify on arrival.
 		return true
 	}
+	if locationCount > 1 {
+		return false
+	}
 	expected := domain.ComputeEventTermsHash(startTS, endTS, location, colMode, colPolicy, rateBPS)
+	if startDate != "" {
+		expected = domain.ComputeAllDayEventTermsHash(startDate, endDate, location, colMode, colPolicy, rateBPS)
+	}
 	return expected == strings.ToLower(boothHash)
 }
 

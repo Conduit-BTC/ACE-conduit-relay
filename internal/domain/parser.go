@@ -3,7 +3,6 @@ package domain
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"math"
 	"strconv"
@@ -17,18 +16,49 @@ const (
 	maxNumeric12_4 = 99_999_999.0
 )
 
-// ComputeEventTermsHash implements the PR #15 Redesign deterministic terms verification:
-// lowercase hex SHA-256 of canonical JSON array [start, end, location, collection_mode, collection_policy, rate_bps].
+// ComputeEventTermsHash returns the Open Markets event terms hash for a timed (kind:31923) occurrence:
+// SHA-256 of the canonical JSON array [start, end, location, collection_mode, collection_policy, rate_bps].
 func ComputeEventTermsHash(startTS, endTS int64, location, collectionMode, collectionPolicy string, rateBPS int) string {
+	return eventTermsHash(startTS, endTS, location, collectionMode, collectionPolicy, rateBPS)
+}
+
+// ComputeAllDayEventTermsHash is ComputeEventTermsHash for an all-day (kind:31922) occurrence, whose
+// start and end are the published YYYY-MM-DD strings. A missing end is "".
+func ComputeAllDayEventTermsHash(startDate, endDate, location, collectionMode, collectionPolicy string, rateBPS int) string {
+	return eventTermsHash(startDate, endDate, location, collectionMode, collectionPolicy, rateBPS)
+}
+
+func eventTermsHash(start, end any, location, collectionMode, collectionPolicy string, rateBPS int) string {
 	if collectionMode == "" {
 		collectionMode = "direct"
 	}
 	if collectionPolicy == "" {
 		collectionPolicy = "optional"
 	}
-	tuple := []any{startTS, endTS, location, collectionMode, collectionPolicy, rateBPS}
-	raw, _ := json.Marshal(tuple)
-	sum := sha256.Sum256(raw)
+	return canonicalJSONHash(start, end, location, collectionMode, collectionPolicy, rateBPS)
+}
+
+// MerchantBoothDTag returns the required kind:30410 `d` for one market and occurrence pair.
+func MerchantBoothDTag(marketCoordinate, occurrenceCoordinate string) string {
+	return canonicalJSONHash(marketCoordinate, occurrenceCoordinate)
+}
+
+// encoding/json escapes &, <, >, U+2028 and U+2029, which NIP-01 serialization keeps verbatim.
+var nip01Escaper = strings.NewReplacer(
+	"\\", `\\`, `"`, `\"`, "\n", `\n`, "\r", `\r`, "\t", `\t`, "\b", `\b`, "\f", `\f`,
+)
+
+// canonicalJSONHash hashes a JSON array of strings and integers using NIP-01 escaping and no whitespace.
+func canonicalJSONHash(values ...any) string {
+	parts := make([]string, len(values))
+	for i, v := range values {
+		if s, ok := v.(string); ok {
+			parts[i] = `"` + nip01Escaper.Replace(s) + `"`
+		} else {
+			parts[i] = fmt.Sprint(v)
+		}
+	}
+	sum := sha256.Sum256([]byte("[" + strings.Join(parts, ",") + "]"))
 	return hex.EncodeToString(sum[:])
 }
 

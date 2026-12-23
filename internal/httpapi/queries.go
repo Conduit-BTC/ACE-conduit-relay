@@ -477,7 +477,7 @@ func (d *Dependencies) queryVerifiedEventCatalog(
 		       image_urls, event_quantity, effective_price_amount, effective_price_currency,
 		       effective_price_frequency, is_event_price_override,
 		       COALESCE(merchant_display_name, merchant_name, ''), merchant_wot_score,
-		       (merchant_shopping_ready AND product_shopping_ready) AS checkout_ready
+		       (merchant_shopping_ready AND product_shopping_ready AND event_quantity IS DISTINCT FROM 0) AS checkout_ready
 		FROM public.v_verified_event_catalog
 		WHERE (market_coordinate = $1 OR market_d = $1)
 		  AND ($2 = '' OR occurrence_coordinate = $2 OR occurrence_d = $2)
