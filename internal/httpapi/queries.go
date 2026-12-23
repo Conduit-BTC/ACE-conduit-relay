@@ -483,7 +483,7 @@ func (d *Dependencies) queryVerifiedEventCatalog(
 		  AND ($2 = '' OR occurrence_coordinate = $2 OR occurrence_d = $2)
 		  AND ($3 = '' OR merchant_pubkey = $3)
 		  AND ($4 = '' OR product_title ILIKE '%' || $4 || '%' ESCAPE '\' OR COALESCE(product_summary, '') ILIKE '%' || $4 || '%' ESCAPE '\')
-		ORDER BY (merchant_shopping_ready AND product_shopping_ready) DESC, merchant_wot_score DESC, product_title ASC
+		ORDER BY checkout_ready DESC, merchant_wot_score DESC, product_title ASC
 		LIMIT $5 OFFSET $6`, marketRef, occRef, merchantPK, qLike, limit, offset)
 	if err != nil {
 		return []map[string]any{}
