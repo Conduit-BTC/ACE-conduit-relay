@@ -477,13 +477,13 @@ func (d *Dependencies) queryVerifiedEventCatalog(
 		       image_urls, event_quantity, effective_price_amount, effective_price_currency,
 		       effective_price_frequency, is_event_price_override,
 		       COALESCE(merchant_display_name, merchant_name, ''), merchant_wot_score,
-		       (merchant_shopping_ready AND product_shopping_ready) AS checkout_ready
+		       (merchant_shopping_ready AND product_shopping_ready AND event_quantity IS DISTINCT FROM 0) AS checkout_ready
 		FROM public.v_verified_event_catalog
 		WHERE (market_coordinate = $1 OR market_d = $1)
 		  AND ($2 = '' OR occurrence_coordinate = $2 OR occurrence_d = $2)
 		  AND ($3 = '' OR merchant_pubkey = $3)
 		  AND ($4 = '' OR product_title ILIKE '%' || $4 || '%' ESCAPE '\' OR COALESCE(product_summary, '') ILIKE '%' || $4 || '%' ESCAPE '\')
-		ORDER BY (merchant_shopping_ready AND product_shopping_ready) DESC, merchant_wot_score DESC, product_title ASC
+		ORDER BY checkout_ready DESC, merchant_wot_score DESC, product_title ASC
 		LIMIT $5 OFFSET $6`, marketRef, occRef, merchantPK, qLike, limit, offset)
 	if err != nil {
 		return []map[string]any{}

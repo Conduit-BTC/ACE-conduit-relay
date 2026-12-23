@@ -176,9 +176,9 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-    L1["Layer 1: Schedule Occurrence<br/>kind:31922 / 31923 / 31924<br/>(start_ts, end_ts, location)"] --> Hash["Deterministic Terms Tuple<br/>SHA256([start, end, location,<br/>mode, policy, rate_bps])"]
+    L1["Layer 1: Schedule Occurrence<br/>kind:31922 / 31923 / 31924<br/>(start, end, location)"] --> Hash["Deterministic Terms Tuple<br/>SHA256([start, end, location,<br/>mode, policy, rate_bps])"]
     L2["Layer 2: Organizer Market<br/>kind:30409<br/>(admitted_pubkeys, direct|split|custodial, rate_bps)"] --> Hash
-    L3["Layer 3: Merchant Booth<br/>kind:30410<br/>(d=market:occ, terms_hash, SKU overrides & qty)"] --> Verify{"terms_hash ==<br/>Expected Hash?"}
+    L3["Layer 3: Merchant Booth<br/>kind:30410<br/>(d=SHA256([market, occurrence]), terms_hash, SKU overrides & qty)"] --> Verify{"terms_hash ==<br/>Expected Hash?"}
     Hash --> Verify
 
     Verify -- "Match (terms_valid = TRUE)" --> View["v_verified_event_catalog<br/>(Joined with active 30402 + allowed Profile)"]

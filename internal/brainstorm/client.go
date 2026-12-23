@@ -519,6 +519,7 @@ func buildSearchSyncFilter(observerHex string, sinceTS int64) nostr.Filter {
 			domain.KindMerchantBooth,
 			domain.KindCalendarDate,
 			domain.KindCalendarTime,
+			domain.KindCalendarSeries,
 			domain.KindLabel,
 		},
 		Limit: 400,

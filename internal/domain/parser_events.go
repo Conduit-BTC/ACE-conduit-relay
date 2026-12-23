@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"fiatjaf.com/nostr"
 )
@@ -40,11 +41,15 @@ func ParseCalendarOccurrence(ev nostr.Event) (*ParsedCalendarOccurrence, error) 
 		case "summary":
 			out.Summary = tag[1]
 		case "start":
-			if ts, err := strconv.ParseInt(tag[1], 10, 64); err == nil {
+			if ev.Kind == KindCalendarDate {
+				out.StartDate = tag[1]
+			} else if ts, err := strconv.ParseInt(tag[1], 10, 64); err == nil {
 				out.StartTS = &ts
 			}
 		case "end":
-			if ts, err := strconv.ParseInt(tag[1], 10, 64); err == nil {
+			if ev.Kind == KindCalendarDate {
+				out.EndDate = tag[1]
+			} else if ts, err := strconv.ParseInt(tag[1], 10, 64); err == nil {
 				out.EndTS = &ts
 			}
 		case "start_tzid":
@@ -70,12 +75,69 @@ func ParseCalendarOccurrence(ev nostr.Event) (*ParsedCalendarOccurrence, error) 
 	if ev.Kind == KindCalendarTime && (out.StartTS == nil || out.EndTS == nil || *out.EndTS <= *out.StartTS) {
 		return nil, fmt.Errorf("timed occurrence kind:31923 requires explicit start < end unix timestamps")
 	}
+	if ev.Kind == KindCalendarDate {
+		startTS, endTS, err := allDayWindow(out.StartDate, out.EndDate)
+		if err != nil {
+			return nil, err
+		}
+		out.StartTS, out.EndTS = &startTS, &endTS
+	}
 	out.Coordinate = fmt.Sprintf("%d:%s:%s", ev.Kind, pk, out.DTag)
 	return out, nil
 }
 
-// ParseEventMarket parses kind:30409 supporting BOTH the PR #15 Three-Layer Redesign
-// (`status`, `schedule`, 5-elem `collection` with direct|split|custodial) AND legacy PR #15 (`event_market`, `a`).
+// allDayWindow returns when an all-day occurrence is under way anywhere: from its first date starting at
+// UTC+14 until its last date ending at UTC-12. The NIP-52 end date is exclusive.
+func allDayWindow(startDate, endDate string) (startTS, endTS int64, err error) {
+	start, err := time.Parse(time.DateOnly, startDate)
+	if err != nil {
+		return 0, 0, fmt.Errorf("all-day occurrence kind:31922 requires a YYYY-MM-DD start")
+	}
+	end := start.AddDate(0, 0, 1)
+	if endDate != "" {
+		if end, err = time.Parse(time.DateOnly, endDate); err != nil || !end.After(start) {
+			return 0, 0, fmt.Errorf("all-day occurrence kind:31922 end must be a YYYY-MM-DD date after start")
+		}
+	}
+	return start.Add(-14 * time.Hour).Unix(), end.Add(12 * time.Hour).Unix(), nil
+}
+
+// rejectRepeatedTags enforces the tags that a market or booth may carry at most once.
+func rejectRepeatedTags(tags nostr.Tags, names ...string) error {
+	for _, name := range names {
+		count := 0
+		for _, tag := range tags {
+			if len(tag) > 0 && tag[0] == name {
+				count++
+			}
+		}
+		if count > 1 {
+			return fmt.Errorf("tag %q must appear at most once", name)
+		}
+	}
+	return nil
+}
+
+func hasTagValue(tags nostr.Tags, name, value string) bool {
+	for _, tag := range tags {
+		if len(tag) >= 2 && tag[0] == name && tag[1] == value {
+			return true
+		}
+	}
+	return false
+}
+
+// coordinatePubkey returns the author of a `kind:pubkey:d` address, or "" when it is malformed.
+func coordinatePubkey(coordinate string) string {
+	parts := strings.SplitN(coordinate, ":", 3)
+	if len(parts) != 3 || !nostr.IsValid32ByteHex(parts[1]) {
+		return ""
+	}
+	return parts[1]
+}
+
+// ParseEventMarket parses a kind:30409 Open Markets event market. It also accepts `split` collection, an ACE
+// extension, and the earlier `event_market` + `a` form.
 func ParseEventMarket(ev nostr.Event) (*ParsedEventMarket, error) {
 	if ev.Kind != KindEventMarket {
 		return nil, fmt.Errorf("expected kind 30409, got %d", ev.Kind)
@@ -91,7 +153,12 @@ func ParseEventMarket(ev nostr.Event) (*ParsedEventMarket, error) {
 		CreatedAt:        int64(ev.CreatedAt),
 	}
 
+	if err := rejectRepeatedTags(ev.Tags, "title", "status", "schedule", "collection"); err != nil {
+		return nil, err
+	}
+
 	seenMerchants := make(map[string]struct{})
+	var sawStatus, sawSchedule bool
 	var sawD bool
 	for _, tag := range ev.Tags {
 		if len(tag) < 2 {
@@ -106,16 +173,20 @@ func ParseEventMarket(ev nostr.Event) (*ParsedEventMarket, error) {
 		case "title":
 			out.Title = strings.TrimSpace(tag[1])
 		case "status":
-			if tag[1] == "open" || tag[1] == "closed" {
-				out.Status = tag[1]
+			if tag[1] != "open" && tag[1] != "closed" {
+				return nil, fmt.Errorf("invalid market status %q", tag[1])
 			}
+			sawStatus = true
+			out.Status = tag[1]
 		case "event_market":
 			// Legacy PR #15 compatibility: ["event_market", "3", "<open|closed>"]
 			if len(tag) >= 3 && (tag[2] == "open" || tag[2] == "closed") {
 				out.Status = tag[2]
 			}
 		case "schedule", "a":
-			if out.ScheduleCoordinate == "" && (strings.HasPrefix(tag[1], "31922:") || strings.HasPrefix(tag[1], "31923:") || strings.HasPrefix(tag[1], "31924:")) {
+			isSchedule := tag[0] == "schedule"
+			sawSchedule = sawSchedule || isSchedule
+			if (isSchedule || out.ScheduleCoordinate == "") && (strings.HasPrefix(tag[1], "31922:") || strings.HasPrefix(tag[1], "31923:") || strings.HasPrefix(tag[1], "31924:")) {
 				out.ScheduleCoordinate = tag[1]
 			}
 		case "collection":
@@ -128,6 +199,9 @@ func ParseEventMarket(ev nostr.Event) (*ParsedEventMarket, error) {
 				bps, err := strconv.Atoi(strings.TrimSpace(tag[3]))
 				if err != nil || bps < 0 || bps > 10000 {
 					return nil, fmt.Errorf("invalid collection rate_bps (must be 0..10000)")
+				}
+				if tag[1] == "direct" && (tag[2] != "optional" || bps != 0) {
+					return nil, fmt.Errorf("direct collection must be optional with rate_bps 0")
 				}
 				out.CollectionMode = tag[1]
 				out.CollectionPolicy = tag[2]
@@ -165,11 +239,17 @@ func ParseEventMarket(ev nostr.Event) (*ParsedEventMarket, error) {
 	if strings.TrimSpace(out.DTag) == "" || out.Title == "" || out.ScheduleCoordinate == "" {
 		return nil, fmt.Errorf("kind:30409 requires d, title, and schedule reference")
 	}
+	if sawSchedule && (!sawStatus || !hasTagValue(ev.Tags, "schedule", out.ScheduleCoordinate) || !hasTagValue(ev.Tags, "a", out.ScheduleCoordinate)) {
+		return nil, fmt.Errorf("kind:30409 requires status and a schedule repeated as an a tag")
+	}
+	if coordinatePubkey(out.ScheduleCoordinate) != pk {
+		return nil, fmt.Errorf("market schedule must be authored by the organizer")
+	}
 	out.Coordinate = fmt.Sprintf("30409:%s:%s", pk, out.DTag)
 	return out, nil
 }
 
-// ParseMerchantBooth parses PR #15 Redesign kind:30410 Merchant Booth & Offer events.
+// ParseMerchantBooth parses a kind:30410 Open Markets merchant booth.
 func ParseMerchantBooth(ev nostr.Event) (*ParsedMerchantBooth, error) {
 	if ev.Kind != KindMerchantBooth {
 		return nil, fmt.Errorf("expected kind 30410, got %d", ev.Kind)
@@ -178,8 +258,10 @@ func ParseMerchantBooth(ev nostr.Event) (*ParsedMerchantBooth, error) {
 	out := &ParsedMerchantBooth{
 		EventID:        ev.ID.Hex(),
 		MerchantPubkey: pk,
-		Status:         "accepted",
 		CreatedAt:      int64(ev.CreatedAt),
+	}
+	if err := rejectRepeatedTags(ev.Tags, "market", "occurrence", "terms_hash", "status", "handoff", "collection"); err != nil {
+		return nil, err
 	}
 
 	itemCounts := make(map[string]int)
@@ -213,9 +295,10 @@ func ParseMerchantBooth(ev nostr.Event) (*ParsedMerchantBooth, error) {
 				out.TermsHash = strings.ToLower(tag[1])
 			}
 		case "status":
-			if tag[1] == "accepted" || tag[1] == "declined" {
-				out.Status = tag[1]
+			if tag[1] != "accepted" && tag[1] != "declined" {
+				return nil, fmt.Errorf("invalid booth status %q", tag[1])
 			}
+			out.Status = tag[1]
 		case "handoff":
 			if len(tag) >= 3 && (tag[1] == "merchant_present" || tag[1] == "organizer_handoff") {
 				out.HandoffMode = tag[1]
@@ -234,6 +317,8 @@ func ParseMerchantBooth(ev nostr.Event) (*ParsedMerchantBooth, error) {
 				out.CollectionPolicy = tag[2]
 				out.CollectionRateBPS = &bps
 				out.CollectionTerms = tag[4]
+			} else {
+				return nil, fmt.Errorf("invalid booth collection terms")
 			}
 		case "item":
 			// ["item", "30402:<merchant_pubkey>:<product_d>", "<quantity>", "<optional_amount>", "<optional_currency>", "<optional_freq>"]
@@ -256,8 +341,8 @@ func ParseMerchantBooth(ev nostr.Event) (*ParsedMerchantBooth, error) {
 				offer.Quantity = &q
 			}
 
-			// Optional price override requires BOTH amount and ISO currency
-			if len(tag) >= 4 && tag[3] != "" {
+			// An incomplete override makes the offer unusable; it never falls back to the listing price.
+			if len(tag) >= 4 {
 				if len(tag) < 5 || strings.TrimSpace(tag[4]) == "" {
 					continue
 				}
@@ -283,6 +368,18 @@ func ParseMerchantBooth(ev nostr.Event) (*ParsedMerchantBooth, error) {
 
 	if strings.TrimSpace(out.DTag) == "" || out.MarketCoordinate == "" || out.OccurrenceCoordinate == "" || out.TermsHash == "" {
 		return nil, fmt.Errorf("kind:30410 requires d, market, occurrence, and 64-hex terms_hash")
+	}
+	if out.Status == "" {
+		return nil, fmt.Errorf("kind:30410 requires status")
+	}
+	if !hasTagValue(ev.Tags, "a", out.MarketCoordinate) || !hasTagValue(ev.Tags, "a", out.OccurrenceCoordinate) {
+		return nil, fmt.Errorf("kind:30410 requires market and occurrence repeated as a tags")
+	}
+	if organizer := coordinatePubkey(out.MarketCoordinate); organizer == "" || coordinatePubkey(out.OccurrenceCoordinate) != organizer {
+		return nil, fmt.Errorf("booth market and occurrence must have the same organizer")
+	}
+	if out.DTag != MerchantBoothDTag(out.MarketCoordinate, out.OccurrenceCoordinate) {
+		return nil, fmt.Errorf("kind:30410 d must be the SHA-256 of its market and occurrence addresses")
 	}
 	out.Coordinate = fmt.Sprintf("30410:%s:%s", pk, out.DTag)
 	return out, nil

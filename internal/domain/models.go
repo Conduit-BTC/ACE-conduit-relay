@@ -171,6 +171,8 @@ type ParsedCalendarOccurrence struct {
 	Description       string
 	StartTS           *int64
 	EndTS             *int64
+	StartDate         string // kind:31922 only, YYYY-MM-DD
+	EndDate           string // kind:31922 only, exclusive; "" when omitted
 	Timezone          string
 	Location          string
 	Geohash           string

@@ -143,6 +143,8 @@ func (d *Dependencies) handleMerchantProfile(w http.ResponseWriter, r *http.Requ
 			JOIN public.event_markets em ON em.coordinate = mb.market_coordinate
 			JOIN public.calendar_occurrences occ ON occ.coordinate = mb.occurrence_coordinate
 			WHERE mb.merchant_pubkey = $1 AND mb.status = 'accepted' AND mb.terms_valid = TRUE
+			  AND mb.d_tag = encode(sha256(convert_to(
+			      '[' || to_json(mb.market_coordinate)::text || ',' || to_json(mb.occurrence_coordinate)::text || ']', 'UTF8')), 'hex')
 			ORDER BY occ.start_ts DESC LIMIT 20`, pubkey)
 		var appearances []map[string]any
 		if eErr == nil {

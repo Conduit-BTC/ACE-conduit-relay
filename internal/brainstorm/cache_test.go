@@ -8,6 +8,7 @@ import (
 	"iter"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -70,6 +71,9 @@ func TestSplitSyncFilters(t *testing.T) {
 	searchF := buildSearchSyncFilter(obsHex, 0)
 	if searchF.Search != "observer:"+obsHex {
 		t.Fatalf("expected Search observer filter, got %q", searchF.Search)
+	}
+	if !slices.Contains(searchF.Kinds, domain.KindCalendarSeries) {
+		t.Fatalf("expected search sync to import the calendars that schedule event markets")
 	}
 	for _, k := range searchF.Kinds {
 		if k == domain.KindNIP85UserAssert {

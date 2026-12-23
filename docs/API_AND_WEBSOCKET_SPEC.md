@@ -66,11 +66,13 @@
 * **`GET /api/v1/feeds/events/{marketRef}/catalog`**
   * **Path Param**: `marketRef` — full coordinate `30409:<organizer_pubkey>:<market_d>` or `<market_d>`.
   * **Query Params**: `occurrence` (coordinate or `d` tag), `merchant_pubkey` (for booth QR codes), `q`, `limit`, `offset`.
-  * **Behavior**: Queries `public.v_verified_event_catalog` enforcing the PR #15 Three-Layer Redesign rules:
+  * **Behavior**: Queries `public.v_verified_event_catalog` enforcing the [Open Markets event market rules](https://github.com/OpenMarketsFoundation/specification/pull/15):
     1. `kind: 30409` market is `open` and `merchant_pubkey` is in `admitted_pubkeys`.
-    2. `kind: 31922/31923` occurrence is `active`.
-    3. `kind: 30410` booth has `status = 'accepted'` AND `terms_valid = TRUE` (`SHA256([start, end, location, collection_mode, collection_policy, rate_bps])`). If an organizer changes schedule, venue, or fee rate on `31922/31923` or `30409`, ACE Relay automatically recomputes `terms_valid` and drops invalidated booths until re-signed.
-    4. Returns effective event price (booth override or inherited `30402` base price), event quantity (`null` = confirmation required, `0` = sold out), `handoff_mode`, `pickup_label`, and `booth_30410_event_id` for checkout pinning.
+    2. `kind: 31922/31923` occurrence is the market's schedule or a member of its current `kind: 31924` calendar, is signed by the organizer, is not cancelled, and has not ended. An all-day occurrence runs until 12:00 UTC on the day after its last date.
+    3. `kind: 30410` booth has `status = 'accepted'` AND `terms_valid = TRUE` (`SHA256([start, end, location, collection_mode, collection_policy, rate_bps])`, NIP-01 escaping; `start`/`end` are `YYYY-MM-DD` strings for `kind: 31922`). If an organizer changes schedule, venue, or fee rate, ACE Relay recomputes `terms_valid` and drops invalidated booths until re-signed.
+    4. Booth `collection` equals the market's tag in every position. It may be omitted only when the market policy is `optional`.
+    5. `handoff_mode` and `pickup_label` are returned only when they match the organizer's roster entry; otherwise they are `null` and the offer is not available for pickup.
+    6. Returns effective event price (booth override or inherited `30402` base price; an override without a frequency is one-time), event quantity (`null` = confirmation required, `0` = sold out), `handoff_mode`, `pickup_label`, and `booth_30410_event_id` for checkout pinning.
 * **`GET /api/v1/feeds/following?pubkey=<64-hex>`**
   * Returns chronological active listings from merchants followed (`kind: 3`) by `pubkey` (or `pubkey=me` when authenticated via NIP-98).
 * **`GET /api/v1/feeds/custom/{feedKey}`**
@@ -142,9 +144,9 @@
 1. **Enriched Merchant Profile Fields Lack a Finalized Public Nostr NIP (`Conduit Feeds V1 Scope`)**:
    * *Gap*: Fields like `return_policy`, `cancellation_policy`, `opening_hours`, `service_areas`, and `linked_social_pubkey` are required by the Merchant Profile feed, whereas Open Markets currently standardizes `payment_preference` on `kind: 0` and shipping options on `kind: 30406`.
    * *Mitigation*: `ParseProfile` extracts these from both `kind: 0` JSON keys and explicit tags (`return_policy`, `service_area`, `social_pubkey`), and automatically aggregates `service_areas` from published `kind: 30406` `country` tags. Require bidirectional cryptographic cross-signing before displaying `linked_social_pubkey` as verified in UI.
-2. **PR #15 Upstream (`kind: 31925` + `30402` offer tags) vs. Three-Layer Redesign (`kind: 30410` Booths)**:
-   * *Gap*: Upstream Open Markets PR #15 remains an evolving specification, and legacy Conduit deployments also used `kind: 3841` causal organizer grants.
-   * *Mitigation*: `ParseEventMarket` accepts both the 3-layer redesign (`status`, `schedule`, 5-element `collection` with `direct|split|custodial`) and legacy PR #15 (`event_market`, `a`).
+2. **ACE Extensions to Open Markets PR #15**:
+   * *Gap*: PR #15 defines `direct` and `custodial` collection. `split` is an ACE extension that other clients may not recognize.
+   * *Compatibility*: `ParseEventMarket` still accepts the earlier `event_market` + `a` market form.
 3. **Collection-Inherited Shipping (`kind: 30405`)**:
    * *Gap*: Open Markets allows `30402` products to inherit shipping policies via `30405` collections (`30405:<pubkey>:<d>`). ACE Relay currently resolves direct `30406` references on `30402`.
    * *Recommendation*: Index `kind: 30405` `shipping_option` tags into a `product_collections` lookup table if merchants adopt collection-level shipping inheritance.
