@@ -1903,6 +1903,21 @@ func (s *Service) queryBrainstormLive(ctx context.Context, req SearchRequest) ([
 		relay.Close()
 		cancel()
 
+		// Hydrate missing Conduit WoT scores for product listing authors before
+		// checkListingQuota runs so ungranted WoT-eligible merchants are not
+		// falsely rejected on their first live search hit.
+		if s.db != nil && ctx.Err() == nil {
+			var listingAuthors []string
+			for _, ev := range out {
+				if ev.Kind == domain.KindProductListing {
+					listingAuthors = appendUnique(listingAuthors, ev.PubKey.Hex())
+				}
+			}
+			if len(listingAuthors) > 0 {
+				s.hydrateMissingWoTBatch(ctx, listingAuthors)
+			}
+		}
+
 		// Rejected listing imports must not reappear in live search or cached results.
 		accepted := out[:0]
 		for _, ev := range out {
