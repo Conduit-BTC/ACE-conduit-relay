@@ -82,6 +82,7 @@ func TestApplicationPoliciesAreIndependent(t *testing.T) {
   "tiers":{"enterprise":{"entitled_capabilities":["*","feed:firehose","wot:export","wot:personal"]}},
   "capabilities":{
    "feed:firehose":{"enabled":true,"access_mode":"app_or_l402","price_sats":25},
+   "feed:custom:legacy":{"enabled":true,"access_mode":"subscriber_or_l402","price_sats":15},
    "feed:custom:private":{"enabled":true,"access_mode":"app_only"},
    "feed:custom:broken":{"enabled":true,"access_mode":"app_or_l402"},
    "wot:export":{"enabled":false,"access_mode":"app_or_l402","price_sats":10}
@@ -90,6 +91,9 @@ func TestApplicationPoliciesAreIndependent(t *testing.T) {
 		t.Fatal(err)
 	}
 	if p := e.ApplicationPolicy("feed:firehose", 0); p.AccessMode != AccessAppOrL402 || p.PriceSats != 25 {
+		t.Fatal(p)
+	}
+	if p := e.ApplicationPolicy("feed:custom:legacy", 0); !p.Enabled || p.AccessMode != AccessAppOrL402 || p.PriceSats != 15 {
 		t.Fatal(p)
 	}
 	if p := e.ApplicationPolicy("feed:custom:private", 0); p.AccessMode != AccessAppOnly {
