@@ -455,6 +455,22 @@ func enforceConduitWriteRules(
 		return true, "blocked: account suspended under ACE Relay marketplace policy"
 	}
 
+	// Paid direct and Managed grants bypass the Conduit WoT publishing requirement
+	// (§1, §2.1, §2.3, §3.6). private.active_grants already filters policy_status = 'allowed'.
+	var hasActiveGrant bool
+	if isCommerceKind {
+		_ = db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM private.active_grants WHERE pubkey = $1)`, authorHex).Scan(&hasActiveGrant)
+		if hasActiveGrant {
+			return false, ""
+		}
+		// Journeyman free publishing requires NIP-42 authentication as the publishing key
+		// in addition to Conduit WoT membership (§2.1, §2.3).
+		if ev.Kind == domain.KindProductListing && cfg.NIP42AuthEnabled && role != "admin" && !khatru.IsAuthed(ctx, ev.PubKey) {
+			khatru.RequestAuth(ctx)
+			return true, "auth-required: authenticate via NIP-42 as the publishing key for Journeyman listings"
+		}
+	}
+
 	// On-demand NIP-85 WoT lookup for commerce and profile writes when the author has not yet been hydrated
 	// or falls below the publish threshold locally.
 	if bs != nil && (isCommerceKind || ev.Kind == domain.KindProfile) &&

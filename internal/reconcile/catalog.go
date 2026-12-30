@@ -377,16 +377,26 @@ var ErrListingCap = errors.New("blocked: active listing cap reached; upgrade via
 
 // Lock the author's profile before counting. Under READ COMMITTED the second
 // statement sees the previous publisher's changes after waiting for the lock.
+// Paid direct and Managed grants (private.active_grants) bypass Conduit WoT;
+// ungranted keys only receive the Journeyman cap when eligible in Conduit WoT
+// (including on remote Brainstorm imports).
 func (r *Reconciler) checkListingQuota(ctx context.Context, tx pgx.Tx, pl *domain.ParsedProductListing) error {
-	if _, err := tx.Exec(ctx, `SELECT 1 FROM public.profiles WHERE pubkey=$1 FOR NO KEY UPDATE`, pl.Pubkey); err != nil {
+	var wotScore float64
+	var policyStatus, role string
+	if err := tx.QueryRow(ctx, `SELECT wot_score, policy_status, role FROM public.profiles WHERE pubkey=$1 FOR NO KEY UPDATE`, pl.Pubkey).
+		Scan(&wotScore, &policyStatus, &role); err != nil {
 		return err
+	}
+	fallbackCap := 0
+	if policyStatus != "blocked" && (role == "admin" || wotScore >= r.cfg.MinPublishWoT) {
+		fallbackCap = r.cfg.JourneymanTierListingCap
 	}
 	var count, limit int
 	var alreadyActive bool
 	err := tx.QueryRow(ctx, `SELECT count(*),COALESCE(bool_or(d_tag=$2),false),
     COALESCE((SELECT active_listing_cap FROM private.active_grants WHERE pubkey=$1),$3::integer)
     FROM public.marketplace_listings WHERE pubkey=$1 AND status='active'`,
-		pl.Pubkey, pl.DTag, r.cfg.JourneymanTierListingCap).Scan(&count, &alreadyActive, &limit)
+		pl.Pubkey, pl.DTag, fallbackCap).Scan(&count, &alreadyActive, &limit)
 	if err != nil {
 		return err
 	}

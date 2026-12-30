@@ -45,7 +45,11 @@ func TestListingQuotaPostgres(t *testing.T) {
 			defer pool.Exec(ctx, "DELETE FROM public.profiles WHERE pubkey=$1", pk)
 			defer pool.Exec(ctx, "DELETE FROM public.nostr_events WHERE pubkey=$1", pk)
 			defer pool.Exec(ctx, "DELETE FROM public.event_deletions WHERE pubkey=$1", pk)
-			_, err := pool.Exec(ctx, "INSERT INTO public.profiles(pubkey) VALUES ($1)", pk)
+			wotScore := 0.0
+			if tier == "journeyman" {
+				wotScore = cfg.MinPublishWoT
+			}
+			_, err := pool.Exec(ctx, "INSERT INTO public.profiles(pubkey,wot_score) VALUES ($1,$2)", pk, wotScore)
 			if err == nil && tier != "journeyman" {
 				_, err = pool.Exec(ctx, `INSERT INTO public.subscriber_entitlements(pubkey,tier,active_listing_cap,expires_at)
                     VALUES ($1,$2,$3,now()+interval '1 day')`, pk, tier, limit)
@@ -116,4 +120,35 @@ func TestListingQuotaPostgres(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("non_wot_unpaid_rejected_until_granted", func(t *testing.T) {
+		sk := nostr.Generate()
+		pk := sk.Public().Hex()
+		defer pool.Exec(ctx, "DELETE FROM public.profiles WHERE pubkey=$1", pk)
+		defer pool.Exec(ctx, "DELETE FROM public.nostr_events WHERE pubkey=$1", pk)
+		if _, err := pool.Exec(ctx, "INSERT INTO public.profiles(pubkey,wot_score) VALUES ($1,0)", pk); err != nil {
+			t.Fatal(err)
+		}
+		ev := nostr.Event{
+			Kind:      domain.KindProductListing,
+			CreatedAt: nostr.Now(),
+			Tags:      nostr.Tags{{"d", "item-1"}, {"title", "Item"}, {"price", "10", "SAT"}, {"status", "active"}},
+		}
+		if err := ev.Sign(sk); err != nil {
+			t.Fatal(err)
+		}
+		if err := SaveRawAndReconcile(ctx, pool, r, ev, "wss://other.example"); !errors.Is(err, ErrListingCap) {
+			t.Fatalf("remote non-WoT unpaid import: got %v, want ErrListingCap", err)
+		}
+		if err := SaveRawAndReconcile(ctx, pool, r, ev, "conduit"); !errors.Is(err, ErrListingCap) {
+			t.Fatalf("local non-WoT unpaid publish: got %v, want ErrListingCap", err)
+		}
+		// Granting a Managed/paid grant bypasses Conduit WoT even at wot_score = 0.
+		if _, err := pool.Exec(ctx, `SELECT private.replace_grant($1,'explorer','turnkey_account','sub_intro',NULL,now(),now()+interval '30 days',42,0,0,false,'{}'::text[],1)`, pk); err != nil {
+			t.Fatal(err)
+		}
+		if err := SaveRawAndReconcile(ctx, pool, r, ev, "wss://other.example"); err != nil {
+			t.Fatalf("granted non-WoT import should succeed: %v", err)
+		}
+	})
 }

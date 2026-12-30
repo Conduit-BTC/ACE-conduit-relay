@@ -11,6 +11,7 @@ import (
 
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/db"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -374,12 +375,18 @@ func (e *Engine) GrantSubscriptionEntitlement(ctx context.Context, db *pgxpool.P
 	if db == nil {
 		return spec, nil
 	}
-	_, err := db.Exec(ctx, `SELECT private.replace_grant($1,$2,$3,NULL,NULLIF($4,''),
+	err := pgx.BeginTxFunc(ctx, db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 20261220))`, pubkey); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `SELECT private.replace_grant($1,$2,$3,NULL,NULLIF($4,''),
     COALESCE((SELECT starts_at FROM private.active_grants WHERE pubkey=$1 AND tier=$2 AND source IN ('l402','contextvm_cep8')), now()),
     GREATEST(COALESCE((SELECT expires_at FROM private.active_grants WHERE pubkey=$1 AND tier=$2 AND source IN ('l402','contextvm_cep8')), now()), now()) + make_interval(days => $5),
     $6,$7,$8,$9,COALESCE($10::text[],'{}'),$11)`,
-		pubkey, tierName, source, paymentHash, spec.DurationDays, spec.ActiveListingCap, spec.OpenMarketCap,
-		spec.MerchantsPerMarketCap, spec.CommercialHostingAllowed, spec.EntitledCapabilities, max(1, spec.PlacementBoostMultiplier))
+			pubkey, tierName, source, paymentHash, spec.DurationDays, spec.ActiveListingCap, spec.OpenMarketCap,
+			spec.MerchantsPerMarketCap, spec.CommercialHostingAllowed, spec.EntitledCapabilities, max(1, spec.PlacementBoostMultiplier))
+		return err
+	})
 	return spec, err
 }
 

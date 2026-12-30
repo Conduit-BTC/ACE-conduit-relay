@@ -193,7 +193,7 @@ func (d *Dependencies) handleSubscriptionUpgrade(w http.ResponseWriter, r *http.
 	}
 
 	tierSpec, tierExists := d.Rules.Tier(tierName)
-	if !tierExists || tierSpec.PriceSats <= 0 {
+	if !tierExists || tierSpec.PriceSats <= 0 || tierSpec.DurationDays <= 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown or non-purchasable subscription tier: " + tierName})
 		return
 	}
