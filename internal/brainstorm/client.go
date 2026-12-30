@@ -1952,7 +1952,20 @@ func (s *Service) queryBrainstormLive(ctx context.Context, req SearchRequest) ([
 				}
 			}
 			if len(listingAuthors) > 0 {
-				s.hydrateMissingWoTBatch(ctx, listingAuthors)
+				budget := 2 * time.Second
+				if deadline, ok := ctx.Deadline(); ok {
+					rem := time.Until(deadline)
+					if rem <= 1500*time.Millisecond {
+						budget = 0
+					} else if half := rem / 2; half < budget {
+						budget = half
+					}
+				}
+				if budget > 0 {
+					hCtx, hCancel := context.WithTimeout(ctx, budget)
+					s.hydrateMissingWoTBatch(hCtx, listingAuthors)
+					hCancel()
+				}
 			}
 		}
 
