@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -48,6 +49,8 @@ func (d *Dependencies) handleFavoritesFeed(w http.ResponseWriter, r *http.Reques
 // handleSearchFeed implements Unified & Scoped Search across all 5 surfaces in Conduit Feeds V1 Scope:
 // `all` (products + merchants groups), `products`, `merchants`, `events`, and `event_catalog`.
 func (d *Dependencies) handleSearchFeed(w http.ResponseWriter, r *http.Request) {
+	// External caches cannot recheck grants or follow changes. ACE caches by observer internally.
+	w.Header().Set("Cache-Control", "private, no-store")
 	loc := ResolveShopperLocation(r)
 	q := security.SanitizeSearchQuery(r.URL.Query().Get("q"), 256)
 	scope := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scope")))
@@ -63,15 +66,18 @@ func (d *Dependencies) handleSearchFeed(w http.ResponseWriter, r *http.Request) 
 	marketRef := security.SanitizeSearchQuery(r.URL.Query().Get("market"), 160)
 	occRef := security.SanitizeSearchQuery(r.URL.Query().Get("occurrence"), 160)
 	observer := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("observer")))
+	var caller string
+	if d.Cfg.NIP98AuthEnabled {
+		caller, _ = auth.GetNIP98Pubkey(r.Context())
+	}
 	if observer == "me" {
-		if authedPK, ok := auth.GetNIP98Pubkey(r.Context()); ok {
-			observer = authedPK
+		if caller != "" {
+			observer = caller
 		} else {
-			observer = d.Cfg.ConduitRootObserverPubkey
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "observer=me requires NIP-98 authentication"})
+			return
 		}
-	} else if observer == "" {
-		observer = d.Cfg.ConduitRootObserverPubkey
-	} else if !nostr.IsValid32ByteHex(observer) {
+	} else if observer != "" && !nostr.IsValid32ByteHex(observer) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid 64-hex observer pubkey"})
 		return
 	}
@@ -105,7 +111,7 @@ func (d *Dependencies) handleSearchFeed(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "search service unavailable"})
 		return
 	}
-	res, err := d.BS.Search(r.Context(), brainstorm.SearchRequest{
+	res, err := d.BS.SearchAs(r.Context(), caller, brainstorm.SearchRequest{
 		Scope:          scope,
 		Query:          q,
 		Category:       category,
@@ -117,7 +123,18 @@ func (d *Dependencies) handleSearchFeed(w http.ResponseWriter, r *http.Request) 
 		Limit:          limit,
 	})
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		code := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, brainstorm.ErrInvalidObserver):
+			code = http.StatusBadRequest
+		case errors.Is(err, brainstorm.ErrObserverAuth):
+			code = http.StatusUnauthorized
+		case errors.Is(err, brainstorm.ErrObserverDenied):
+			code = http.StatusForbidden
+		case errors.Is(err, brainstorm.ErrObserverUnavailable):
+			code = http.StatusServiceUnavailable
+		}
+		writeJSON(w, code, map[string]string{"error": err.Error()})
 		return
 	}
 
@@ -125,10 +142,14 @@ func (d *Dependencies) handleSearchFeed(w http.ResponseWriter, r *http.Request) 
 		"scope":                       scope,
 		"source":                      res.Source,
 		"observer_pubkey":             res.ObserverPubkey,
+		"observer_fallback":           res.ObserverFallback,
 		"shopper_location":            loc,
 		"non_reservable_display_only": true,
 	}
 
+	if res.ObserverFallback {
+		resp["requested_observer_pubkey"] = res.RequestedObserverPubkey
+	}
 	if scope == "all" || scope == "products" {
 		prods := []map[string]any{}
 		if len(res.Coordinates) > 0 {

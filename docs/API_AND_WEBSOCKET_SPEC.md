@@ -16,7 +16,7 @@
 
 ## 2. Shared Foundation Rules Applied Across All Feeds
 
-1. **Conduit ROOT Perspective (`CONDUIT_ROOT_OBSERVER_PUBKEY`)**: All Brainstorm NIP-50 searches default to `observer:<CONDUIT_ROOT_OBSERVER_PUBKEY> sort:rank` (recalculated every ~2 hours upstream), while accepting an explicit `?observer=<64-hex>` parameter (or `observer:me` after NIP-42 AUTH on WebSocket) without requiring a second release.
+1. **Conduit ROOT Perspective (`CONDUIT_ROOT_OBSERVER_PUBKEY`)**: All Brainstorm NIP-50 searches default to `observer:<CONDUIT_ROOT_OBSERVER_PUBKEY> sort:rank` (recalculated every ~2 hours upstream), with free access to the shared perspective.
 2. **Moderation & WoT Floor**: Automatically excludes `policy_status = 'blocked'` records and authors below `MIN_DISCOVER_WOT_SCORE`. When Brainstorm's `observer:` search returns hits before an explicit `kind: 30382` assertion has synced, ACE Relay seeds a conservative rank-ordered WoT floor (`0.10..0.35`) until `30382` arrives.
 3. **Shopping Readiness Prioritization**:
    * **Merchant Ready (`merchant_shopping_ready`)**: Complete `kind: 0` (`name`/`display_name` + `about` + `picture`) AND valid `lud16` AND at least one published `kind: 30406` shipping/pickup policy.
@@ -48,13 +48,17 @@
     * `merchant_pubkey`: Scope search to one merchant's catalog
     * `market` & `occurrence`: Required when `scope=event_catalog` (searches only Organizer-approved + `terms_hash`-verified booth SKUs)
     * `country`, `region`: Shopper delivery/pickup location context
-    * `observer`: Optional 64-hex WoT observer override
+    * `observer`: Omit for free Conduit ranking. For personalized product and merchant search, sign with NIP-98 and select `me` or a 64-hex key. WebSocket clients use NIP-42 and ContextVM uses the signed caller. Inline `observer:me` and `observer:<hex>` follow the same rules.
+  * **Paid perspectives** — A paid user can use their own perspective. Access to another key requires both keys to have `wot:personal` and both current kind 3 contact lists on ACE to name the other key. ACE checks before every fresh cache read, live query or fallback. Missing authentication returns HTTP 401, denied access returns 403 and an unavailable permission store returns 503.
+  * **Grant contract** — Each participating key must have `wot:personal` on its current grant. Plan and source labels carry no permission.
     * `limit` (max `100`), `offset`
   * **4-Tier Resilience Pipeline**:
     1. `cache_fresh`: Fresh `public.brainstorm_search_cache` hit (`expires_at > NOW()`).
     2. `brainstorm_live`: Live NIP-50 query to `BRAINSTORM_SEARCH_RELAYS`, verifying Schnorr signatures and reconciling `0`, `30402`, `30409` into Supabase.
     3. `cache_stale_fallback`: Long-term cached Brainstorm results (`stale_until > NOW()`, default 30 days) if Brainstorm goes offline or disappears.
     4. `postgres_local_fallback`: Local PostgreSQL `tsvector` (`websearch_to_tsquery`) + cached `wot_score` + `readiness_score` ranking.
+  * **Personal WoT** — ACE queries an existing perspective. Brainstorm handles calculation and refresh separately. On an upstream outage ACE uses the same observer's cache first. If only local ranking is available, REST and ContextVM report `observer_fallback: true`, the original `requested_observer_pubkey`, and the root `observer_pubkey` actually used. Personal WebSocket searches return no substitute events because NIP-50 cannot report that distinction.
+  * A completed personal search with no hits returns `source: "brainstorm_empty"`. It provides no evidence of whether a calculation exists. Personal search cannot be combined with `include:spam`, which waives observer filtering.
 * **`GET /api/v1/feeds/categories`**
   * Lists active predefined Brainstorm category searches (`slug`, `display_name`, `brainstorm_query`, `cached_item_count`, `last_preloaded_at`).
 * **`GET /api/v1/feeds/categories/{slug}`**
@@ -126,7 +130,7 @@
 * **Anti-Spam, Protocol & DoS Defenses**:
   * Connection-level IP rate limiting (`WS_CONN_RATE_LIMIT_PER_MIN`), per-IP + per-pubkey event rate limiting (`WS_EVENT_RATE_LIMIT_PER_MIN`), strict marketplace kind allowlist (accepting signed Conduit commerce, NIP-78 `30078` app data, and NIP-47 `13194`/`23194`/`23195` events while rejecting unsolicited `kind: 1` social notes, auth credential kinds `22242`/`24242` on `EVENT`, and spoofed `11316/11317` announcements), `MAX_EVENT_TAGS` & filter array bounds (with expanded Conduit bounds for `30406` `country`/`region` up to 260, `conduit_shipping_policy` up to 64 KB, and `30402` `conduit_shipping_adjustments` up to 16 KB), on-demand NIP-85 (`kind: 30382`) WoT hydration across configured NIP-85 relays, author-only NIP-09 `AllowDeleting`, and optional NIP-13 PoW on `kind: 1059` (`MIN_GIFTWRAP_POW_BITS`).
 * **NIP-50 Search over WebSocket**:
-  * Sending `["REQ", "s1", {"kinds": [30402], "search": "espresso"}]` invokes the 4-tier Brainstorm → Cache → Postgres search pipeline (and never emits `kind: 1059`). Passing `"search": "espresso observer:me"` after NIP-42 `AUTH` searches through the caller's own WoT perspective.
+  * Sending `["REQ", "s1", {"kinds": [30402], "search": "espresso"}]` invokes the 4-tier Brainstorm → Cache → Postgres search pipeline (and never emits `kind: 1059`). Passing `"search": "espresso observer:me"` after NIP-42 `AUTH` searches through a paid caller's own WoT perspective.
 
 ### 4.2 ContextVM Discovery (CEP-6) & Paid MCP over Nostr (CEP-8)
 * **Announcements**: On startup, ACE Relay signs and publishes replaceable **CEP-6** `kind: 11316` (Server Info) and `kind: 11317` (Tools List with `["cap", "tool:<name>", "<sats>", "sats"]`, `["pmi", "bitcoin-lightning-bolt11"]`, `["pmi", "l402"]`, and `["payment_interaction", "explicit_gating"]`).
