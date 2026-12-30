@@ -1903,14 +1903,49 @@ func (s *Service) queryBrainstormLive(ctx context.Context, req SearchRequest) ([
 		relay.Close()
 		cancel()
 
+		// Hydrate missing Conduit WoT scores for product listing authors before
+		// checkListingQuota runs so ungranted WoT-eligible merchants are not
+		// falsely rejected on their first live search hit.
+		if s.db != nil && ctx.Err() == nil {
+			var listingAuthors []string
+			for _, ev := range out {
+				if ev.Kind == domain.KindProductListing {
+					listingAuthors = appendUnique(listingAuthors, ev.PubKey.Hex())
+				}
+			}
+			if len(listingAuthors) > 0 {
+				budget := 2 * time.Second
+				if deadline, ok := ctx.Deadline(); ok {
+					rem := time.Until(deadline)
+					if rem <= 1500*time.Millisecond {
+						budget = 0
+					} else if half := rem / 2; half < budget {
+						budget = half
+					}
+				}
+				if budget > 0 {
+					hCtx, hCancel := context.WithTimeout(ctx, budget)
+					s.hydrateMissingWoTBatch(hCtx, listingAuthors)
+					hCancel()
+				}
+			}
+		}
+
+		// Rejected listing imports must not reappear in live search or cached results.
+		accepted := out[:0]
 		for _, ev := range out {
 			if ctx.Err() != nil {
 				break
 			}
 			pCtx, pCancel := context.WithTimeout(ctx, 3*time.Second)
-			_ = s.persistRawAndReconcile(pCtx, ev, rURL)
+			err := s.persistRawAndReconcile(pCtx, ev, rURL)
 			pCancel()
+			if ev.Kind == domain.KindProductListing && err != nil {
+				continue
+			}
+			accepted = append(accepted, ev)
 		}
+		out = accepted
 
 		s.recordSuccess(ctx, rURL, "search")
 		if len(out) > 0 {

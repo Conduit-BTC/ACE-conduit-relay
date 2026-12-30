@@ -328,23 +328,4 @@ func TestMerchantShippingCalculatedVsFreeFlatAndEffectiveQuota(t *testing.T) {
 	if freeItem["pricing_mode"] != "flat" || freeItem["base_price"] != float64(0) {
 		t.Fatalf("expected explicit free flat shipping to keep base_price=0, got mode=%v base_price=%v", freeItem["pricing_mode"], freeItem["base_price"])
 	}
-
-	now := time.Now()
-	past := now.Add(-time.Hour)
-	future := now.Add(time.Hour)
-	if tier, capVal := effectiveMerchantQuota("free", 10, nil, 25, now); tier != "free" || capVal != 25 {
-		t.Fatalf("expected legacy free profile cap=10 to resolve to (free, 25), got (%s, %d)", tier, capVal)
-	}
-	if tier, capVal := effectiveMerchantQuota("pro", 250, &past, 25, now); tier != "free" || capVal != 25 {
-		t.Fatalf("expected expired pro profile to resolve to (free, 25), got (%s, %d)", tier, capVal)
-	}
-	if tier, capVal := effectiveMerchantQuota("pro", 250, &future, 25, now); tier != "pro" || capVal != 250 {
-		t.Fatalf("expected active pro profile to preserve (pro, 250), got (%s, %d)", tier, capVal)
-	}
-	if tier, capVal := effectiveMerchantQuota("starter", 15, &future, 25, now); tier != "starter" || capVal != 15 {
-		t.Fatalf("expected active paid tier with cap below free tier to preserve (starter, 15), got (%s, %d)", tier, capVal)
-	}
-	if tier, capVal := effectiveMerchantQuota("restricted", 0, &future, 25, now); tier != "restricted" || capVal != 0 {
-		t.Fatalf("expected active zero-cap paid tier to preserve (restricted, 0), got (%s, %d)", tier, capVal)
-	}
 }

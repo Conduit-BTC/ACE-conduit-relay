@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -62,7 +63,7 @@ func (l *liveTestLightning) LookupInvoice(_ context.Context, paymentHash string)
 	return &payments.InvoiceStatus{
 		Settled:     true,
 		Preimage:    l.Preimage(),
-		AmountSats:  21000,
+		AmountSats:  11111,
 		PaymentHash: paymentHash,
 	}, nil
 }
@@ -94,8 +95,8 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	cfg.RelayPubkey = relayPK.Hex()
 	cfg.ConduitRootObserverPubkey = relayPK.Hex()
 	cfg.BrainstormTrustedSigners = []string{oraclePK.Hex(), oracle2PK.Hex()}
-	cfg.FreeTierListingCap = 2
-	cfg.ProTierListingCap = 250
+	cfg.JourneymanTierListingCap = 2
+	cfg.ArtisanTierListingCap = 210
 	cfg.MinPublishWoT = 0.05
 	cfg.MinDiscoverWoT = 0.02
 	cfg.NIP42AuthEnabled = true
@@ -257,10 +258,10 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 		t.Fatalf("publish 2nd kind:30402 failed: %v", err)
 	}
 
-	// 3rd product MUST hit FREE_TIER_LISTING_CAP = 2!
+	// 3rd product MUST hit JOURNEYMAN_TIER_LISTING_CAP = 2!
 	teapot := buildProductEvent(merchSK, "woodfired-teapot", "Wood-Fired Teapot", "95.00", "30406:"+merchPK.Hex()+":us-ca")
 	if err := wsClient.Publish(ctx, teapot); err == nil {
-		t.Fatalf("expected 3rd product to be blocked by FREE_TIER_LISTING_CAP=2")
+		t.Fatalf("expected 3rd product to be blocked by JOURNEYMAN_TIER_LISTING_CAP=2")
 	}
 
 	// Verify shopper country filtering: US shopper sees the mug; JP shopper does not!
@@ -320,8 +321,28 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	createdPaymentHashes = append(createdPaymentHashes, pHash)
 	l402Token := macB64 + ":" + lnMock.Preimage()
 
-	// Redeem L402 token -> upgrades to Pro!
+	// Redeem L402 token -> upgrades to Artisan!
+	signRetry := func(req *http.Request) {
+		t.Helper()
+		body, err := req.GetBody()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer body.Close()
+		payload, err := io.ReadAll(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(payload)
+		proof := nostr.Event{Kind: domain.KindNIP98HTTPAuth, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"u", req.URL.String()}, {"method", "POST"}, {"payload", hex.EncodeToString(sum[:])}, {"nonce", nostr.Generate().Public().Hex()}}}
+		if err := proof.Sign(merchSK); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(proof)
+		req.Header.Set("X-Nostr-Auth", "Nostr "+base64.StdEncoding.EncodeToString(raw))
+	}
 	paidReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/subscriptions/upgrade", bytes.NewReader(upBody))
+	signRetry(paidReq)
 	paidReq.Header.Set("Content-Type", "application/json")
 	paidReq.Header.Set("Authorization", "L402 "+l402Token)
 	paidResp, err := http.DefaultClient.Do(paidReq)
@@ -332,6 +353,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 
 	// Replay the exact same L402 token -> MUST fail with 401!
 	replayReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/subscriptions/upgrade", bytes.NewReader(upBody))
+	signRetry(replayReq)
 	replayReq.Header.Set("Content-Type", "application/json")
 	replayReq.Header.Set("Authorization", "L402 "+l402Token)
 	replayResp, err := http.DefaultClient.Do(replayReq)
@@ -364,10 +386,10 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 		t.Fatalf("publish pickup-only listing failed: %v", err)
 	}
 
-	// Now out-of-order product succeeds under Pro tier (even when referencing a not-yet-published 30406 shipping option)!
+	// Now out-of-order product succeeds under Artisan tier (even when referencing a not-yet-published 30406 shipping option)!
 	teapotOutOrder := buildProductEvent(merchSK, "woodfired-teapot", "Wood-Fired Teapot", "95.00", "30406:"+merchPK.Hex()+":de-express")
 	if err := wsClient.Publish(ctx, teapotOutOrder); err != nil {
-		t.Fatalf("expected product to succeed after Pro upgrade, got %v", err)
+		t.Fatalf("expected product to succeed after Artisan upgrade, got %v", err)
 	}
 	// Before de-express arrives, unresolved shipping_option must NOT make woodfired-teapot appear to JP shoppers!
 	if containsCoord(getJSONMap(t, ts.URL+"/api/v1/feeds/favorites?country=JP&limit=48")["products"], "30402:"+merchPK.Hex()+":woodfired-teapot") {
@@ -688,7 +710,7 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	}
 	_ = rulesEng.LoadFromFile(cfg.MonetizationRulesPath)
 
-	// (b) Active Pro subscriber (merchPK) authenticating via NIP-98 bypasses per-call L402 on /pro/wot/export & /feeds/custom/verified_ready!
+	// (b) An Artisan subscriber without explicit wot:export capability still faces a 402 challenge on /pro/wot/export.
 	wotSubURL := ts.URL + "/api/v1/pro/wot/export?limit=10"
 	wotSubNIP98 := nostr.Event{
 		PubKey:    merchPK,
@@ -701,74 +723,40 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	wotSubReq, _ := http.NewRequest(http.MethodGet, wotSubURL, nil)
 	wotSubReq.Header.Set("Authorization", "Nostr "+base64.StdEncoding.EncodeToString(wotSubRaw))
 	wotSubResp, err := http.DefaultClient.Do(wotSubReq)
-	if err != nil || wotSubResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected active Pro subscriber to bypass L402 on /pro/wot/export via NIP-98, got %v %v", wotSubResp, err)
+	if err != nil || wotSubResp.StatusCode != http.StatusPaymentRequired {
+		t.Fatalf("expected Artisan subscriber without wot:export capability to receive 402 on /pro/wot/export, got %v %v", wotSubResp, err)
 	}
-	var wotSubData map[string]any
-	_ = json.NewDecoder(wotSubResp.Body).Decode(&wotSubData)
+	var wotSubChallenge map[string]any
+	_ = json.NewDecoder(wotSubResp.Body).Decode(&wotSubChallenge)
 	wotSubResp.Body.Close()
-	if wotSubData["access_grant"] != "subscriber_entitlement:pro" {
-		t.Fatalf("expected subscriber_entitlement:pro grant, got %v", wotSubData["access_grant"])
+	if ph, _ := wotSubChallenge["payment_hash"].(string); ph != "" {
+		createdPaymentHashes = append(createdPaymentHashes, ph)
 	}
 
-	// (c) Attempting to claim 100k-sat 'enterprise' tier using a 21k-sat 'subscription_pro' L402 token MUST be rejected!
-	proChal2, err := l402Svc.MintChallenge(ctx, "l402", "subscription_pro", 21000, merchPK.Hex(), "", "")
+	// (c) Attempting to claim 42,000-sat 'patron' tier using an 11,111-sat 'subscription_artisan' L402 token MUST be rejected!
+	artisanChal2, err := l402Svc.MintChallenge(ctx, "l402", "subscription_artisan", 11111, merchPK.Hex(), "", "")
 	if err != nil {
-		t.Fatalf("mint proChal2 failed: %v", err)
+		t.Fatalf("mint artisanChal2 failed: %v", err)
 	}
-	createdPaymentHashes = append(createdPaymentHashes, proChal2.PaymentHash)
-	downgradeAttempt, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/subscriptions/upgrade", bytes.NewReader([]byte(`{"pubkey":"`+merchPK.Hex()+`","tier":"enterprise"}`)))
+	createdPaymentHashes = append(createdPaymentHashes, artisanChal2.PaymentHash)
+	downgradeAttempt, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/subscriptions/upgrade", bytes.NewReader([]byte(`{"pubkey":"`+merchPK.Hex()+`","tier":"patron"}`)))
+	signRetry(downgradeAttempt)
 	downgradeAttempt.Header.Set("Content-Type", "application/json")
-	downgradeAttempt.Header.Set("Authorization", "L402 "+proChal2.MacaroonB64+":"+lnMock.Preimage())
+	downgradeAttempt.Header.Set("Authorization", "L402 "+artisanChal2.MacaroonB64+":"+lnMock.Preimage())
 	downgradeResp, err := http.DefaultClient.Do(downgradeAttempt)
 	if err != nil || downgradeResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("SECURITY FAILURE: 21k pro token was accepted for 100k enterprise upgrade (status=%v)", downgradeResp)
+		t.Fatalf("SECURITY FAILURE: 11,111 artisan token was accepted for 42,000 patron upgrade (status=%v)", downgradeResp)
 	}
 	downgradeResp.Body.Close()
 
-	// (d) Verify renewal duration stacking: renewing Pro while active MUST extend subscription_expires_at (~60d),
-	//     NOT clobber it back down to 30d when trg_sync_profile_entitlement fires!
-	var expBeforeRenewal time.Time
-	if err := pool.QueryRow(ctx, `SELECT subscription_expires_at FROM public.profiles WHERE pubkey = $1`, merchPK.Hex()).Scan(&expBeforeRenewal); err != nil {
-		t.Fatalf("read initial subscription_expires_at failed: %v", err)
+	// Revocation removes ACE privileges without rewriting the author's events.
+	if _, err := pool.Exec(ctx, `UPDATE public.subscriber_entitlements SET status='revoked' WHERE pubkey=$1`, merchPK.Hex()); err != nil {
+		t.Fatal(err)
 	}
-	renewChal, err := l402Svc.MintChallenge(ctx, "l402", "subscription_pro", 21000, merchPK.Hex(), "", "")
-	if err != nil {
-		t.Fatalf("mint renewChal failed: %v", err)
-	}
-	createdPaymentHashes = append(createdPaymentHashes, renewChal.PaymentHash)
-	renewReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/subscriptions/upgrade", bytes.NewReader(upBody))
-	renewReq.Header.Set("Content-Type", "application/json")
-	renewReq.Header.Set("Authorization", "L402 "+renewChal.MacaroonB64+":"+lnMock.Preimage())
-	renewResp, err := http.DefaultClient.Do(renewReq)
-	if err != nil || renewResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 OK on Pro renewal, got %v %v", renewResp, err)
-	}
-	renewResp.Body.Close()
-
-	var expAfterRenewal time.Time
-	if err := pool.QueryRow(ctx, `SELECT subscription_expires_at FROM public.profiles WHERE pubkey = $1`, merchPK.Hex()).Scan(&expAfterRenewal); err != nil {
-		t.Fatalf("read renewed subscription_expires_at failed: %v", err)
-	}
-	if expAfterRenewal.Sub(expBeforeRenewal) < 29*24*time.Hour {
-		t.Fatalf("expected Pro renewal to stack +30d onto existing expiry (%v), got %v", expBeforeRenewal, expAfterRenewal)
-	}
-
-	// (e) Verify Supabase trigger `trg_sync_profile_entitlement`: revoking in `subscriber_entitlements`
-	// immediately resets `profiles.subscription_tier` to 'free', and re-activating restores 'pro'!
-	_, err = pool.Exec(ctx, `UPDATE public.subscriber_entitlements SET status = 'revoked' WHERE pubkey = $1`, merchPK.Hex())
-	if err != nil {
-		t.Fatalf("revoke subscriber_entitlements failed: %v", err)
-	}
-	var syncedTier string
-	_ = pool.QueryRow(ctx, `SELECT subscription_tier FROM public.profiles WHERE pubkey = $1`, merchPK.Hex()).Scan(&syncedTier)
-	if syncedTier != "free" {
-		t.Fatalf("expected Supabase trigger to reset profiles.subscription_tier to 'free', got %q", syncedTier)
-	}
-	_, _ = pool.Exec(ctx, `UPDATE public.subscriber_entitlements SET status = 'active' WHERE pubkey = $1`, merchPK.Hex())
-	_ = pool.QueryRow(ctx, `SELECT subscription_tier FROM public.profiles WHERE pubkey = $1`, merchPK.Hex()).Scan(&syncedTier)
-	if syncedTier != "pro" {
-		t.Fatalf("expected Supabase trigger to restore profiles.subscription_tier to 'pro', got %q", syncedTier)
+	var retained bool
+	if err := pool.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM private.active_grants WHERE pubkey=$1)
+    AND EXISTS(SELECT FROM public.nostr_events WHERE pubkey=$1 AND kind=30402)`, merchPK.Hex()).Scan(&retained); err != nil || !retained {
+		t.Fatalf("grant revocation or event retention failed: %v", err)
 	}
 
 	// 6. PR #15 Three-Layer Event Markets Redesign + Automatic terms_hash Invalidation

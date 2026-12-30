@@ -21,11 +21,11 @@ func (d *Dependencies) handlePaymentDiscovery(w http.ResponseWriter, r *http.Req
 		tools = d.CtxVM.Tools()
 	}
 	ruleset, rulesSource := d.Rules.Snapshot()
-	proPrice := d.Cfg.ProTierPriceSats
-	if t, ok := ruleset.Tiers["pro"]; ok && t.PriceSats > 0 {
-		proPrice = t.PriceSats
-	} else if c, ok := ruleset.Capabilities["subscription:pro"]; ok && c.PriceSats > 0 {
-		proPrice = c.PriceSats
+	artisanPrice := d.Cfg.ArtisanTierPriceSats
+	if t, ok := ruleset.Tiers["artisan"]; ok && t.PriceSats > 0 {
+		artisanPrice = t.PriceSats
+	} else if c, ok := ruleset.Capabilities["subscription:artisan"]; ok && c.PriceSats > 0 {
+		artisanPrice = c.PriceSats
 	}
 	wotPrice := d.Cfg.WoTExportPriceSats
 	if c, ok := ruleset.Capabilities["wot:export"]; ok && c.PriceSats > 0 {
@@ -35,15 +35,22 @@ func (d *Dependencies) handlePaymentDiscovery(w http.ResponseWriter, r *http.Req
 	if c, ok := ruleset.Capabilities["feed:firehose"]; ok && c.PriceSats > 0 {
 		firehosePrice = c.PriceSats
 	}
+	subscriptions := make(map[string]int64, len(ruleset.Tiers))
+	for id, t := range ruleset.Tiers {
+		if t.PriceSats > 0 {
+			subscriptions[id] = t.PriceSats
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"lightning_provider": d.Cfg.LightningProvider,
 		"ruleset_id":         ruleset.RulesetID,
 		"ruleset_version":    ruleset.Version,
 		"ruleset_source":     rulesSource,
 		"l402": map[string]any{
-			"subscription_pro_sats": proPrice,
-			"wot_export_sats":       wotPrice,
-			"firehose_query_sats":   firehosePrice,
+			"subscription_artisan_sats": artisanPrice,
+			"subscriptions_sats":        subscriptions,
+			"wot_export_sats":           wotPrice,
+			"firehose_query_sats":       firehosePrice,
 			"endpoints": map[string]string{
 				"subscription_upgrade": "POST /api/v1/subscriptions/upgrade",
 				"wot_export":           "GET /api/v1/pro/wot/export",
@@ -182,11 +189,11 @@ func (d *Dependencies) handleSubscriptionUpgrade(w http.ResponseWriter, r *http.
 		tierName = strings.ToLower(strings.TrimSpace(r.URL.Query().Get("tier")))
 	}
 	if tierName == "" {
-		tierName = "pro"
+		tierName = "artisan"
 	}
 
 	tierSpec, tierExists := d.Rules.Tier(tierName)
-	if !tierExists || tierSpec.PriceSats <= 0 {
+	if !tierExists || tierSpec.PriceSats <= 0 || tierSpec.DurationDays <= 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown or non-purchasable subscription tier: " + tierName})
 		return
 	}
@@ -217,6 +224,15 @@ func (d *Dependencies) handleSubscriptionUpgrade(w http.ResponseWriter, r *http.
 		return
 	}
 
+	// Only the target key may replace its grant. Payment alone proves no ownership.
+	if !d.Cfg.NIP98AuthEnabled {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "subscription checkout requires NIP-98 verification"})
+		return
+	}
+	if !hasNIP98 && payments.ExtractL402AuthorizationToken(r) != "" {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "sign the paid retry with X-Nostr-Auth"})
+		return
+	}
 	l402CapName := "subscription_" + tierName
 	d.L402.RequirePaymentForActor(tierSpec.PriceSats, l402CapName, pk)(http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
 		paymentHash, _ := payments.GetSettledPaymentHash(r2.Context())

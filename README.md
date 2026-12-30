@@ -106,7 +106,7 @@ docker run --rm -p 3334:3334 --env-file .env ace-relay
 | `GET /api/v1/merchant/me/telemetry` | **NIP-98** (`27235`) | Subscription quota, itemized shopping-readiness checklist, and WoT visibility status |
 | `GET /api/v1/payments/discovery` | Public | Advertises L402 pricing, active ruleset metadata, tiers, and ContextVM MCP tools |
 | `GET /api/v1/payments/ruleset` | Public | Returns the active JSON monetization, delivery, and placement ruleset |
-| `POST /api/v1/subscriptions/upgrade` | **L402** (`402`) | Mints Macaroon + BOLT11 (`LNBits`/`NWC`); records `subscriber_entitlements` & upgrades tier |
+| `POST /api/v1/subscriptions/upgrade` | L402 + target key NIP-98 on redemption | Mints Macaroon + BOLT11 (`LNBits`/`NWC`); replaces the effective grant for one key |
 | `POST /api/v1/placements/boost` | **JSON Ruleset / L402** | Purchases WoT-guarded promoted placement slot (inert while `promoted_slots.enabled=false`) |
 | `GET /api/v1/payments/status/{paymentHash}` | App Gate | Polls Supabase + live `LNBits` / `NWC` `LookupInvoice` settlement |
 | `POST /api/v1/webhooks/lnbits` | Webhook Secret | Cryptographically verified LNBits settlement callback (`X-Webhook-Secret`) |

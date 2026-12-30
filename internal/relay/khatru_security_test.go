@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"fiatjaf.com/nostr/khatru"
 	"fiatjaf.com/nostr/nip44"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/config"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/db"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/domain"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/payments"
 )
@@ -458,26 +460,6 @@ func TestKhatruNIP42ModesAndAntiSpamGuards(t *testing.T) {
 		t.Fatalf("timed out waiting for NWC kind:23195 reply broadcast")
 	}
 
-	// 3f. effectiveListingCap uses configured free cap for legacy free profiles and expired paid profiles
-	now := time.Now()
-	past := now.Add(-time.Hour)
-	future := now.Add(time.Hour)
-	if got := effectiveListingCap("free", 10, nil, 25, now); got != 25 {
-		t.Fatalf("expected free profile with storedCap=10 to get 25, got %d", got)
-	}
-	if got := effectiveListingCap("pro", 250, &past, 25, now); got != 25 {
-		t.Fatalf("expected expired pro profile to fall back to 25, got %d", got)
-	}
-	if got := effectiveListingCap("pro", 250, &future, 25, now); got != 250 {
-		t.Fatalf("expected active pro profile to keep 250, got %d", got)
-	}
-	if got := effectiveListingCap("starter", 15, &future, 25, now); got != 15 {
-		t.Fatalf("expected active paid tier with cap below free tier to keep 15, got %d", got)
-	}
-	if got := effectiveListingCap("restricted", 0, &future, 25, now); got != 0 {
-		t.Fatalf("expected active zero-cap paid tier to remain 0 (not free cap), got %d", got)
-	}
-
 	// 4. RejectConnection must ignore spoofed X-Forwarded-For when TRUSTED_PROXY_CIDRS is empty
 	cfgRate := &config.Config{
 		RelayName:             "ACE Rate Test",
@@ -510,15 +492,15 @@ func TestNWCProvider_CreateAndLookupInvoiceAgainstGiftWrapACERelay(t *testing.T)
 	relaySK := nostr.Generate()
 	relayPK := nostr.GetPublicKey(relaySK)
 	cfg := &config.Config{
-		RelayName:              "ACE NWC GiftWrap Test",
-		RelayPrivkey:           nostr.HexEncodeToString(relaySK[:]),
-		RelayPubkey:            relayPK.Hex(),
-		NIP42AuthEnabled:       true,
-		NIP42AuthMode:          "giftwrap",
-		WSConnRateLimitPerMin:  300,
-		WSEventRateLimitPerMin: 600,
-		MaxEventTags:           64,
-		FreeTierListingCap:     25,
+		RelayName:                "ACE NWC GiftWrap Test",
+		RelayPrivkey:             nostr.HexEncodeToString(relaySK[:]),
+		RelayPubkey:              relayPK.Hex(),
+		NIP42AuthEnabled:         true,
+		NIP42AuthMode:            "giftwrap",
+		WSConnRateLimitPerMin:    300,
+		WSEventRateLimitPerMin:   600,
+		MaxEventTags:             64,
+		JourneymanTierListingCap: 25,
 	}
 	memStore := &PostgresStore{}
 	rl := NewKhatruRelay(cfg, nil, memStore, nil, nil)
@@ -632,7 +614,7 @@ func TestNWCProvider_CreateAndLookupInvoiceAgainstGiftWrapACERelay(t *testing.T)
 		t.Fatalf("NewNWCProvider failed: %v", err)
 	}
 
-	inv, err := provider.CreateInvoice(ctx, 250, "Pro upgrade", 600)
+	inv, err := provider.CreateInvoice(ctx, 250, "Artisan upgrade", 600)
 	if err != nil {
 		t.Fatalf("CreateInvoice against giftwrap ACE Relay failed: %v", err)
 	}
@@ -646,5 +628,113 @@ func TestNWCProvider_CreateAndLookupInvoiceAgainstGiftWrapACERelay(t *testing.T)
 	}
 	if !status.Settled || status.Preimage != preimageHex || status.AmountSats != 250 {
 		t.Fatalf("unexpected LookupInvoice status: %+v", status)
+	}
+}
+
+func TestPublishEligibilityPostgres(t *testing.T) {
+	if os.Getenv("CONDUIT_LIVE_SUPABASE_TEST") != "1" {
+		t.Skip("requires isolated PostgreSQL with ACE migrations")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	cfg := config.Load()
+	cfg.MinPublishWoT = 0.05
+	cfg.NIP42AuthEnabled = true
+	cfg.NIP42AuthMode = "giftwrap"
+	pool, err := db.NewPool(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	rl := NewKhatruRelay(cfg, pool, &PostgresStore{}, nil, nil)
+	rl.StoreEvent = func(ctx context.Context, ev nostr.Event) error { return nil }
+	rl.ReplaceEvent = func(ctx context.Context, ev nostr.Event) error { return nil }
+	srv := httptest.NewServer(rl)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	rl.ServiceURL = wsURL
+
+	makeListing := func(sk nostr.SecretKey, d string) nostr.Event {
+		ev := nostr.Event{
+			PubKey:    nostr.GetPublicKey(sk),
+			CreatedAt: nostr.Now(),
+			Kind:      domain.KindProductListing,
+			Tags:      nostr.Tags{{"d", d}, {"title", "Item"}, {"price", "100", "SATS"}, {"status", "active"}},
+		}
+		if err := ev.Sign(sk); err != nil {
+			t.Fatal(err)
+		}
+		return ev
+	}
+
+	// 1. Paid/Managed grant with wot_score = 0 bypasses Conduit WoT requirement.
+	paidSK := nostr.Generate()
+	paidPK := paidSK.Public().Hex()
+	defer pool.Exec(ctx, "DELETE FROM public.profiles WHERE pubkey=$1", paidPK)
+	if _, err := pool.Exec(ctx, `INSERT INTO public.profiles(pubkey,wot_score) VALUES ($1,0)`, paidPK); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `SELECT private.replace_grant($1,'explorer','turnkey_account','sub_intro',NULL,now(),now()+interval '30 days',42,0,0,false,'{}'::text[],1)`, paidPK); err != nil {
+		t.Fatal(err)
+	}
+	cPaid, err := nostr.RelayConnect(ctx, wsURL, nostr.RelayOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cPaid.Close()
+	if err := cPaid.Publish(ctx, makeListing(paidSK, "paid-item")); err != nil {
+		t.Fatalf("paid grant with wot=0 should bypass WoT gate, got: %v", err)
+	}
+
+	// 2. Journeyman (no grant, wot >= MinPublishWoT) requires NIP-42 auth as publishing key.
+	jmSK := nostr.Generate()
+	jmPK := jmSK.Public().Hex()
+	defer pool.Exec(ctx, "DELETE FROM public.profiles WHERE pubkey=$1", jmPK)
+	if _, err := pool.Exec(ctx, `INSERT INTO public.profiles(pubkey,wot_score) VALUES ($1,$2)`, jmPK, cfg.MinPublishWoT); err != nil {
+		t.Fatal(err)
+	}
+	cNoAuth, err := nostr.RelayConnect(ctx, wsURL, nostr.RelayOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cNoAuth.Close()
+	if err := cNoAuth.Publish(ctx, makeListing(jmSK, "jm-unauthed")); err == nil || !strings.Contains(err.Error(), "auth-required:") {
+		t.Fatalf("expected auth-required for unauthenticated Journeyman listing, got: %v", err)
+	}
+	if err := cNoAuth.Auth(ctx, func(ctx context.Context, authEv *nostr.Event) error { return authEv.Sign(jmSK) }); err != nil {
+		t.Fatalf("NIP-42 auth failed: %v", err)
+	}
+	if err := cNoAuth.Publish(ctx, makeListing(jmSK, "jm-authed")); err != nil {
+		t.Fatalf("authenticated Journeyman in WoT should succeed, got: %v", err)
+	}
+
+	// 3. Ungranted non-WoT key is rejected even after NIP-42 auth.
+	noWotSK := nostr.Generate()
+	noWotPK := noWotSK.Public().Hex()
+	defer pool.Exec(ctx, "DELETE FROM public.profiles WHERE pubkey=$1", noWotPK)
+	if _, err := pool.Exec(ctx, `INSERT INTO public.profiles(pubkey,wot_score) VALUES ($1,0)`, noWotPK); err != nil {
+		t.Fatal(err)
+	}
+	cNoWot, err := nostr.RelayConnect(ctx, wsURL, nostr.RelayOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cNoWot.Close()
+	_ = cNoWot.Publish(ctx, makeListing(noWotSK, "trigger-auth"))
+	if err := cNoWot.Auth(ctx, func(ctx context.Context, authEv *nostr.Event) error { return authEv.Sign(noWotSK) }); err != nil {
+		t.Fatalf("NIP-42 auth failed: %v", err)
+	}
+	if err := cNoWot.Publish(ctx, makeListing(noWotSK, "no-wot-item")); err == nil || !strings.Contains(err.Error(), "insufficient Brainstorm Web of Trust") {
+		t.Fatalf("expected WoT rejection for non-WoT ungranted key, got: %v", err)
+	}
+
+	// 4. Blocked profile is always rejected even if a grant row exists.
+	if _, err := pool.Exec(ctx, `UPDATE public.profiles SET policy_status='blocked' WHERE pubkey=$1`, paidPK); err != nil {
+		t.Fatal(err)
+	}
+	if err := cPaid.Publish(ctx, makeListing(paidSK, "blocked-item")); err == nil || !strings.Contains(err.Error(), "account suspended") {
+		t.Fatalf("expected blocked profile rejection even with grant, got: %v", err)
 	}
 }

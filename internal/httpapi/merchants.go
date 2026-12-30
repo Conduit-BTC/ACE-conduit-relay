@@ -3,6 +3,7 @@ package httpapi
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -275,35 +276,70 @@ func (d *Dependencies) handleMerchantTelemetry(w http.ResponseWriter, r *http.Re
 	}
 	pubkey, _ := auth.GetNIP98Pubkey(r.Context())
 
-	var tier string
+	var hasActiveGrant, commercialHosting bool
+	var grantTier, grantSource, policyStatus, role string
 	var subExp *time.Time
-	var capLimit, activeCount, readyCount int
+	var grantListingCap, openMarketCap, merchantsPerMarketCap int
+	var activeCount, readyCount, openMarketsCount int
 	var wotScore, readyScore float64
 	var hasProf, hasLud16, hasShip, shopReady bool
+	var entitledCaps []string
 
 	err := d.DB.QueryRow(r.Context(), `
-		SELECT p.subscription_tier, p.subscription_expires_at, p.active_listing_cap,
-		       p.wot_score, p.readiness_score,
+		SELECT g.pubkey IS NOT NULL,
+		       COALESCE(g.tier,''), COALESCE(g.source,''), g.expires_at,
+		       COALESCE(g.active_listing_cap,0), COALESCE(g.open_market_cap,0),
+		       COALESCE(g.merchants_per_market_cap,0), COALESCE(g.commercial_hosting_allowed,FALSE),
+		       COALESCE(g.entitled_capabilities,'{}'::text[]),
+		       p.wot_score, p.policy_status, p.role, p.readiness_score,
 		       p.has_complete_profile, p.has_valid_lud16, p.has_shipping_or_pickup, p.merchant_shopping_ready,
 		       (SELECT COUNT(*) FROM public.marketplace_listings ml WHERE ml.pubkey = p.pubkey AND ml.status = 'active'),
-		       (SELECT COUNT(*) FROM public.marketplace_listings ml WHERE ml.pubkey = p.pubkey AND ml.status = 'active' AND ml.product_shopping_ready = TRUE)
-		FROM public.profiles p
+		       (SELECT COUNT(*) FROM public.marketplace_listings ml WHERE ml.pubkey = p.pubkey AND ml.status = 'active' AND ml.product_shopping_ready = TRUE),
+		       (SELECT COUNT(*) FROM public.event_markets em WHERE em.organizer_pubkey = p.pubkey AND em.status = 'open')
+		FROM public.profiles p LEFT JOIN private.active_grants g ON g.pubkey=p.pubkey
 		WHERE p.pubkey = $1`, pubkey).
-		Scan(&tier, &subExp, &capLimit, &wotScore, &readyScore, &hasProf, &hasLud16, &hasShip, &shopReady, &activeCount, &readyCount)
+		Scan(&hasActiveGrant, &grantTier, &grantSource, &subExp,
+			&grantListingCap, &openMarketCap, &merchantsPerMarketCap, &commercialHosting, &entitledCaps,
+			&wotScore, &policyStatus, &role, &readyScore,
+			&hasProf, &hasLud16, &hasShip, &shopReady,
+			&activeCount, &readyCount, &openMarketsCount)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "profile not yet indexed on relay"})
 		return
 	}
+	if entitledCaps == nil {
+		entitledCaps = []string{}
+	}
 
-	effectiveTier, effectiveCap := effectiveMerchantQuota(tier, capLimit, subExp, d.Cfg.FreeTierListingCap, time.Now())
+	wotEligible := policyStatus != "blocked" && (role == "admin" || wotScore >= d.Cfg.MinPublishWoT)
+	publishEligible := policyStatus != "blocked" && (hasActiveGrant || wotEligible)
+	tier := "none"
+	capLimit := 0
+	if hasActiveGrant {
+		tier = grantTier
+		capLimit = grantListingCap
+	} else if wotEligible {
+		tier = "journeyman"
+		capLimit = d.Cfg.JourneymanTierListingCap
+	}
+	remainingSlots := max(0, capLimit-activeCount)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"pubkey": pubkey,
 		"subscription": map[string]any{
-			"tier":               effectiveTier,
-			"expires_at":         subExp,
-			"active_listings":    activeCount,
-			"active_listing_cap": effectiveCap,
+			"tier":                       tier,
+			"source":                     grantSource,
+			"has_active_grant":           hasActiveGrant,
+			"expires_at":                 subExp,
+			"active_listings":            activeCount,
+			"active_listing_cap":         capLimit,
+			"remaining_listing_slots":    remainingSlots,
+			"open_markets":               openMarketsCount,
+			"open_market_cap":            openMarketCap,
+			"merchants_per_market_cap":   merchantsPerMarketCap,
+			"commercial_hosting_allowed": commercialHosting,
+			"entitled_capabilities":      entitledCaps,
+			"personal_wot_search":        slices.Contains(entitledCaps, "wot:personal"),
 		},
 		"shopping_readiness": map[string]any{
 			"merchant_shopping_ready": shopReady,
@@ -315,21 +351,11 @@ func (d *Dependencies) handleMerchantTelemetry(w http.ResponseWriter, r *http.Re
 		},
 		"visibility_health": map[string]any{
 			"wot_score":              wotScore,
-			"publish_eligible":       wotScore >= d.Cfg.MinPublishWoT,
+			"wot_eligible":           wotEligible,
+			"publish_eligible":       publishEligible,
 			"discover_feed_eligible": wotScore >= d.Cfg.MinDiscoverWoT,
 		},
 	})
-}
-
-func effectiveMerchantQuota(tier string, storedCap int, subExp *time.Time, freeCap int, now time.Time) (string, int) {
-	t := strings.ToLower(strings.TrimSpace(tier))
-	if t == "" || t == "free" || (subExp != nil && now.After(*subExp)) {
-		return "free", freeCap
-	}
-	if storedCap < 0 {
-		return t, 0
-	}
-	return t, storedCap
 }
 
 func buildMerchantShippingOptionItem(
