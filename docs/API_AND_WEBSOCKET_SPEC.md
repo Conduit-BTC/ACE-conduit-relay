@@ -78,7 +78,7 @@
 * **`GET /api/v1/feeds/following?pubkey=<64-hex>`**
   * Returns chronological active listings from merchants followed (`kind: 3`) by `pubkey` (or `pubkey=me` when authenticated via NIP-98).
 * **`GET /api/v1/feeds/custom/{feedKey}`**
-  * Dynamically serves any custom feed (`feed:custom:<feedKey>`) defined in `config/monetization_rules.json` or `public.monetization_rulesets`, enforcing its configured `access_mode` (`public`, `nip98_free`, `subscriber_or_l402`, `l402_per_call`, `subscriber_only`), limits, WoT floor, and unpaid field redactions without code changes.
+  * Dynamically serves any custom feed (`feed:custom:<feedKey>`) defined in `config/monetization_rules.json` or `public.monetization_rulesets`, enforcing its configured `access_mode` (`public`, `nip98_free`, `app_or_l402`, `l402_per_call`, `app_only`), limits, WoT floor, and unpaid field redactions without code changes.
 
 ### 3.3 Enriched Merchant Profiles & Tagging
 * **`GET /api/v1/merchants/{pubkey}`**
@@ -113,8 +113,10 @@
   * Validates 64-hex `paymentHash` against known relay challenges (blocking SSRF/path-traversal and arbitrary wallet probing) and polls Supabase + LNBits/NWC `LookupInvoice`.
 * **`POST /api/v1/webhooks/lnbits`**
   * Verifies `X-Webhook-Secret` header in constant time + cryptographic preimage or upstream `LookupInvoice` before marking `pending` challenges `settled`.
-* **`GET /api/v1/pro/wot/export`** & **`GET /api/v1/pro/feeds/firehose`** *(Subscriber-Included or L402 Protected)*
-  * Configured as `subscriber_or_l402` by default: active `pro`/`enterprise` subscribers authenticating via NIP-98 (`Authorization: Nostr ...`) receive immediate free access (`access_grant: "subscriber_entitlement:pro"`), while unsubscribed callers pay per-request via L402.
+* **`GET /api/v1/pro/wot/export`** & **`GET /api/v1/pro/feeds/firehose`**
+  * The default prices are 10 sats per WoT export and 25 sats per product snapshot. A user subscription grants neither. ContextVM applies the same export rule to the verified event signer.
+  * The shopping-ready custom feed has a five-item redacted preview. Request `GET /api/v1/feeds/custom/verified_ready?full=true` to get the 15-sat L402 challenge. Retry with the payment token.
+  * For first-party access, sign the exact GET request with a configured service key and send `X-Conduit-App-Auth: Nostr <base64 NIP-98 event>`. A separate user signature is required for personalized search. See [application policy and rollout](./MONETIZATION_AND_PLACEMENT_RULES.md#2-application-and-user-access).
 
 ---
 

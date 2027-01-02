@@ -18,17 +18,13 @@ import (
 // AccessMode governs how a feed, API endpoint, or ContextVM tool is gated:
 //   - "public":             accessible without payment or subscription
 //   - "nip98_free":         free, requires authenticated NIP-98 / Nostr pubkey
-//   - "subscriber_or_l402": free for active entitled subscribers; per-call L402 / CEP-8 invoice otherwise
 //   - "l402_per_call":      always requires per-call L402 / CEP-8 Lightning settlement
-//   - "subscriber_only":    restricted strictly to active entitled subscribers
 type AccessMode string
 
 const (
-	AccessPublic           AccessMode = "public"
-	AccessNIP98Free        AccessMode = "nip98_free"
-	AccessSubscriberOrL402 AccessMode = "subscriber_or_l402"
-	AccessL402PerCall      AccessMode = "l402_per_call"
-	AccessSubscriberOnly   AccessMode = "subscriber_only"
+	AccessPublic      AccessMode = "public"
+	AccessNIP98Free   AccessMode = "nip98_free"
+	AccessL402PerCall AccessMode = "l402_per_call"
 )
 
 type TierSpec struct {
@@ -197,27 +193,77 @@ func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
 			},
 		},
 		Capabilities: map[string]CapabilityPolicy{
-			"feed:favorites": {
+			"feed:categories": {
 				Enabled:    true,
 				AccessMode: AccessPublic,
 				PriceSats:  0,
-				Delivery:   DeliverySpec{FreeMaxLimit: 48, PaidMaxLimit: 100, MinWoTScore: minWoT},
+			},
+			"merchant:profile": {
+				Enabled:    true,
+				AccessMode: AccessPublic,
+				PriceSats:  0,
+			},
+			"lookup:product": {
+				Enabled:    true,
+				AccessMode: AccessPublic,
+				PriceSats:  0,
+			},
+			"lookup:event": {
+				Enabled:    true,
+				AccessMode: AccessPublic,
+				PriceSats:  0,
 			},
 			"feed:search": {
 				Enabled:    true,
-				AccessMode: AccessPublic,
-				PriceSats:  0,
-				Delivery:   DeliverySpec{FreeMaxLimit: 100, PaidMaxLimit: 250, MinWoTScore: minWoT},
+				AccessMode: AccessAppOrL402,
+				PriceSats:  2,
+				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 24, MinWoTScore: minWoT},
+			},
+			"feed:events": {
+				Enabled:    true,
+				AccessMode: AccessAppOrL402,
+				PriceSats:  2,
+				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 24, MinWoTScore: minWoT},
+			},
+			"feed:category_products": {
+				Enabled:    true,
+				AccessMode: AccessAppOrL402,
+				PriceSats:  2,
+				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 24, MinWoTScore: minWoT},
+			},
+			"feed:following": {
+				Enabled:    true,
+				AccessMode: AccessAppOrL402,
+				PriceSats:  2,
+				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 24, MinWoTScore: minWoT},
+			},
+			"feed:favorites": {
+				Enabled:    true,
+				AccessMode: AccessAppOrL402,
+				PriceSats:  5,
+				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 48, MinWoTScore: minWoT},
+			},
+			"feed:event_catalog": {
+				Enabled:    true,
+				AccessMode: AccessAppOrL402,
+				PriceSats:  5,
+				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 48, MinWoTScore: minWoT},
+			},
+			"merchant:profile_enriched": {
+				Enabled:    true,
+				AccessMode: AccessAppOrL402,
+				PriceSats:  5,
+				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 1, MinWoTScore: 0},
 			},
 			"feed:firehose": {
 				Enabled:    true,
-				AccessMode: AccessSubscriberOrL402,
+				AccessMode: AccessAppOrL402,
 				PriceSats:  firehosePrice,
 				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 250, MinWoTScore: minWoT},
 			},
 			"wot:export": {
 				Enabled:    true,
-				AccessMode: AccessSubscriberOrL402,
+				AccessMode: AccessAppOrL402,
 				PriceSats:  wotPrice,
 				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 500, MinWoTScore: minWoT},
 			},
@@ -351,15 +397,6 @@ func (e *Engine) Placement() PlacementPolicy {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.current.Placement
-}
-
-func (e *Engine) IsSubscriberEntitled(ctx context.Context, db *pgxpool.Pool, pubkey, key string) (bool, string) {
-	if db == nil {
-		return false, ""
-	}
-	var label string
-	err := db.QueryRow(ctx, `SELECT tier FROM private.active_grants WHERE pubkey=$1 AND $2=ANY(entitled_capabilities)`, pubkey, key).Scan(&label)
-	return err == nil, label
 }
 
 // GrantSubscriptionEntitlement snapshots a settled direct purchase. Account

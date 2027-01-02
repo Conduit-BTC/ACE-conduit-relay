@@ -103,6 +103,8 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	cfg.NIP42AuthMode = "giftwrap"
 	cfg.NIP98AuthEnabled = true
 	cfg.PaymentRateLimitPerMin = 60
+	appSK := nostr.Generate()
+	cfg.FeedAppPubkeys = []string{appSK.Public().Hex()}
 	cfg.MonetizationRulesPath = "../../config/monetization_rules.json"
 	cfg.ContextVMEnabled = true
 	cfg.ContextVMAnnounceRelays = nil
@@ -738,28 +740,75 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	}
 	_ = rulesEng.LoadFromFile(cfg.MonetizationRulesPath)
 
-	// (b) An Artisan subscriber without explicit wot:export capability still faces a 402 challenge on /pro/wot/export.
-	wotSubURL := ts.URL + "/api/v1/pro/wot/export?limit=10"
-	wotSubNIP98 := nostr.Event{
-		PubKey:    merchPK,
-		CreatedAt: nostr.Now(),
-		Kind:      domain.KindNIP98HTTPAuth,
-		Tags:      nostr.Tags{{"u", wotSubURL}, {"method", "GET"}},
+	// (b) Simulate an Artisan row that explicitly bundled feeds and a wildcard — user grants still cannot waive paid feeds.
+	if _, err := pool.Exec(ctx, `UPDATE public.subscriber_entitlements
+   SET entitled_capabilities=entitled_capabilities || ARRAY['*','feed:firehose','wot:export','feed:custom:verified_ready']
+   WHERE pubkey=$1`, merchPK.Hex()); err != nil {
+		t.Fatal(err)
 	}
-	_ = wotSubNIP98.Sign(merchSK)
-	wotSubRaw, _ := json.Marshal(wotSubNIP98)
-	wotSubReq, _ := http.NewRequest(http.MethodGet, wotSubURL, nil)
-	wotSubReq.Header.Set("Authorization", "Nostr "+base64.StdEncoding.EncodeToString(wotSubRaw))
-	wotSubResp, err := http.DefaultClient.Do(wotSubReq)
-	if err != nil || wotSubResp.StatusCode != http.StatusPaymentRequired {
-		t.Fatalf("expected Artisan subscriber without wot:export capability to receive 402 on /pro/wot/export, got %v %v", wotSubResp, err)
+	signed := func(sk nostr.SecretKey, url string) string {
+		t.Helper()
+		proof := nostr.Event{Kind: domain.KindNIP98HTTPAuth, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"u", url}, {"method", "GET"}, {"nonce", nostr.Generate().Public().Hex()}}}
+		if err := proof.Sign(sk); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(proof)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return "Nostr " + base64.StdEncoding.EncodeToString(raw)
 	}
-	var wotSubChallenge map[string]any
-	_ = json.NewDecoder(wotSubResp.Body).Decode(&wotSubChallenge)
-	wotSubResp.Body.Close()
-	if ph, _ := wotSubChallenge["payment_hash"].(string); ph != "" {
-		createdPaymentHashes = append(createdPaymentHashes, ph)
+	getFeed := func(url, appProof, userProof, token string, want int) map[string]any {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if appProof != "" {
+			req.Header.Set("X-Conduit-App-Auth", appProof)
+		}
+		if userProof != "" {
+			req.Header.Set("X-Nostr-Auth", userProof)
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "L402 "+token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var data map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != want {
+			t.Fatalf("GET %s status=%d want=%d: %v", url, resp.StatusCode, want, data["error"])
+		}
+		return data
 	}
+	for path, price := range map[string]float64{"/pro/wot/export": 10, "/pro/feeds/firehose": 25, "/feeds/custom/verified_ready?full=true": 15} {
+		url := ts.URL + "/api/v1" + path
+		challenge := getFeed(url, "", signed(merchSK, url), "", 402)
+		if challenge["amount_sats"] != price {
+			t.Fatalf("%s: expected %.0f sats, got %v", path, price, challenge["amount_sats"])
+		}
+		createdPaymentHashes = append(createdPaymentHashes, challenge["payment_hash"].(string))
+		token := challenge["macaroon"].(string) + ":" + lnMock.Preimage()
+		appProof := signed(appSK, url)
+		if data := getFeed(url, appProof, "", "", 200); data["access_grant"] != "allowlisted_app" {
+			t.Fatal(data["access_grant"])
+		}
+		getFeed(url, appProof, "", "", 401)
+		if data := getFeed(url, "", signed(merchSK, url), token, 200); data["access_grant"] != "l402_paid" {
+			t.Fatal(data["access_grant"])
+		}
+		getFeed(url, "", signed(merchSK, url), token, 401)
+	}
+	searchURL := ts.URL + "/api/v1/feeds/search?observer=me&q=books"
+	getFeed(searchURL, signed(appSK, searchURL), "", "", 401)
+	getFeed(searchURL, signed(appSK, searchURL), signed(merchSK, searchURL), "", 200)
+	getFeed(searchURL, signed(appSK, searchURL), signed(buyerSK, searchURL), "", 403)
 
 	// (c) Attempting to claim 42,000-sat 'patron' tier using an 11,111-sat 'subscription_artisan' L402 token MUST be rejected!
 	artisanChal2, err := l402Svc.MintChallenge(ctx, "l402", "subscription_artisan", 11111, merchPK.Hex(), "", "")
