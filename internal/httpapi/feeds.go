@@ -25,7 +25,18 @@ var (
 	sampleCache   = map[string]cachedSampleEntry{}
 )
 
-const freeSampleCacheTTL = 5 * time.Minute
+const (
+	freeSampleCacheTTL        = 5 * time.Minute
+	maxFreeSampleCacheEntries = 256
+)
+
+func normalizeSampleCountry(raw string) string {
+	c := strings.ToUpper(strings.TrimSpace(raw))
+	if len(c) != 2 || c[0] < 'A' || c[0] > 'Z' || c[1] < 'A' || c[1] > 'Z' {
+		return ""
+	}
+	return c
+}
 
 // capCombined trims products and merchants so len(prods)+len(merch) <= maxCombined
 // while preserving both groups when both have results (§4.1 combined page caps).
@@ -453,26 +464,36 @@ func (d *Dependencies) handleCustomRulesetFeed(w http.ResponseWriter, r *http.Re
 				sampleLimit = 5
 			}
 			limit := clampLimit(r2.URL.Query().Get("limit"), sampleLimit, sampleLimit)
-			cacheKey := feedKey + ":" + strings.ToUpper(loc.Country)
+			normCountry := normalizeSampleCountry(loc.Country)
+			cacheKey := feedKey + ":" + normCountry
 			var sample []map[string]any
+			now := time.Now()
 			sampleCacheMu.RLock()
 			entry, hit := sampleCache[cacheKey]
 			sampleCacheMu.RUnlock()
-			if hit && time.Now().Before(entry.expiresAt) {
+			if hit && now.Before(entry.expiresAt) {
 				sample = entry.products
 			} else {
 				minWoT := pol.Delivery.MinWoTScore
 				if minWoT <= 0 {
 					minWoT = d.Cfg.MinDiscoverWoT
 				}
-				sample = d.hydrateProductsWithFormat(r2.Context(), nil, "", "", "", loc.Country, minWoT, sampleLimit*2)
-				sample = d.Rules.ApplyProductPlacementWithFilters(r2.Context(), d.DB, capKey, sample, loc.Country, "", "")
+				sample = d.hydrateProductsWithFormat(r2.Context(), nil, "", "", "", normCountry, minWoT, sampleLimit*2)
+				sample = d.Rules.ApplyProductPlacementWithFilters(r2.Context(), d.DB, capKey, sample, normCountry, "", "")
 				sample = d.Rules.ApplyDeliveryRules(sample, false, pol)
 				if len(sample) > sampleLimit {
 					sample = sample[:sampleLimit]
 				}
 				sampleCacheMu.Lock()
-				sampleCache[cacheKey] = cachedSampleEntry{products: sample, expiresAt: time.Now().Add(freeSampleCacheTTL)}
+				for k, v := range sampleCache {
+					if !now.Before(v.expiresAt) {
+						delete(sampleCache, k)
+					}
+				}
+				if len(sampleCache) >= maxFreeSampleCacheEntries {
+					clear(sampleCache)
+				}
+				sampleCache[cacheKey] = cachedSampleEntry{products: sample, expiresAt: now.Add(freeSampleCacheTTL)}
 				sampleCacheMu.Unlock()
 			}
 			out := sample
@@ -521,15 +542,17 @@ func (d *Dependencies) handleCustomRulesetFeed(w http.ResponseWriter, r *http.Re
 			minWoT = d.Cfg.MinDiscoverWoT
 		}
 
+		fetchWindow := limit + offset
 		var products []map[string]any
 		source := "supabase_ruleset_feed"
 		if q != "" {
 			var coords []string
 			if d.BS != nil {
-				searchLimit := limit
+				searchLimit := fetchWindow
 				if prodFormat != "" || cat != "" {
-					searchLimit = min(max(limit*4, 40), 100)
+					searchLimit = max(fetchWindow*2, 40)
 				}
+				searchLimit = min(searchLimit, 250)
 				if sr, err := d.BS.Search(r2.Context(), brainstorm.SearchRequest{
 					Scope:         "products",
 					Query:         q,
@@ -544,11 +567,11 @@ func (d *Dependencies) handleCustomRulesetFeed(w http.ResponseWriter, r *http.Re
 				}
 			}
 			if len(coords) > 0 {
-				products = d.hydrateProductsWithFormat(r2.Context(), coords, cat, "", prodFormat, loc.Country, minWoT, limit*2)
+				products = d.hydrateProductsWithFormat(r2.Context(), coords, cat, "", prodFormat, loc.Country, minWoT, fetchWindow*2)
 			}
 			// When upstream NIP-50 search lacks format filtering and cuts off matching items, supplement from local format-filtered FTS
-			if len(products) < limit {
-				localMatches := d.queryLocalFormatMatchedProducts(r2.Context(), q, cat, prodFormat, loc.Country, minWoT, limit*2)
+			if len(products) < fetchWindow {
+				localMatches := d.queryLocalFormatMatchedProducts(r2.Context(), q, cat, prodFormat, loc.Country, minWoT, fetchWindow*2)
 				seen := make(map[string]bool, len(products))
 				for _, p := range products {
 					if c, ok := p["coordinate"].(string); ok {
@@ -564,10 +587,17 @@ func (d *Dependencies) handleCustomRulesetFeed(w http.ResponseWriter, r *http.Re
 				}
 			}
 		} else {
-			products = d.hydrateProductsWithFormat(r2.Context(), nil, cat, "", prodFormat, loc.Country, minWoT, limit*2)
+			products = d.hydrateProductsWithFormat(r2.Context(), nil, cat, "", prodFormat, loc.Country, minWoT, fetchWindow*2)
 		}
 		products = d.Rules.ApplyProductPlacementWithFilters(r2.Context(), d.DB, capKey, products, loc.Country, cat, prodFormat)
 		products = d.Rules.ApplyDeliveryRules(products, isPaid, pol)
+		if offset > 0 {
+			if offset >= len(products) {
+				products = []map[string]any{}
+			} else {
+				products = products[offset:]
+			}
+		}
 		if limit > 0 && len(products) > limit {
 			products = products[:limit]
 		}

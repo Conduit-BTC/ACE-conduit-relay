@@ -13,6 +13,11 @@ var (
 	ErrObserverUnavailable = errors.New("personal search permissions unavailable")
 )
 
+// AuthorizeObserver checks whether caller may query search from observer's perspective.
+func (s *Service) AuthorizeObserver(ctx context.Context, caller, observer string) error {
+	return s.authorizeObserver(ctx, caller, observer)
+}
+
 // authorizeObserver runs before cache lookup. Only signed caller identities
 // from the transport may be supplied here. Never infer one from a filter.
 func (s *Service) authorizeObserver(ctx context.Context, caller, observer string) error {

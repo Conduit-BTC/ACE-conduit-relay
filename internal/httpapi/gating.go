@@ -2,10 +2,13 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 
+	"fiatjaf.com/nostr"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/auth"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/brainstorm"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/rules"
 )
 
@@ -45,10 +48,42 @@ func (d *Dependencies) gateMerchantProfile(next http.Handler) http.Handler {
 
 // gateSearchFeed enforces 5 sats when searching within a verified event market catalog
 // (`scope=event_catalog&market=...`) and 2 sats for standard search (§4.1, §4.3).
+// Personal search observer permissions are checked before accepting L402 payment so
+// unentitled shoppers are never charged for a denied personal search.
 func (d *Dependencies) gateSearchFeed(next http.Handler) http.Handler {
 	searchGate := d.gateCapability("feed:search", "feed_search", 2)
 	catalogGate := d.gateCapability("feed:event_catalog", "feed_event_catalog", 5)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		observer := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("observer")))
+		if observer != "" && observer != d.Cfg.ConduitRootObserverPubkey {
+			var caller string
+			if d.Cfg.NIP98AuthEnabled {
+				caller, _ = auth.GetNIP98Pubkey(r.Context())
+			}
+			if observer == "me" {
+				if caller == "" {
+					writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "observer=me requires NIP-98 authentication"})
+					return
+				}
+				observer = caller
+			} else if !nostr.IsValid32ByteHex(observer) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid 64-hex observer pubkey"})
+				return
+			}
+			if d.BS != nil {
+				if err := d.BS.AuthorizeObserver(r.Context(), caller, observer); err != nil {
+					switch {
+					case errors.Is(err, brainstorm.ErrObserverAuth):
+						writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
+					case errors.Is(err, brainstorm.ErrObserverDenied):
+						writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+					default:
+						writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+					}
+					return
+				}
+			}
+		}
 		if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("scope")), "event_catalog") &&
 			strings.TrimSpace(r.URL.Query().Get("market")) != "" {
 			catalogGate(next).ServeHTTP(w, r)

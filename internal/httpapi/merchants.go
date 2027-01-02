@@ -94,6 +94,12 @@ func (d *Dependencies) handleMerchantProfile(w http.ResponseWriter, r *http.Requ
 			"payment_preference": payPref,
 		}
 	}
+	if enriched && want("readiness") {
+		out["readiness"] = map[string]any{
+			"merchant_shopping_ready": shopReady,
+			"readiness_score":         readyScore,
+		}
+	}
 	if enriched && want("wot") {
 		out["wot"] = map[string]any{
 			"score":           wotScore,
