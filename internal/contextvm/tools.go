@@ -254,12 +254,12 @@ func (s *Server) executeTool(ctx context.Context, callerPubkey string, toolName 
 		q, _ := args["query"].(string)
 		scope, _ := args["scope"].(string)
 		country, _ := args["country"].(string)
-		limit := 20
+		limit := 24
 		if lf, ok := args["limit"].(float64); ok && lf > 0 {
 			limit = int(lf)
 		}
-		if limit > 50 {
-			limit = 50
+		if limit > 24 {
+			limit = 24
 		}
 		if s.bs == nil {
 			return map[string]any{"items": []any{}}, nil
