@@ -1422,3 +1422,38 @@ func TestSyncNIP85Relay_SlowHeadWritesDoNotStallHistoricalBackfill(t *testing.T)
 		t.Fatalf("expected 3rd head poll to retry and succeed after failed winner lookup, cached=%v attempts=%d", cached, attempts.Load())
 	}
 }
+
+func TestRejectedMarketExcludedFromLiveSearch(t *testing.T) {
+	sk := nostr.Generate()
+	market := nostr.Event{Kind: domain.KindEventMarket, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"d", "test"}}}
+	date := nostr.Event{Kind: domain.KindCalendarDate, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"d", "test"}}}
+	for _, ev := range []*nostr.Event{&market, &date} {
+		if err := ev.Sign(sk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upstream := khatru.NewRelay()
+	upstream.QueryStored = func(_ context.Context, _ nostr.Filter) iter.Seq[nostr.Event] {
+		return func(yield func(nostr.Event) bool) {
+			if yield(market) {
+				yield(date)
+			}
+		}
+	}
+	ts := httptest.NewServer(upstream)
+	defer ts.Close()
+	svc := NewService(&config.Config{
+		BrainstormSearchRelays: []string{"ws" + strings.TrimPrefix(ts.URL, "http")},
+		BrainstormTimeout:      2 * time.Second,
+	}, nil, nil)
+	svc.persistFn = func(_ context.Context, ev nostr.Event, _ string) error {
+		if ev.Kind == domain.KindEventMarket {
+			return reconcile.ErrPermanentRejection
+		}
+		return nil
+	}
+	result, err := svc.Search(context.Background(), SearchRequest{Scope: "events", Query: "market"})
+	if err != nil || len(result.RawEvents) != 1 || result.RawEvents[0].ID != date.ID || len(result.EventIDs) != 1 || result.EventIDs[0] != date.ID.Hex() {
+		t.Fatalf("expected only the calendar entry: %+v %v", result, err)
+	}
+}

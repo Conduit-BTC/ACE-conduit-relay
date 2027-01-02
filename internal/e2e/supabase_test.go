@@ -132,12 +132,12 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 		_, _ = pool.Exec(cleanCtx, `DELETE FROM public.profiles WHERE pubkey = ANY($1)`, testPKs)
 	})
 
+	rulesEng := rules.NewEngine(cfg)
 	reconciler := reconcile.NewReconciler(cfg, pool)
 	bsSvc := brainstorm.NewService(cfg, pool, reconciler)
 	store := relay.NewPostgresStore(pool, reconciler)
 	lnMock := &liveTestLightning{}
 	l402Svc := payments.NewL402Service(cfg, pool, lnMock)
-	rulesEng := rules.NewEngine(cfg)
 	ctxVM := contextvm.NewServer(cfg, pool, bsSvc, l402Svc)
 	ctxVM.SetRulesEngine(rulesEng)
 	khatruRelay := relay.NewKhatruRelay(cfg, pool, store, bsSvc, ctxVM)
@@ -872,6 +872,21 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 		},
 	}
 	_ = mktEv.Sign(orgSK)
+	if err := wsClient.Publish(ctx, mktEv); err == nil {
+		t.Fatal("free organizer published a market")
+	}
+	if err := reconcile.SaveRawAndReconcile(ctx, pool, reconciler, mktEv, "wss://other.example"); !reconcile.IsPermanentRejection(err) {
+		t.Fatalf("expected rejected remote market, got %v", err)
+	}
+	var stored bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM public.nostr_events WHERE id=$1)
+        OR EXISTS(SELECT FROM public.event_markets WHERE event_id=$1)`, mktEv.ID.Hex()).Scan(&stored); err != nil || stored {
+		t.Fatalf("unauthorized market stored=%v, err=%v", stored, err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO public.subscriber_entitlements
+        (pubkey,tier,source,active_listing_cap,open_market_cap,merchants_per_market_cap,commercial_hosting_allowed,expires_at) VALUES ($1,'example','admin_grant',690,2,100,true,NOW()+interval '1 day')`, orgPK.Hex()); err != nil {
+		t.Fatal(err)
+	}
 	if err := wsClient.Publish(ctx, mktEv); err != nil {
 		t.Fatalf("publish kind:30409 market failed: %v", err)
 	}
@@ -921,6 +936,19 @@ func TestLiveSupabaseFullStack(t *testing.T) {
 	catAfter := getJSONMap(t, ts.URL+"/api/v1/feeds/events/"+mktCoord+"/catalog")
 	if int(catAfter["count"].(float64)) != 0 {
 		t.Fatalf("expected booth SKU to be invalidated after organizer fee hike, got %+v", catAfter)
+	}
+
+	for _, change := range []string{
+		"SET status = 'revoked'",
+		"SET status = 'active', starts_at = NOW()-interval '2 days', expires_at = NOW()-interval '1 day'",
+		"SET starts_at = NOW()+interval '1 day', expires_at = NOW()+interval '2 days'",
+	} {
+		if _, err := pool.Exec(ctx, "UPDATE public.subscriber_entitlements "+change+" WHERE pubkey=$1", orgPK.Hex()); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SaveEvent(ctx, mktHikeEv); !reconcile.IsPermanentRejection(err) {
+			t.Fatalf("market update admitted after %s: %v", change, err)
+		}
 	}
 
 	// 7. NIP-42 Gift-Wrap (kind:1059) Read Protection + Supabase PostgREST RLS Verification

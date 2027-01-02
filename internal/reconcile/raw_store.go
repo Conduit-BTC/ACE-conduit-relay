@@ -27,6 +27,16 @@ func IsPermanentRejection(err error) bool {
 // storage or matches the current stored winner (repairing any interrupted projection while
 // blocking stale revisions and duplicate counter replays).
 func SaveRawAndReconcile(ctx context.Context, db *pgxpool.Pool, r *Reconciler, ev nostr.Event, originRelay string) error {
+	if ev.Kind == domain.KindEventMarket {
+		return r.saveMarket(ctx, db, ev, originRelay)
+	}
+	if db == nil {
+		return saveEvent(ctx, nil, r, ev, originRelay)
+	}
+	return saveEvent(ctx, db, r, ev, originRelay)
+}
+
+func saveEvent(ctx context.Context, db reconcileDB, r *Reconciler, ev nostr.Event, originRelay string) error {
 	if r != nil {
 		if ev.Kind == domain.KindNIP85UserAssert && !r.IsTrustedAssertionSigner(ev) {
 			return fmt.Errorf("%w: untrusted NIP-85 assertion signer %s", ErrPermanentRejection, ev.PubKey.Hex())
