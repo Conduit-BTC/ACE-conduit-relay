@@ -542,17 +542,20 @@ func (d *Dependencies) handleCustomRulesetFeed(w http.ResponseWriter, r *http.Re
 			minWoT = d.Cfg.MinDiscoverWoT
 		}
 
-		fetchWindow := limit + offset
+		const maxCustomFeedOffset = 400
+		if offset > maxCustomFeedOffset {
+			offset = maxCustomFeedOffset
+		}
+		fetchWindow := min(limit+offset, maxCustomFeedOffset+maxLim)
 		var products []map[string]any
 		source := "supabase_ruleset_feed"
 		if q != "" {
 			var coords []string
 			if d.BS != nil {
-				searchLimit := fetchWindow
+				searchLimit := min(limit, 100)
 				if prodFormat != "" || cat != "" {
-					searchLimit = max(fetchWindow*2, 40)
+					searchLimit = min(max(limit*4, 40), 100)
 				}
-				searchLimit = min(searchLimit, 250)
 				if sr, err := d.BS.Search(r2.Context(), brainstorm.SearchRequest{
 					Scope:         "products",
 					Query:         q,
@@ -567,11 +570,11 @@ func (d *Dependencies) handleCustomRulesetFeed(w http.ResponseWriter, r *http.Re
 				}
 			}
 			if len(coords) > 0 {
-				products = d.hydrateProductsWithFormat(r2.Context(), coords, cat, "", prodFormat, loc.Country, minWoT, fetchWindow*2)
+				products = d.hydrateProductsWithFormat(r2.Context(), coords, cat, "", prodFormat, loc.Country, minWoT, min(limit*2, 200))
 			}
 			// When upstream NIP-50 search lacks format filtering and cuts off matching items, supplement from local format-filtered FTS
-			if len(products) < fetchWindow {
-				localMatches := d.queryLocalFormatMatchedProducts(r2.Context(), q, cat, prodFormat, loc.Country, minWoT, fetchWindow*2)
+			if len(products) < limit {
+				localMatches := d.queryLocalFormatMatchedProducts(r2.Context(), q, cat, prodFormat, loc.Country, minWoT, min(limit*2, 200))
 				seen := make(map[string]bool, len(products))
 				for _, p := range products {
 					if c, ok := p["coordinate"].(string); ok {
@@ -587,10 +590,12 @@ func (d *Dependencies) handleCustomRulesetFeed(w http.ResponseWriter, r *http.Re
 				}
 			}
 		} else {
-			products = d.hydrateProductsWithFormat(r2.Context(), nil, cat, "", prodFormat, loc.Country, minWoT, fetchWindow*2)
+			products = d.hydrateProductsWithFormat(r2.Context(), nil, cat, "", prodFormat, loc.Country, minWoT, min(fetchWindow*2, 500))
 		}
 		products = d.Rules.ApplyProductPlacementWithFilters(r2.Context(), d.DB, capKey, products, loc.Country, cat, prodFormat)
-		products = d.Rules.ApplyDeliveryRules(products, isPaid, pol)
+		deliveryPol := pol
+		deliveryPol.Delivery.PaidMaxLimit = fetchWindow
+		products = d.Rules.ApplyDeliveryRules(products, isPaid, deliveryPol)
 		if offset > 0 {
 			if offset >= len(products) {
 				products = []map[string]any{}

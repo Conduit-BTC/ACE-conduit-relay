@@ -54,8 +54,10 @@ func (d *Dependencies) gateSearchFeed(next http.Handler) http.Handler {
 	searchGate := d.gateCapability("feed:search", "feed_search", 2)
 	catalogGate := d.gateCapability("feed:event_catalog", "feed_event_catalog", 5)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		scope := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scope")))
+		usesObserver := scope != "events" && scope != "event_catalog"
 		observer := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("observer")))
-		if observer != "" && observer != d.Cfg.ConduitRootObserverPubkey {
+		if usesObserver && observer != "" && observer != d.Cfg.ConduitRootObserverPubkey {
 			var caller string
 			if d.Cfg.NIP98AuthEnabled {
 				caller, _ = auth.GetNIP98Pubkey(r.Context())
@@ -84,8 +86,7 @@ func (d *Dependencies) gateSearchFeed(next http.Handler) http.Handler {
 				}
 			}
 		}
-		if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("scope")), "event_catalog") &&
-			strings.TrimSpace(r.URL.Query().Get("market")) != "" {
+		if scope == "event_catalog" && strings.TrimSpace(r.URL.Query().Get("market")) != "" {
 			catalogGate(next).ServeHTTP(w, r)
 			return
 		}
