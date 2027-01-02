@@ -25,7 +25,18 @@ var (
 	sampleCache   = map[string]cachedSampleEntry{}
 )
 
-const freeSampleCacheTTL = 5 * time.Minute
+const (
+	freeSampleCacheTTL        = 5 * time.Minute
+	maxFreeSampleCacheEntries = 256
+)
+
+func normalizeSampleCountry(raw string) string {
+	c := strings.ToUpper(strings.TrimSpace(raw))
+	if len(c) != 2 || c[0] < 'A' || c[0] > 'Z' || c[1] < 'A' || c[1] > 'Z' {
+		return ""
+	}
+	return c
+}
 
 // capCombined trims products and merchants so len(prods)+len(merch) <= maxCombined
 // while preserving both groups when both have results (§4.1 combined page caps).
@@ -453,26 +464,36 @@ func (d *Dependencies) handleCustomRulesetFeed(w http.ResponseWriter, r *http.Re
 				sampleLimit = 5
 			}
 			limit := clampLimit(r2.URL.Query().Get("limit"), sampleLimit, sampleLimit)
-			cacheKey := feedKey + ":" + strings.ToUpper(loc.Country)
+			normCountry := normalizeSampleCountry(loc.Country)
+			cacheKey := feedKey + ":" + normCountry
 			var sample []map[string]any
+			now := time.Now()
 			sampleCacheMu.RLock()
 			entry, hit := sampleCache[cacheKey]
 			sampleCacheMu.RUnlock()
-			if hit && time.Now().Before(entry.expiresAt) {
+			if hit && now.Before(entry.expiresAt) {
 				sample = entry.products
 			} else {
 				minWoT := pol.Delivery.MinWoTScore
 				if minWoT <= 0 {
 					minWoT = d.Cfg.MinDiscoverWoT
 				}
-				sample = d.hydrateProductsWithFormat(r2.Context(), nil, "", "", "", loc.Country, minWoT, sampleLimit*2)
-				sample = d.Rules.ApplyProductPlacementWithFilters(r2.Context(), d.DB, capKey, sample, loc.Country, "", "")
+				sample = d.hydrateProductsWithFormat(r2.Context(), nil, "", "", "", normCountry, minWoT, sampleLimit*2)
+				sample = d.Rules.ApplyProductPlacementWithFilters(r2.Context(), d.DB, capKey, sample, normCountry, "", "")
 				sample = d.Rules.ApplyDeliveryRules(sample, false, pol)
 				if len(sample) > sampleLimit {
 					sample = sample[:sampleLimit]
 				}
 				sampleCacheMu.Lock()
-				sampleCache[cacheKey] = cachedSampleEntry{products: sample, expiresAt: time.Now().Add(freeSampleCacheTTL)}
+				for k, v := range sampleCache {
+					if !now.Before(v.expiresAt) {
+						delete(sampleCache, k)
+					}
+				}
+				if len(sampleCache) >= maxFreeSampleCacheEntries {
+					clear(sampleCache)
+				}
+				sampleCache[cacheKey] = cachedSampleEntry{products: sample, expiresAt: now.Add(freeSampleCacheTTL)}
 				sampleCacheMu.Unlock()
 			}
 			out := sample
