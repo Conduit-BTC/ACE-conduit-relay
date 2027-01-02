@@ -26,6 +26,7 @@ func (d *Dependencies) handleMerchantProfile(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	enriched := isEnrichedMerchantProfileRequest(r)
 	fieldSet := parseFieldSet(r.URL.Query().Get("fields"))
 	want := func(section string) bool {
 		return len(fieldSet) == 0 || fieldSet[section]
@@ -60,26 +61,32 @@ func (d *Dependencies) handleMerchantProfile(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	out := map[string]any{"pubkey": pubkey}
+	out := map[string]any{"pubkey": pubkey, "view": "basic"}
+	if enriched {
+		out["view"] = "enriched"
+	}
 
 	if want("profile") {
-		out["profile"] = map[string]any{
-			"npub":                    npub,
-			"name":                    name,
-			"display_name":            displayName,
-			"about":                   about,
-			"picture":                 picture,
-			"banner":                  banner,
-			"website":                 website,
-			"nip05":                   nip05,
-			"nip05_verified":          nip05Ver,
-			"linked_social_pubkey":    linkedSocial,
-			"categories":              cats,
-			"service_areas":           areas,
-			"supported_fulfillment":   fulfillMethods,
-			"merchant_shopping_ready": shopReady,
-			"readiness_score":         readyScore,
+		prof := map[string]any{
+			"npub":                  npub,
+			"name":                  name,
+			"display_name":          displayName,
+			"about":                 about,
+			"picture":               picture,
+			"banner":                banner,
+			"website":               website,
+			"nip05":                 nip05,
+			"nip05_verified":        nip05Ver,
+			"linked_social_pubkey":  linkedSocial,
+			"categories":            cats,
+			"service_areas":         areas,
+			"supported_fulfillment": fulfillMethods,
 		}
+		if enriched {
+			prof["merchant_shopping_ready"] = shopReady
+			prof["readiness_score"] = readyScore
+		}
+		out["profile"] = prof
 	}
 	if want("payment") || want("profile") {
 		out["payment"] = map[string]any{
@@ -87,7 +94,7 @@ func (d *Dependencies) handleMerchantProfile(w http.ResponseWriter, r *http.Requ
 			"payment_preference": payPref,
 		}
 	}
-	if want("wot") {
+	if enriched && want("wot") {
 		out["wot"] = map[string]any{
 			"score":           wotScore,
 			"rank":            wotRank,
@@ -107,7 +114,7 @@ func (d *Dependencies) handleMerchantProfile(w http.ResponseWriter, r *http.Requ
 		_ = json.Unmarshal(hoursBytes, &hrs)
 		out["opening_hours"] = hrs
 	}
-	if want("tags") {
+	if enriched && want("tags") {
 		out["brainstorm_tags"] = bsTags
 	}
 	if want("shipping") {
@@ -137,7 +144,7 @@ func (d *Dependencies) handleMerchantProfile(w http.ResponseWriter, r *http.Requ
 		}
 		out["shipping_options"] = shipList
 	}
-	if want("events") {
+	if enriched && want("events") {
 		eRows, eErr := d.DB.Query(r.Context(), `
 			SELECT mb.market_coordinate, em.title, mb.occurrence_coordinate, occ.start_ts, occ.end_ts, occ.location, mb.handoff_mode, mb.pickup_label
 			FROM public.merchant_booths mb
@@ -167,7 +174,7 @@ func (d *Dependencies) handleMerchantProfile(w http.ResponseWriter, r *http.Requ
 		}
 		out["event_appearances"] = appearances
 	}
-	if want("social") {
+	if enriched && want("social") {
 		var likes, comments, reposts, zaps int
 		var zapSats int64
 		_ = d.DB.QueryRow(r.Context(), `

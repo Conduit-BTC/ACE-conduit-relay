@@ -14,6 +14,50 @@ func (d *Dependencies) gateCapability(capKey string, l402CapName string, fallbac
 	return d.gateCapabilityForActor(capKey, l402CapName, fallbackPrice, "")
 }
 
+// isEnrichedMerchantProfileRequest reports whether the request asks for enriched
+// merchant data (§4.3: WoT, Brainstorm tags, readiness, engagement, or event participation).
+func isEnrichedMerchantProfileRequest(r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("view")), "enriched") {
+		return true
+	}
+	fieldSet := parseFieldSet(r.URL.Query().Get("fields"))
+	for _, f := range []string{"wot", "tags", "events", "social", "readiness"} {
+		if fieldSet[f] {
+			return true
+		}
+	}
+	return false
+}
+
+// gateMerchantProfile charges 0 sats for basic profiles and 5 sats (or app waiver)
+// for enriched profiles (§4.1–4.3).
+func (d *Dependencies) gateMerchantProfile(next http.Handler) http.Handler {
+	basicGate := d.gateCapability("merchant:profile", "merchant_profile", 0)
+	enrichedGate := d.gateCapability("merchant:profile_enriched", "merchant_profile_enriched", 5)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isEnrichedMerchantProfileRequest(r) {
+			enrichedGate(next).ServeHTTP(w, r)
+			return
+		}
+		basicGate(next).ServeHTTP(w, r)
+	})
+}
+
+// gateSearchFeed enforces 5 sats when searching within a verified event market catalog
+// (`scope=event_catalog&market=...`) and 2 sats for standard search (§4.1, §4.3).
+func (d *Dependencies) gateSearchFeed(next http.Handler) http.Handler {
+	searchGate := d.gateCapability("feed:search", "feed_search", 2)
+	catalogGate := d.gateCapability("feed:event_catalog", "feed_event_catalog", 5)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("scope")), "event_catalog") &&
+			strings.TrimSpace(r.URL.Query().Get("market")) != "" {
+			catalogGate(next).ServeHTTP(w, r)
+			return
+		}
+		searchGate(next).ServeHTTP(w, r)
+	})
+}
+
 func (d *Dependencies) gateCapabilityForActor(capKey string, l402CapName string, fallbackPrice int64, requiredPubkey string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

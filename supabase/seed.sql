@@ -88,17 +88,51 @@ VALUES (
         }
       },
       "capabilities": {
-        "feed:favorites": {
-          "enabled": true,
-          "access_mode": "public",
-          "price_sats": 0,
-          "delivery": { "free_max_limit": 48, "paid_max_limit": 100, "min_wot_score": 0.02, "require_shopping_ready": false, "redact_fields_when_unpaid": [] }
-        },
+        "feed:categories": { "enabled": true, "access_mode": "public", "price_sats": 0 },
+        "merchant:profile": { "enabled": true, "access_mode": "public", "price_sats": 0 },
+        "lookup:product": { "enabled": true, "access_mode": "public", "price_sats": 0 },
+        "lookup:event": { "enabled": true, "access_mode": "public", "price_sats": 0 },
         "feed:search": {
           "enabled": true,
-          "access_mode": "public",
-          "price_sats": 0,
-          "delivery": { "free_max_limit": 100, "paid_max_limit": 250, "min_wot_score": 0.02, "require_shopping_ready": false, "redact_fields_when_unpaid": [] }
+          "access_mode": "app_or_l402",
+          "price_sats": 2,
+          "delivery": { "free_max_limit": 0, "paid_max_limit": 24, "min_wot_score": 0.02, "require_shopping_ready": false, "redact_fields_when_unpaid": [] }
+        },
+        "feed:events": {
+          "enabled": true,
+          "access_mode": "app_or_l402",
+          "price_sats": 2,
+          "delivery": { "free_max_limit": 0, "paid_max_limit": 24, "min_wot_score": 0.02, "require_shopping_ready": false, "redact_fields_when_unpaid": [] }
+        },
+        "feed:category_products": {
+          "enabled": true,
+          "access_mode": "app_or_l402",
+          "price_sats": 2,
+          "delivery": { "free_max_limit": 0, "paid_max_limit": 24, "min_wot_score": 0.02, "require_shopping_ready": false, "redact_fields_when_unpaid": [] }
+        },
+        "feed:following": {
+          "enabled": true,
+          "access_mode": "app_or_l402",
+          "price_sats": 2,
+          "delivery": { "free_max_limit": 0, "paid_max_limit": 24, "min_wot_score": 0.02, "require_shopping_ready": false, "redact_fields_when_unpaid": [] }
+        },
+        "feed:favorites": {
+          "enabled": true,
+          "access_mode": "app_or_l402",
+          "price_sats": 5,
+          "delivery": { "free_max_limit": 0, "paid_max_limit": 48, "min_wot_score": 0.02, "require_shopping_ready": false, "redact_fields_when_unpaid": [] }
+        },
+        "feed:event_catalog": {
+          "enabled": true,
+          "access_mode": "app_or_l402",
+          "price_sats": 5,
+          "delivery": { "free_max_limit": 0, "paid_max_limit": 48, "min_wot_score": 0.02, "require_shopping_ready": false, "redact_fields_when_unpaid": [] }
+        },
+        "merchant:profile_enriched": {
+          "enabled": true,
+          "access_mode": "app_or_l402",
+          "price_sats": 5,
+          "delivery": { "free_max_limit": 0, "paid_max_limit": 1, "min_wot_score": 0, "require_shopping_ready": false, "redact_fields_when_unpaid": [] }
         },
         "feed:firehose": {
           "enabled": true,

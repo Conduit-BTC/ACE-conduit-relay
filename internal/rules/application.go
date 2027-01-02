@@ -6,7 +6,11 @@ import (
 
 // User grants never authorize API delivery, even for the same public key.
 func IsApplicationCapability(key string) bool {
-	return strings.HasPrefix(key, "feed:") || key == "wot:export" || key == "merchant:profile"
+	return strings.HasPrefix(key, "feed:") ||
+		strings.HasPrefix(key, "lookup:") ||
+		key == "wot:export" ||
+		key == "merchant:profile" ||
+		key == "merchant:profile_enriched"
 }
 
 const (
@@ -24,7 +28,7 @@ func (e *Engine) ApplicationPolicy(key string, fallback int64) CapabilityPolicy 
 	pol, ok := e.Capability(key)
 	if !ok {
 		pol = CapabilityPolicy{Enabled: true, AccessMode: AccessPublic}
-		if fallback > 0 || key == "wot:export" || key == "feed:firehose" {
+		if fallback > 0 || key == "wot:export" || key == "feed:firehose" || key == "merchant:profile_enriched" {
 			pol.AccessMode = AccessAppOrL402
 		}
 		if strings.HasPrefix(key, "feed:custom:") {

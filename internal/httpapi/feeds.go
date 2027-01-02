@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -14,11 +15,42 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
+type cachedSampleEntry struct {
+	products  []map[string]any
+	expiresAt time.Time
+}
+
+var (
+	sampleCacheMu sync.RWMutex
+	sampleCache   = map[string]cachedSampleEntry{}
+)
+
+const freeSampleCacheTTL = 5 * time.Minute
+
+// capCombined trims products and merchants so len(prods)+len(merch) <= maxCombined
+// while preserving both groups when both have results (§4.1 combined page caps).
+func capCombined(prods, merch []map[string]any, maxCombined int) ([]map[string]any, []map[string]any) {
+	if maxCombined <= 0 || len(prods)+len(merch) <= maxCombined {
+		return prods, merch
+	}
+	prodTarget := (maxCombined * 3) / 4
+	if prodTarget == 0 {
+		prodTarget = 1
+	}
+	if len(prods) > prodTarget {
+		merchKeep := min(len(merch), maxCombined-prodTarget)
+		prodKeep := min(len(prods), maxCombined-merchKeep)
+		return prods[:prodKeep], merch[:merchKeep]
+	}
+	merchKeep := max(0, maxCombined-len(prods))
+	return prods, merch[:min(len(merch), merchKeep)]
+}
+
 // handleFavoritesFeed implements Conduit Favorites / Featured using Efraimidis-Spirakis
 // weighted random sampling (-LN(RANDOM()) / weight) over WoT + Shopping Readiness weights.
 func (d *Dependencies) handleFavoritesFeed(w http.ResponseWriter, r *http.Request) {
 	loc := ResolveShopperLocation(r)
-	limit := clampLimit(r.URL.Query().Get("limit"), 12, 48)
+	limit := clampLimit(r.URL.Query().Get("limit"), 24, 48)
 	minWoT := parseFloatOr(r.URL.Query().Get("min_wot"), d.Cfg.MinDiscoverWoT)
 	isPaid, _ := r.Context().Value(paidOrEntitledCtxKey).(bool)
 	grant, _ := r.Context().Value(accessGrantCtxKey).(string)
@@ -29,11 +61,8 @@ func (d *Dependencies) handleFavoritesFeed(w http.ResponseWriter, r *http.Reques
 		pol.Delivery.MinWoTScore = minWoT
 		products = d.Rules.ApplyDeliveryRules(products, isPaid, pol)
 	}
-	if limit > 0 && len(products) > limit {
-		products = products[:limit]
-	}
 	merchants := d.queryWeightedMerchants(r.Context(), loc.Country, minWoT, limit)
-	events := d.queryDiscoveryEvents(r.Context(), false, "", limit)
+	products, merchants = capCombined(products, merchants, limit)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"access_grant":                grant,
@@ -42,7 +71,6 @@ func (d *Dependencies) handleFavoritesFeed(w http.ResponseWriter, r *http.Reques
 		"non_reservable_display_only": true,
 		"products":                    products,
 		"merchants":                   merchants,
-		"events":                      events,
 	})
 }
 
@@ -82,7 +110,11 @@ func (d *Dependencies) handleSearchFeed(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	minWoT := parseFloatOr(r.URL.Query().Get("min_wot"), d.Cfg.MinDiscoverWoT)
-	limit := clampLimit(r.URL.Query().Get("limit"), 24, 100)
+	maxLimit := 24
+	if scope == "event_catalog" && marketRef != "" {
+		maxLimit = 48
+	}
+	limit := clampLimit(r.URL.Query().Get("limit"), 24, maxLimit)
 	offset := clampOffset(r.URL.Query().Get("offset"))
 
 	if scope == "event_catalog" && marketRef != "" {
@@ -179,6 +211,14 @@ func (d *Dependencies) handleSearchFeed(w http.ResponseWriter, r *http.Request) 
 		resp["merchants"] = merch
 	}
 
+	if scope == "all" {
+		prods, _ := resp["products"].([]map[string]any)
+		merch, _ := resp["merchants"].([]map[string]any)
+		prods, merch = capCombined(prods, merch, limit)
+		resp["products"] = prods
+		resp["merchants"] = merch
+	}
+
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -227,7 +267,7 @@ func (d *Dependencies) handleCategoryFeed(w http.ResponseWriter, r *http.Request
 	slug := chi.URLParam(r, "slug")
 	loc := ResolveShopperLocation(r)
 	qFilter := security.SanitizeSearchQuery(r.URL.Query().Get("q"), 256)
-	limit := clampLimit(r.URL.Query().Get("limit"), 24, 100)
+	limit := clampLimit(r.URL.Query().Get("limit"), 24, 24)
 	minWoT := parseFloatOr(r.URL.Query().Get("min_wot"), d.Cfg.MinDiscoverWoT)
 
 	var displayName, bsQuery string
@@ -283,7 +323,7 @@ func (d *Dependencies) handleCategoryFeed(w http.ResponseWriter, r *http.Request
 func (d *Dependencies) handleEventsDiscoveryFeed(w http.ResponseWriter, r *http.Request) {
 	includeEnded := r.URL.Query().Get("include_ended") == "true"
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	limit := clampLimit(r.URL.Query().Get("limit"), 20, 100)
+	limit := clampLimit(r.URL.Query().Get("limit"), 24, 24)
 
 	events := d.queryDiscoveryEvents(r.Context(), includeEnded, q, limit)
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -298,7 +338,7 @@ func (d *Dependencies) handleEventCatalogFeed(w http.ResponseWriter, r *http.Req
 	occRef := strings.TrimSpace(r.URL.Query().Get("occurrence"))
 	merchantPK := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("merchant_pubkey")))
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	limit := clampLimit(r.URL.Query().Get("limit"), 30, 100)
+	limit := clampLimit(r.URL.Query().Get("limit"), 24, 48)
 	offset := clampOffset(r.URL.Query().Get("offset"))
 
 	items := d.queryVerifiedEventCatalog(r.Context(), marketRef, occRef, merchantPK, q, limit, offset)
@@ -327,7 +367,7 @@ func (d *Dependencies) handleFollowingFeed(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid 64-char hex ?pubkey= (or NIP-98 auth) required"})
 		return
 	}
-	limit := clampLimit(r.URL.Query().Get("limit"), 24, 100)
+	limit := clampLimit(r.URL.Query().Get("limit"), 24, 24)
 
 	rows, err := d.DB.Query(r.Context(), `
 		SELECT ml.coordinate, ml.event_id, ml.pubkey, ml.d_tag, ml.title, ml.summary,
@@ -397,6 +437,62 @@ func (d *Dependencies) handleCustomRulesetFeed(w http.ResponseWriter, r *http.Re
 		q := security.SanitizeSearchQuery(r2.URL.Query().Get("q"), 256)
 		cat := security.SanitizeSearchQuery(strings.ToLower(r2.URL.Query().Get("category")), 64)
 		prodFormat := strings.ToLower(strings.TrimSpace(r2.URL.Query().Get("format")))
+		offset := clampOffset(r2.URL.Query().Get("offset"))
+
+		// §4.5: Free sample supports country filter only, no pagination, and serves
+		// from a periodically refreshed cached snapshot of up to 5 products.
+		if !isPaid {
+			if q != "" || cat != "" || prodFormat != "" || offset > 0 {
+				writeJSON(w2, http.StatusBadRequest, map[string]string{
+					"error": "free sample supports country filter only without pagination; use ?full=true with L402 payment for filtered or paginated access",
+				})
+				return
+			}
+			sampleLimit := pol.Delivery.FreeMaxLimit
+			if sampleLimit <= 0 {
+				sampleLimit = 5
+			}
+			limit := clampLimit(r2.URL.Query().Get("limit"), sampleLimit, sampleLimit)
+			cacheKey := feedKey + ":" + strings.ToUpper(loc.Country)
+			var sample []map[string]any
+			sampleCacheMu.RLock()
+			entry, hit := sampleCache[cacheKey]
+			sampleCacheMu.RUnlock()
+			if hit && time.Now().Before(entry.expiresAt) {
+				sample = entry.products
+			} else {
+				minWoT := pol.Delivery.MinWoTScore
+				if minWoT <= 0 {
+					minWoT = d.Cfg.MinDiscoverWoT
+				}
+				sample = d.hydrateProductsWithFormat(r2.Context(), nil, "", "", "", loc.Country, minWoT, sampleLimit*2)
+				sample = d.Rules.ApplyProductPlacementWithFilters(r2.Context(), d.DB, capKey, sample, loc.Country, "", "")
+				sample = d.Rules.ApplyDeliveryRules(sample, false, pol)
+				if len(sample) > sampleLimit {
+					sample = sample[:sampleLimit]
+				}
+				sampleCacheMu.Lock()
+				sampleCache[cacheKey] = cachedSampleEntry{products: sample, expiresAt: time.Now().Add(freeSampleCacheTTL)}
+				sampleCacheMu.Unlock()
+			}
+			out := sample
+			if len(out) > limit {
+				out = out[:limit]
+			}
+			writeJSON(w2, http.StatusOK, map[string]any{
+				"feed_key":                    feedKey,
+				"capability":                  capKey,
+				"access_grant":                grant,
+				"paid_or_subscriber_entitled": false,
+				"source":                      "cached_free_sample",
+				"shopper_location":            loc,
+				"non_reservable_display_only": true,
+				"count":                       len(out),
+				"products":                    out,
+			})
+			return
+		}
+
 		if pol.QueryFilter != nil {
 			if q == "" {
 				q = pol.QueryFilter.Query
@@ -488,4 +584,103 @@ func (d *Dependencies) handleCustomRulesetFeed(w http.ResponseWriter, r *http.Re
 			"products":                    products,
 		})
 	})).ServeHTTP(w, r)
+}
+
+// handleProductLookup serves a single public kind:30402 product listing by coordinate (§4.1–4.2, free).
+func (d *Dependencies) handleProductLookup(w http.ResponseWriter, r *http.Request) {
+	if d.DB == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "database unavailable"})
+		return
+	}
+	coord := strings.TrimSpace(chi.URLParam(r, "coordinate"))
+	if coord == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "product coordinate required"})
+		return
+	}
+	var eventID, pubkey, dTag, title, currency, status, visibility string
+	var summary *string
+	var price float64
+	var images []string
+	var merchantName string
+	var createdAt int64
+	err := d.DB.QueryRow(r.Context(), `
+		SELECT ml.event_id, ml.pubkey, ml.d_tag, ml.title, ml.summary,
+		       ml.price_amount, ml.price_currency, ml.image_urls,
+		       ml.status, ml.visibility, COALESCE(p.display_name, p.name, ''), ml.event_created_at
+		FROM public.marketplace_listings ml
+		JOIN public.profiles p ON p.pubkey = ml.pubkey
+		WHERE ml.coordinate = $1
+		  AND ml.status = 'active'
+		  AND ml.visibility <> 'hidden'
+		  AND ml.policy_status = 'allowed'
+		  AND p.policy_status = 'allowed'`, coord).
+		Scan(&eventID, &pubkey, &dTag, &title, &summary, &price, &currency, &images, &status, &visibility, &merchantName, &createdAt)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "product not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"non_reservable_display_only": true,
+		"product": map[string]any{
+			"coordinate":     coord,
+			"event_id":       eventID,
+			"pubkey":         pubkey,
+			"d_tag":          dTag,
+			"title":          title,
+			"summary":        summary,
+			"price_amount":   price,
+			"price_currency": currency,
+			"image_urls":     images,
+			"status":         status,
+			"visibility":     visibility,
+			"merchant_name":  merchantName,
+			"created_at":     createdAt,
+		},
+	})
+}
+
+// handleEventLookup serves a single public kind:30409 event market by coordinate or d_tag (§4.1–4.2, free).
+func (d *Dependencies) handleEventLookup(w http.ResponseWriter, r *http.Request) {
+	if d.DB == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "database unavailable"})
+		return
+	}
+	ref := strings.TrimSpace(chi.URLParam(r, "marketRef"))
+	if ref == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "event market identifier required"})
+		return
+	}
+	var coord, dTag, title, desc, orgPK, status, colMode string
+	var rateBPS, rosterCount int
+	var schedCoord *string
+	err := d.DB.QueryRow(r.Context(), `
+		SELECT em.coordinate, em.d_tag, em.title, em.description, em.organizer_pubkey,
+		       em.status, em.collection_mode, em.collection_rate_bps,
+		       cardinality(em.admitted_pubkeys), em.schedule_coordinate
+		FROM public.event_markets em
+		JOIN public.profiles p ON p.pubkey = em.organizer_pubkey
+		WHERE (em.coordinate = $1 OR em.d_tag = $1)
+		  AND em.policy_status = 'allowed'
+		  AND p.policy_status = 'allowed'
+		LIMIT 1`, ref).
+		Scan(&coord, &dTag, &title, &desc, &orgPK, &status, &colMode, &rateBPS, &rosterCount, &schedCoord)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "event market not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"non_reservable_display_only": true,
+		"event": map[string]any{
+			"coordinate":          coord,
+			"d_tag":               dTag,
+			"title":               title,
+			"description":         desc,
+			"organizer_pubkey":    orgPK,
+			"status":              status,
+			"collection_mode":     colMode,
+			"collection_rate_bps": rateBPS,
+			"admitted_merchants":  rosterCount,
+			"schedule_coordinate": schedCoord,
+		},
+	})
 }
