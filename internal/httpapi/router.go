@@ -63,18 +63,22 @@ func NewRouter(d Dependencies) http.Handler {
 		v1.Get("/health", d.handleHealth)
 
 		// 1. Marketplace Feeds (governed dynamically by JSON Monetization & Placement Ruleset)
-		v1.With(d.gateCapability("feed:favorites", "feed_favorites", 0)).Get("/feeds/favorites", d.handleFavoritesFeed)
-		v1.With(d.gateCapability("feed:favorites", "feed_favorites", 0)).Get("/feeds/featured", d.handleFavoritesFeed)
-		v1.With(searchLimiter.Middleware(ipExt), d.gateCapability("feed:search", "feed_search", 0)).Get("/feeds/search", d.handleSearchFeed)
+		v1.With(d.gateCapability("feed:favorites", "feed_favorites", 5)).Get("/feeds/favorites", d.handleFavoritesFeed)
+		v1.With(d.gateCapability("feed:favorites", "feed_favorites", 5)).Get("/feeds/featured", d.handleFavoritesFeed)
+		v1.With(searchLimiter.Middleware(ipExt), d.gateSearchFeed).Get("/feeds/search", d.handleSearchFeed)
 		v1.With(d.gateCapability("feed:categories", "feed_categories", 0)).Get("/feeds/categories", d.handleListCategories)
-		v1.With(searchLimiter.Middleware(ipExt), d.gateCapability("feed:categories", "feed_categories", 0)).Get("/feeds/categories/{slug}", d.handleCategoryFeed)
-		v1.With(d.gateCapability("feed:events", "feed_events", 0)).Get("/feeds/events", d.handleEventsDiscoveryFeed)
-		v1.With(d.gateCapability("feed:event_catalog", "feed_event_catalog", 0)).Get("/feeds/events/{marketRef}/catalog", d.handleEventCatalogFeed)
-		v1.With(d.gateCapability("feed:following", "feed_following", 0)).Get("/feeds/following", d.handleFollowingFeed)
+		v1.With(searchLimiter.Middleware(ipExt), d.gateCapability("feed:category_products", "feed_category_products", 2)).Get("/feeds/categories/{slug}", d.handleCategoryFeed)
+		v1.With(d.gateCapability("feed:events", "feed_events", 2)).Get("/feeds/events", d.handleEventsDiscoveryFeed)
+		v1.With(d.gateCapability("feed:event_catalog", "feed_event_catalog", 5)).Get("/feeds/events/{marketRef}/catalog", d.handleEventCatalogFeed)
+		v1.With(d.gateCapability("feed:following", "feed_following", 2)).Get("/feeds/following", d.handleFollowingFeed)
 		v1.With(searchLimiter.Middleware(ipExt)).Get("/feeds/custom/{feedKey}", d.handleCustomRulesetFeed)
 
-		// 2. Enriched Merchant Profiles & In-App NIP-32 Tagging
-		v1.With(d.gateCapability("merchant:profile", "merchant_profile", 0)).Get("/merchants/{pubkey}", d.handleMerchantProfile)
+		// 1b. Free Individual Record Lookups (§4.1–4.2)
+		v1.With(d.gateCapability("lookup:product", "lookup_product", 0)).Get("/products/{coordinate}", d.handleProductLookup)
+		v1.With(d.gateCapability("lookup:event", "lookup_event", 0)).Get("/events/{marketRef}", d.handleEventLookup)
+
+		// 2. Basic (free) & Enriched (5 sats) Merchant Profiles + In-App NIP-32 Tagging
+		v1.With(d.gateMerchantProfile).Get("/merchants/{pubkey}", d.handleMerchantProfile)
 		v1.With(payLimiter.Middleware(ipExt)).Post("/merchants/{pubkey}/tags", d.handlePublishMerchantTag)
 
 		// 3. Authenticated Merchant Telemetry & Readiness Dashboard (NIP-98 configurable via NIP98_AUTH_ENABLED)

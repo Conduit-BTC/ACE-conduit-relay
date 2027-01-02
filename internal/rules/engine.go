@@ -193,17 +193,67 @@ func DefaultRuleset(cfg *config.Config) MonetizationRuleset {
 			},
 		},
 		Capabilities: map[string]CapabilityPolicy{
-			"feed:favorites": {
+			"feed:categories": {
 				Enabled:    true,
 				AccessMode: AccessPublic,
 				PriceSats:  0,
-				Delivery:   DeliverySpec{FreeMaxLimit: 48, PaidMaxLimit: 100, MinWoTScore: minWoT},
+			},
+			"merchant:profile": {
+				Enabled:    true,
+				AccessMode: AccessPublic,
+				PriceSats:  0,
+			},
+			"lookup:product": {
+				Enabled:    true,
+				AccessMode: AccessPublic,
+				PriceSats:  0,
+			},
+			"lookup:event": {
+				Enabled:    true,
+				AccessMode: AccessPublic,
+				PriceSats:  0,
 			},
 			"feed:search": {
 				Enabled:    true,
-				AccessMode: AccessPublic,
-				PriceSats:  0,
-				Delivery:   DeliverySpec{FreeMaxLimit: 100, PaidMaxLimit: 250, MinWoTScore: minWoT},
+				AccessMode: AccessAppOrL402,
+				PriceSats:  2,
+				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 24, MinWoTScore: minWoT},
+			},
+			"feed:events": {
+				Enabled:    true,
+				AccessMode: AccessAppOrL402,
+				PriceSats:  2,
+				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 24, MinWoTScore: minWoT},
+			},
+			"feed:category_products": {
+				Enabled:    true,
+				AccessMode: AccessAppOrL402,
+				PriceSats:  2,
+				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 24, MinWoTScore: minWoT},
+			},
+			"feed:following": {
+				Enabled:    true,
+				AccessMode: AccessAppOrL402,
+				PriceSats:  2,
+				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 24, MinWoTScore: minWoT},
+			},
+			"feed:favorites": {
+				Enabled:    true,
+				AccessMode: AccessAppOrL402,
+				PriceSats:  5,
+				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 48, MinWoTScore: minWoT},
+			},
+			"feed:event_catalog": {
+				Enabled:    true,
+				AccessMode: AccessAppOrL402,
+				PriceSats:  5,
+				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 48, MinWoTScore: minWoT},
+			},
+			"merchant:profile_enriched": {
+				Enabled:    true,
+				AccessMode: AccessAppOrL402,
+				PriceSats:  5,
+				Delivery:   DeliverySpec{FreeMaxLimit: 0, PaidMaxLimit: 1, MinWoTScore: 0},
 			},
 			"feed:firehose": {
 				Enabled:    true,

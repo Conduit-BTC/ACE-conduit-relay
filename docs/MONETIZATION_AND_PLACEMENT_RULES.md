@@ -42,7 +42,25 @@ A shopper can use Conduit Market without buying an API license. The application 
 | `l402_per_call` on a feed | Pay per request without preview | Full delivery without an invoice |
 | `app_only` | Denied | Full delivery |
 
-The application policy applies to `feed:*`, `merchant:profile` and `wot:export`. Search, favorites (including featured), categories, events, event catalogs, following and merchant profiles retain their current prices. The standard routes have no new fees. The existing app-key gate still applies where configured. A disabled capability stays disabled. User subscriptions, personal WoT, event hosting and placement purchases are independent.
+The application policy applies to `feed:*`, `lookup:*`, `merchant:profile`, `merchant:profile_enriched` and `wot:export`. Each successful billable request covers one page at the schedule below (across HTTP L402 and ContextVM CEP-8). Conduit Market's verified service key pays no fees. User subscriptions, personal WoT, event hosting and placement purchases are independent.
+
+| Marketplace API | Capability | Max per request | Price (sats) |
+|---|---|---:|---:|
+| Category directory (`GET /api/v1/feeds/categories`) | `feed:categories` | All active | Free |
+| Basic merchant profile (`GET /api/v1/merchants/{pubkey}`) | `merchant:profile` | 1 merchant | Free |
+| Individual product lookup (`GET /api/v1/products/{coordinate}`) | `lookup:product` | 1 product | Free |
+| Individual event lookup (`GET /api/v1/events/{marketRef}`) | `lookup:event` | 1 event | Free |
+| Shopping-ready free sample (`GET /api/v1/feeds/custom/verified_ready`) | `feed:custom:verified_ready` | 5 products (cached, country only) | Free |
+| Product / merchant / unified / store search (`GET /api/v1/feeds/search`) | `feed:search` | 24 (combined for `scope=all`) | 2 |
+| Event discovery (`GET /api/v1/feeds/events`) | `feed:events` | 24 events | 2 |
+| Category product feed (`GET /api/v1/feeds/categories/{slug}`) | `feed:category_products` | 24 products | 2 |
+| Following feed (`GET /api/v1/feeds/following`) | `feed:following` | 24 products | 2 |
+| Featured products & merchants (`GET /api/v1/feeds/favorites`) | `feed:favorites` | 48 combined | 5 |
+| Verified event market catalog (`GET /api/v1/feeds/events/{marketRef}/catalog` or `scope=event_catalog`) | `feed:event_catalog` | 48 products | 5 |
+| Enriched merchant profile (`GET /api/v1/merchants/{pubkey}?view=enriched`) | `merchant:profile_enriched` | 1 merchant | 5 |
+| Merchant trust dataset (`GET /api/v1/pro/wot/export`) | `wot:export` | 500 merchants | 10 |
+| Shopping-ready product feed (`GET /api/v1/feeds/custom/verified_ready?full=true`) | `feed:custom:verified_ready` | 100 products | 15 |
+| Ranked product snapshot (`GET /api/v1/pro/feeds/firehose`) | `feed:firehose` | 250 products | 25 |
 
 **Rollout**
 

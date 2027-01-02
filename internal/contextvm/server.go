@@ -106,7 +106,7 @@ func (s *Server) Tools() []ToolSpec {
 		{
 			Name:          "search_marketplace",
 			Description:   "Search WoT-ranked NIP-99 products, merchants, and event markets on ACE Relay",
-			PriceSats:     0,
+			PriceSats:     2,
 			CapabilityKey: "feed:search",
 			InputSchema: map[string]any{
 				"type": "object",
@@ -120,9 +120,9 @@ func (s *Server) Tools() []ToolSpec {
 		},
 		{
 			Name:          "get_merchant_profile",
-			CapabilityKey: "merchant:profile",
+			CapabilityKey: "merchant:profile_enriched",
 			Description:   "Fetch enriched Conduit merchant profile, shopping readiness, and Brainstorm WoT score",
-			PriceSats:     0,
+			PriceSats:     5,
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"pubkey"},

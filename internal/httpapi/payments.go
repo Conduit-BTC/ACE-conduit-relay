@@ -12,6 +12,7 @@ import (
 	"fiatjaf.com/nostr"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/auth"
 	"github.com/Conduit-BTC/ACE-conduit-relay/internal/payments"
+	"github.com/Conduit-BTC/ACE-conduit-relay/internal/rules"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -41,6 +42,12 @@ func (d *Dependencies) handlePaymentDiscovery(w http.ResponseWriter, r *http.Req
 			subscriptions[id] = t.PriceSats
 		}
 	}
+	apiPricing := make(map[string]int64)
+	for capKey, pol := range ruleset.Capabilities {
+		if rules.IsApplicationCapability(capKey) && pol.Enabled {
+			apiPricing[capKey] = pol.PriceSats
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"lightning_provider": d.Cfg.LightningProvider,
 		"ruleset_id":         ruleset.RulesetID,
@@ -49,10 +56,20 @@ func (d *Dependencies) handlePaymentDiscovery(w http.ResponseWriter, r *http.Req
 		"l402": map[string]any{
 			"subscription_artisan_sats": artisanPrice,
 			"subscriptions_sats":        subscriptions,
+			"marketplace_api_sats":      apiPricing,
 			"wot_export_sats":           wotPrice,
 			"firehose_query_sats":       firehosePrice,
 			"endpoints": map[string]string{
 				"subscription_upgrade": "POST /api/v1/subscriptions/upgrade",
+				"search":               "GET /api/v1/feeds/search",
+				"events":               "GET /api/v1/feeds/events",
+				"category_products":    "GET /api/v1/feeds/categories/{slug}",
+				"following":            "GET /api/v1/feeds/following",
+				"favorites":            "GET /api/v1/feeds/favorites",
+				"event_catalog":        "GET /api/v1/feeds/events/{marketRef}/catalog",
+				"merchant_profile":     "GET /api/v1/merchants/{pubkey}",
+				"product_lookup":       "GET /api/v1/products/{coordinate}",
+				"event_lookup":         "GET /api/v1/events/{marketRef}",
 				"wot_export":           "GET /api/v1/pro/wot/export",
 				"firehose":             "GET /api/v1/pro/feeds/firehose",
 				"custom_feeds":         "GET /api/v1/feeds/custom/{feedKey}",
