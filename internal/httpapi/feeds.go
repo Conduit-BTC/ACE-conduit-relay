@@ -439,6 +439,11 @@ func (d *Dependencies) handleCustomRulesetFeed(w http.ResponseWriter, r *http.Re
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "custom feed '" + feedKey + "' not found or disabled in ruleset"})
 		return
 	}
+	const maxCustomFeedOffset = 400
+	if clampOffset(r.URL.Query().Get("offset")) > maxCustomFeedOffset {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "offset exceeds maximum supported window of 400"})
+		return
+	}
 
 	d.gateCapability(capKey, "feed_custom_"+feedKey, pol.PriceSats)(http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
 		loc := ResolveShopperLocation(r2)
@@ -542,10 +547,6 @@ func (d *Dependencies) handleCustomRulesetFeed(w http.ResponseWriter, r *http.Re
 			minWoT = d.Cfg.MinDiscoverWoT
 		}
 
-		const maxCustomFeedOffset = 400
-		if offset > maxCustomFeedOffset {
-			offset = maxCustomFeedOffset
-		}
 		fetchWindow := min(limit+offset, maxCustomFeedOffset+maxLim)
 		var products []map[string]any
 		source := "supabase_ruleset_feed"
